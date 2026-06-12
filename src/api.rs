@@ -1,0 +1,1167 @@
+use std::sync::Arc;
+
+use anyhow::{Context, Result};
+use axum::extract::{Extension, Path, Query, State};
+use axum::http::{HeaderValue, Method, StatusCode, header};
+use axum::middleware;
+use axum::routing::{delete, get, post};
+use axum::{Json, Router};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use tower_http::cors::{AllowOrigin, CorsLayer};
+use tracing::info;
+use uuid::Uuid;
+
+use crate::auto_sweep;
+use crate::database::models::StoredAutoSweepSettings;
+use crate::database::{
+    CarryPositionRow, ConversionFilter, ConversionRow, PgClient, RedisStateClient, TradeFilter,
+    TradeRow, now_ms,
+};
+use crate::runtime::UserBotManager;
+use crate::security::{
+    AuthService, AuthenticatedUser, RateLimit, RateLimiter, UserEntitlement, UserTier,
+    auth_middleware,
+};
+use crate::user_profiles::{
+    ArbitrageProfileResponse, CreateArbitrageProfileRequest, CreateExchangeAccountRequest,
+    DecryptedExchangeAccountResponse, ExchangeAccountResponse, RotateCredentialsRequest,
+    UpdateExchangeAccountRequest,
+};
+
+#[derive(Clone)]
+pub struct ApiState {
+    pub pg: PgClient,
+    pub redis: RedisStateClient,
+    pub auth: Arc<AuthService>,
+    pub rate_limiter: RateLimiter,
+    pub manager: UserBotManager,
+}
+
+#[derive(Debug, Clone, Serialize)]
+struct ApiErrorBody {
+    error: String,
+    message: String,
+}
+
+type ApiResponse<T> = std::result::Result<Json<T>, (StatusCode, Json<ApiErrorBody>)>;
+
+#[derive(Debug, Deserialize)]
+pub struct ActivationRequest {
+    pub is_active: bool,
+}
+
+pub async fn serve(state: ApiState, bind_addr: &str) -> Result<()> {
+    let protected = Router::new()
+        .route("/accounts", get(list_accounts).post(create_account))
+        .route(
+            "/accounts/:account_id",
+            get(get_account)
+                .delete(delete_account)
+                .patch(rotate_account_credentials),
+        )
+        .route("/accounts/:account_id/edit", post(update_account))
+        .route("/profiles", get(list_profiles).post(upsert_profile))
+        .route("/profiles/:profile_id", delete(delete_profile))
+        .route(
+            "/profiles/:profile_id/activation",
+            post(set_profile_activation),
+        )
+        .route("/state", get(get_state))
+        .route("/entitlement", get(get_entitlement))
+        .route("/trades", get(list_trades))
+        .route("/carry-positions", get(list_carry_positions))
+        .route(
+            "/auto-sweep/:account_id",
+            get(get_auto_sweep).put(upsert_auto_sweep),
+        )
+        .route("/convert", post(post_convert))
+        .route("/conversions", get(list_conversions))
+        .layer(middleware::from_fn_with_state(
+            Arc::clone(&state.auth),
+            auth_middleware,
+        ));
+
+    let mut app = Router::new()
+        .route("/health", get(health))
+        .route("/api/v1/exchanges", get(list_exchanges))
+        .nest("/api/v1", protected)
+        .with_state(state);
+
+    if let Some(cors) = build_cors_layer()? {
+        app = app.layer(cors);
+    }
+
+    let listener = tokio::net::TcpListener::bind(bind_addr)
+        .await
+        .with_context(|| format!("failed to bind {bind_addr}"))?;
+    info!(bind_addr, "arbitrage API listening");
+    axum::serve(listener, app).await?;
+    Ok(())
+}
+
+fn build_cors_layer() -> Result<Option<CorsLayer>> {
+    let raw = match std::env::var("ARB_CORS_ORIGINS") {
+        Ok(value) => value,
+        Err(_) => return Ok(None),
+    };
+
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+
+    let layer = CorsLayer::new()
+        .allow_methods([
+            Method::GET,
+            Method::POST,
+            Method::PATCH,
+            Method::DELETE,
+            Method::OPTIONS,
+        ])
+        .allow_headers([header::AUTHORIZATION, header::CONTENT_TYPE])
+        .allow_credentials(true);
+
+    let layer = if trimmed == "*" {
+        layer
+            .allow_origin(AllowOrigin::predicate(|_, _| true))
+            .allow_credentials(false)
+    } else {
+        let origins: Vec<HeaderValue> = trimmed
+            .split(',')
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .map(|value| {
+                HeaderValue::from_str(value)
+                    .with_context(|| format!("invalid CORS origin '{value}'"))
+            })
+            .collect::<Result<Vec<_>>>()?;
+        layer.allow_origin(origins)
+    };
+
+    Ok(Some(layer))
+}
+
+async fn health() -> Json<serde_json::Value> {
+    Json(json!({"status": "ok"}))
+}
+
+async fn list_exchanges() -> Json<serde_json::Value> {
+    use crate::exchanges::ExchangeFactory;
+    let exchanges: Vec<serde_json::Value> = ExchangeFactory::all_exchanges()
+        .into_iter()
+        .map(|t| {
+            let caps = ExchangeFactory::capabilities(&t);
+            json!({
+                "type": t,
+                "capabilities": caps,
+                "can_trade": caps.can_trade(),
+            })
+        })
+        .collect();
+    Json(json!({
+        "exchanges": ExchangeFactory::trading_exchanges(),
+        "all": exchanges,
+    }))
+}
+
+async fn list_accounts(
+    State(state): State<ApiState>,
+    Extension(user): Extension<AuthenticatedUser>,
+) -> ApiResponse<Vec<ExchangeAccountResponse>> {
+    enforce_limit(&state, &user, "list_accounts", 120).await?;
+    let rows = state
+        .pg
+        .list_exchange_accounts(&user.user_id)
+        .await
+        .map_err(internal_error)?;
+    let accounts = rows
+        .iter()
+        .map(|row| row.to_response())
+        .collect::<Result<Vec<_>>>()
+        .map_err(internal_error)?;
+    Ok(Json(accounts))
+}
+
+async fn create_account(
+    State(state): State<ApiState>,
+    Extension(user): Extension<AuthenticatedUser>,
+    Json(request): Json<CreateExchangeAccountRequest>,
+) -> ApiResponse<ExchangeAccountResponse> {
+    enforce_limit(&state, &user, "create_account", 30).await?;
+
+    // Tier cap: number of connected exchange accounts.
+    let ent = entitlement_for(&state, &user).await;
+    let existing = state
+        .pg
+        .list_exchange_accounts(&user.user_id)
+        .await
+        .map_err(internal_error)?;
+    if existing.len() as u32 >= ent.limits.max_exchange_accounts {
+        return Err(tier_limited(
+            "exchange accounts",
+            existing.len(),
+            ent.limits.max_exchange_accounts,
+            ent.tier,
+        ));
+    }
+
+    let stored = request.into_stored(&user.user_id).map_err(bad_request)?;
+    state
+        .pg
+        .upsert_exchange_account(&stored)
+        .await
+        .map_err(internal_error)?;
+    Ok(Json(stored.to_response().map_err(internal_error)?))
+}
+
+async fn get_account(
+    State(state): State<ApiState>,
+    Extension(user): Extension<AuthenticatedUser>,
+    Path(account_id): Path<Uuid>,
+) -> ApiResponse<DecryptedExchangeAccountResponse> {
+    enforce_limit(&state, &user, "get_account", 60).await?;
+
+    let stored = state
+        .pg
+        .get_exchange_account(&user.user_id, account_id)
+        .await
+        .map_err(internal_error)?
+        .ok_or_else(|| not_found("account not found"))?;
+
+    let decrypted = stored.decrypt().map_err(internal_error)?;
+    Ok(Json(decrypted.to_response()))
+}
+
+async fn delete_account(
+    State(state): State<ApiState>,
+    Extension(user): Extension<AuthenticatedUser>,
+    Path(account_id): Path<Uuid>,
+) -> ApiResponse<Value> {
+    enforce_limit(&state, &user, "delete_account", 30).await?;
+
+    let referenced = state
+        .pg
+        .profiles_referencing_account(&user.user_id, account_id)
+        .await
+        .map_err(internal_error)?;
+    if !referenced.is_empty() {
+        return Err(bad_request(anyhow::anyhow!(
+            "account is in use by profile(s): {}. Detach the account from those profiles before deleting.",
+            referenced.join(", ")
+        )));
+    }
+
+    let deleted = state
+        .pg
+        .delete_exchange_account(&user.user_id, account_id)
+        .await
+        .map_err(internal_error)?;
+    if !deleted {
+        return Err(not_found("account not found"));
+    }
+    Ok(Json(json!({ "deleted": true })))
+}
+
+async fn rotate_account_credentials(
+    State(state): State<ApiState>,
+    Extension(user): Extension<AuthenticatedUser>,
+    Path(account_id): Path<Uuid>,
+    Json(request): Json<RotateCredentialsRequest>,
+) -> ApiResponse<ExchangeAccountResponse> {
+    enforce_limit(&state, &user, "rotate_account", 30).await?;
+
+    if request.api_key.trim().is_empty() || request.secret_key.trim().is_empty() {
+        return Err(bad_request(anyhow::anyhow!(
+            "api_key and secret_key are required"
+        )));
+    }
+
+    let credentials = request.encrypt().map_err(bad_request)?;
+    let updated = state
+        .pg
+        .rotate_exchange_account_credentials(
+            &user.user_id,
+            account_id,
+            &credentials.api_key_encrypted,
+            &credentials.secret_key_encrypted,
+            credentials.passphrase_encrypted.as_deref(),
+            now_ms(),
+        )
+        .await
+        .map_err(internal_error)?;
+    if !updated {
+        return Err(not_found("account not found"));
+    }
+
+    let stored = state
+        .pg
+        .get_exchange_account(&user.user_id, account_id)
+        .await
+        .map_err(internal_error)?
+        .ok_or_else(|| not_found("account not found"))?;
+    Ok(Json(stored.to_response().map_err(internal_error)?))
+}
+
+async fn update_account(
+    State(state): State<ApiState>,
+    Extension(user): Extension<AuthenticatedUser>,
+    Path(account_id): Path<Uuid>,
+    Json(request): Json<UpdateExchangeAccountRequest>,
+) -> ApiResponse<ExchangeAccountResponse> {
+    enforce_limit(&state, &user, "update_account", 30).await?;
+
+    let existing = state
+        .pg
+        .get_exchange_account(&user.user_id, account_id)
+        .await
+        .map_err(internal_error)?
+        .ok_or_else(|| not_found("account not found"))?;
+
+    let stored = request
+        .into_stored(&user.user_id, account_id, existing.created_at_ms)
+        .map_err(bad_request)?;
+    state
+        .pg
+        .upsert_exchange_account(&stored)
+        .await
+        .map_err(internal_error)?;
+
+    Ok(Json(stored.to_response().map_err(internal_error)?))
+}
+
+/// The caller's subscription tier, caps, and current usage — drives the
+/// "Free plan: 1/1 bots" display in the dashboard panel.
+async fn get_entitlement(
+    State(state): State<ApiState>,
+    Extension(user): Extension<AuthenticatedUser>,
+) -> ApiResponse<Value> {
+    enforce_limit(&state, &user, "entitlement", 120).await?;
+    let ent = entitlement_for(&state, &user).await;
+    let profiles = state
+        .pg
+        .list_arbitrage_profiles(&user.user_id)
+        .await
+        .map_err(internal_error)?;
+    let accounts = state
+        .pg
+        .list_exchange_accounts(&user.user_id)
+        .await
+        .map_err(internal_error)?;
+    let active = profiles.iter().filter(|p| p.is_active).count();
+
+    Ok(Json(json!({
+        "tier": ent.tier.label(),
+        "risk_acknowledged": ent.risk_acknowledged,
+        "limits": {
+            "max_profiles": ent.limits.max_profiles,
+            "max_active_profiles": ent.limits.max_active_profiles,
+            "max_exchange_accounts": ent.limits.max_exchange_accounts,
+            "max_trade_notional_usd": ent.limits.max_trade_notional_usd.to_string(),
+            "allow_live": ent.limits.allow_live,
+        },
+        "usage": {
+            "profiles": profiles.len(),
+            "active_profiles": active,
+            "exchange_accounts": accounts.len(),
+        }
+    })))
+}
+
+async fn list_profiles(
+    State(state): State<ApiState>,
+    Extension(user): Extension<AuthenticatedUser>,
+) -> ApiResponse<Vec<ArbitrageProfileResponse>> {
+    enforce_limit(&state, &user, "list_profiles", 120).await?;
+    let rows = state
+        .pg
+        .list_arbitrage_profiles(&user.user_id)
+        .await
+        .map_err(internal_error)?;
+    let profiles = rows
+        .iter()
+        .map(|row| row.to_response())
+        .collect::<Result<Vec<_>>>()
+        .map_err(internal_error)?;
+    Ok(Json(profiles))
+}
+
+async fn upsert_profile(
+    State(state): State<ApiState>,
+    Extension(user): Extension<AuthenticatedUser>,
+    Json(request): Json<CreateArbitrageProfileRequest>,
+) -> ApiResponse<ArbitrageProfileResponse> {
+    enforce_limit(&state, &user, "upsert_profile", 30).await?;
+
+    let existing = if let Some(profile_id) = request.profile_id {
+        state
+            .pg
+            .get_arbitrage_profile(&user.user_id, profile_id)
+            .await
+            .map_err(internal_error)?
+    } else {
+        None
+    };
+
+    // --- Tier enforcement -------------------------------------------------
+    let ent = entitlement_for(&state, &user).await;
+
+    // Per-trade notional ceiling (applies to create and update).
+    check_notional_within_tier(&request.symbols, &ent)?;
+
+    // Live (real-money) profiles need a live-capable tier + risk ack.
+    let is_live = request
+        .metadata
+        .as_ref()
+        .map(metadata_is_live)
+        .unwrap_or(false);
+    if is_live {
+        check_live_allowed(&ent)?;
+    }
+
+    // Count caps need the user's current profiles (only when creating or when
+    // this upsert would leave the profile active).
+    if existing.is_none() || request.is_active {
+        let all = state
+            .pg
+            .list_arbitrage_profiles(&user.user_id)
+            .await
+            .map_err(internal_error)?;
+
+        if existing.is_none() && all.len() as u32 >= ent.limits.max_profiles {
+            return Err(tier_limited(
+                "arbitrage bots",
+                all.len(),
+                ent.limits.max_profiles,
+                ent.tier,
+            ));
+        }
+
+        if request.is_active {
+            let active = all
+                .iter()
+                .filter(|p| p.is_active && Some(p.profile_id) != request.profile_id)
+                .count();
+            if active as u32 >= ent.limits.max_active_profiles {
+                return Err(tier_limited(
+                    "active arbitrage bots",
+                    active,
+                    ent.limits.max_active_profiles,
+                    ent.tier,
+                ));
+            }
+        }
+    }
+
+    let mut stored = request.into_stored(&user.user_id).map_err(bad_request)?;
+    if let Some(existing) = existing {
+        stored.created_at_ms = existing.created_at_ms;
+    }
+
+    state
+        .pg
+        .upsert_arbitrage_profile(&stored)
+        .await
+        .map_err(internal_error)?;
+    state
+        .manager
+        .sync_profile(stored.clone())
+        .await
+        .map_err(internal_error)?;
+
+    Ok(Json(stored.to_response().map_err(internal_error)?))
+}
+
+async fn delete_profile(
+    State(state): State<ApiState>,
+    Extension(user): Extension<AuthenticatedUser>,
+    Path(profile_id): Path<Uuid>,
+) -> ApiResponse<Value> {
+    enforce_limit(&state, &user, "delete_profile", 30).await?;
+
+    // Confirm the profile belongs to this user before tearing anything down.
+    let profile = state
+        .pg
+        .get_arbitrage_profile(&user.user_id, profile_id)
+        .await
+        .map_err(internal_error)?
+        .ok_or_else(|| not_found("profile not found"))?;
+
+    // Stop the running bot first so the runtime task drains cleanly before
+    // the underlying row goes away.
+    state
+        .manager
+        .stop_profile(profile.profile_id)
+        .await
+        .map_err(internal_error)?;
+
+    let deleted = state
+        .pg
+        .delete_arbitrage_profile(&user.user_id, profile_id)
+        .await
+        .map_err(internal_error)?;
+    if !deleted {
+        return Err(not_found("profile not found"));
+    }
+    Ok(Json(json!({ "deleted": true })))
+}
+
+async fn set_profile_activation(
+    State(state): State<ApiState>,
+    Extension(user): Extension<AuthenticatedUser>,
+    Path(profile_id): Path<Uuid>,
+    Json(request): Json<ActivationRequest>,
+) -> ApiResponse<ArbitrageProfileResponse> {
+    enforce_limit(&state, &user, "activate_profile", 30).await?;
+    let mut profile = state
+        .pg
+        .get_arbitrage_profile(&user.user_id, profile_id)
+        .await
+        .map_err(internal_error)?
+        .ok_or_else(|| not_found("profile not found"))?;
+
+    // Tier enforcement only matters when turning a profile ON.
+    if request.is_active && !profile.is_active {
+        let ent = entitlement_for(&state, &user).await;
+
+        // Active-profile cap (this profile isn't active yet, so count the rest).
+        let active = state
+            .pg
+            .list_arbitrage_profiles(&user.user_id)
+            .await
+            .map_err(internal_error)?
+            .iter()
+            .filter(|p| p.is_active && p.profile_id != profile_id)
+            .count();
+        if active as u32 >= ent.limits.max_active_profiles {
+            return Err(tier_limited(
+                "active arbitrage bots",
+                active,
+                ent.limits.max_active_profiles,
+                ent.tier,
+            ));
+        }
+
+        // Live profiles need a live-capable tier + risk acknowledgement.
+        let is_live = serde_json::from_str::<Value>(&profile.metadata_json)
+            .ok()
+            .as_ref()
+            .map(metadata_is_live)
+            .unwrap_or(false);
+        if is_live {
+            check_live_allowed(&ent)?;
+        }
+    }
+
+    profile.is_active = request.is_active;
+    profile.updated_at_ms = now_ms();
+    state
+        .pg
+        .upsert_arbitrage_profile(&profile)
+        .await
+        .map_err(internal_error)?;
+    state
+        .manager
+        .sync_profile(profile.clone())
+        .await
+        .map_err(internal_error)?;
+
+    Ok(Json(profile.to_response().map_err(internal_error)?))
+}
+
+#[derive(Debug, Deserialize)]
+pub struct TradesQuery {
+    pub profile_id: Option<Uuid>,
+    pub symbol: Option<String>,
+    pub status: Option<String>,
+    pub before: Option<i64>,
+    pub limit: Option<i64>,
+}
+
+#[derive(Debug, Serialize)]
+struct TradesPage {
+    trades: Vec<TradeRow>,
+    next_cursor: Option<i64>,
+}
+
+async fn list_trades(
+    State(state): State<ApiState>,
+    Extension(user): Extension<AuthenticatedUser>,
+    Query(query): Query<TradesQuery>,
+) -> ApiResponse<TradesPage> {
+    enforce_limit(&state, &user, "list_trades", 120).await?;
+    let filter = TradeFilter {
+        profile_id: query.profile_id,
+        symbol: query.symbol,
+        status: query.status,
+        before_trade_id: query.before,
+        limit: query.limit.unwrap_or(50),
+    };
+    let trades = state
+        .pg
+        .list_trades(&user.user_id, filter)
+        .await
+        .map_err(internal_error)?;
+    let next_cursor = trades.last().map(|row| row.trade_id);
+    Ok(Json(TradesPage {
+        trades,
+        next_cursor,
+    }))
+}
+
+#[derive(Debug, Deserialize)]
+pub struct CarryPositionsQuery {
+    pub profile_id: Option<Uuid>,
+    /// Filter by status: `"open"` or `"closed"`. Omit for both.
+    pub status: Option<String>,
+    pub limit: Option<i64>,
+}
+
+#[derive(Debug, Serialize)]
+struct CarryPositionsPage {
+    positions: Vec<CarryPositionRow>,
+    /// Convenience totals for the dashboard header.
+    open_count: usize,
+    total_accrued_funding_usd: String,
+}
+
+async fn list_carry_positions(
+    State(state): State<ApiState>,
+    Extension(user): Extension<AuthenticatedUser>,
+    Query(query): Query<CarryPositionsQuery>,
+) -> ApiResponse<CarryPositionsPage> {
+    enforce_limit(&state, &user, "list_carry_positions", 120).await?;
+    let positions = state
+        .pg
+        .list_carry_positions(
+            &user.user_id,
+            query.profile_id,
+            query.status,
+            query.limit.unwrap_or(100),
+        )
+        .await
+        .map_err(internal_error)?;
+    let open_count = positions.iter().filter(|p| p.status == "open").count();
+    let total_accrued: rust_decimal::Decimal = positions
+        .iter()
+        .map(|p| p.accrued_funding_usd)
+        .sum();
+    Ok(Json(CarryPositionsPage {
+        positions,
+        open_count,
+        total_accrued_funding_usd: total_accrued.to_string(),
+    }))
+}
+
+async fn get_state(
+    State(state): State<ApiState>,
+    Extension(user): Extension<AuthenticatedUser>,
+) -> ApiResponse<Value> {
+    enforce_limit(&state, &user, "get_state", 240).await?;
+    let snapshot = state
+        .redis
+        .read_snapshot(&user.user_id)
+        .await
+        .map_err(internal_error)?;
+    match snapshot {
+        Some(snapshot) => Ok(Json(serde_json::to_value(snapshot).map_err(|error| {
+            internal_error(anyhow::anyhow!(error.to_string()))
+        })?)),
+        None => Ok(Json(Value::Null)),
+    }
+}
+
+#[derive(Debug, Serialize)]
+struct AutoSweepSettingsResponse {
+    account_id: Uuid,
+    enabled: bool,
+    target_stable: String,
+    threshold_usd: String,
+    min_notional_usd: String,
+    min_reserves: Value,
+    excluded_assets: Value,
+    min_sell_prices: Value,
+    breakeven_safety_bps: String,
+    taker_fee_bps_override: Option<String>,
+    sweep_interval_secs: i64,
+    min_hold_age_secs: i64,
+    convert_style: String,
+    maker_ttl_secs: i64,
+    updated_at_ms: i64,
+}
+
+impl AutoSweepSettingsResponse {
+    fn from_stored(stored: &StoredAutoSweepSettings) -> Self {
+        Self {
+            account_id: stored.account_id,
+            enabled: stored.enabled,
+            target_stable: stored.target_stable.clone(),
+            threshold_usd: stored.threshold_usd.to_string(),
+            min_notional_usd: stored.min_notional_usd.to_string(),
+            min_reserves: stored.min_reserves.clone(),
+            excluded_assets: stored.excluded_assets.clone(),
+            min_sell_prices: stored.min_sell_prices.clone(),
+            breakeven_safety_bps: stored.breakeven_safety_bps.to_string(),
+            taker_fee_bps_override: stored.taker_fee_bps_override.map(|f| f.to_string()),
+            sweep_interval_secs: stored.sweep_interval_secs,
+            min_hold_age_secs: stored.min_hold_age_secs,
+            convert_style: stored.convert_style.clone(),
+            maker_ttl_secs: stored.maker_ttl_secs,
+            updated_at_ms: stored.updated_at_ms,
+        }
+    }
+
+    fn default_for(account_id: Uuid) -> Self {
+        let stored = StoredAutoSweepSettings {
+            account_id,
+            ..Default::default()
+        };
+        Self::from_stored(&stored)
+    }
+}
+
+#[derive(Debug, Deserialize)]
+pub struct AutoSweepUpsertRequest {
+    pub enabled: bool,
+    #[serde(default)]
+    pub target_stable: Option<String>,
+    #[serde(default)]
+    pub threshold_usd: Option<rust_decimal::Decimal>,
+    #[serde(default)]
+    pub min_notional_usd: Option<rust_decimal::Decimal>,
+    #[serde(default)]
+    pub min_reserves: Option<Value>,
+    #[serde(default)]
+    pub excluded_assets: Option<Value>,
+    #[serde(default)]
+    pub min_sell_prices: Option<Value>,
+    #[serde(default)]
+    pub breakeven_safety_bps: Option<rust_decimal::Decimal>,
+    /// `Some(value)` sets the override; `Some(negative)` or absent leaves it.
+    /// The frontend sends a negative sentinel (-1) to clear back to default.
+    #[serde(default)]
+    pub taker_fee_bps_override: Option<rust_decimal::Decimal>,
+    #[serde(default)]
+    pub sweep_interval_secs: Option<i64>,
+    #[serde(default)]
+    pub min_hold_age_secs: Option<i64>,
+    #[serde(default)]
+    pub convert_style: Option<String>,
+    #[serde(default)]
+    pub maker_ttl_secs: Option<i64>,
+}
+
+async fn get_auto_sweep(
+    State(state): State<ApiState>,
+    Extension(user): Extension<AuthenticatedUser>,
+    Path(account_id): Path<Uuid>,
+) -> ApiResponse<AutoSweepSettingsResponse> {
+    enforce_limit(&state, &user, "get_auto_sweep", 60).await?;
+    state
+        .pg
+        .get_exchange_account(&user.user_id, account_id)
+        .await
+        .map_err(internal_error)?
+        .ok_or_else(|| not_found("account not found"))?;
+    let stored = state
+        .pg
+        .get_auto_sweep_settings(&user.user_id, account_id)
+        .await
+        .map_err(internal_error)?;
+    Ok(Json(match stored {
+        Some(stored) => AutoSweepSettingsResponse::from_stored(&stored),
+        None => AutoSweepSettingsResponse::default_for(account_id),
+    }))
+}
+
+async fn upsert_auto_sweep(
+    State(state): State<ApiState>,
+    Extension(user): Extension<AuthenticatedUser>,
+    Path(account_id): Path<Uuid>,
+    Json(request): Json<AutoSweepUpsertRequest>,
+) -> ApiResponse<AutoSweepSettingsResponse> {
+    enforce_limit(&state, &user, "upsert_auto_sweep", 60).await?;
+    state
+        .pg
+        .get_exchange_account(&user.user_id, account_id)
+        .await
+        .map_err(internal_error)?
+        .ok_or_else(|| not_found("account not found"))?;
+
+    let mut stored = state
+        .pg
+        .get_auto_sweep_settings(&user.user_id, account_id)
+        .await
+        .map_err(internal_error)?
+        .unwrap_or(StoredAutoSweepSettings {
+            account_id,
+            user_id: user.user_id.clone(),
+            ..Default::default()
+        });
+
+    stored.account_id = account_id;
+    stored.user_id = user.user_id.clone();
+    stored.enabled = request.enabled;
+    if let Some(target) = request.target_stable {
+        let upper = target.trim().to_uppercase();
+        if upper.is_empty() {
+            return Err(bad_request(anyhow::anyhow!(
+                "target_stable cannot be empty"
+            )));
+        }
+        if !auto_sweep::is_stable(&upper) {
+            return Err(bad_request(anyhow::anyhow!(
+                "target_stable {upper} is not in the supported stablecoin set"
+            )));
+        }
+        stored.target_stable = upper;
+    }
+    if let Some(threshold) = request.threshold_usd {
+        if threshold < rust_decimal::Decimal::ZERO {
+            return Err(bad_request(anyhow::anyhow!(
+                "threshold_usd cannot be negative"
+            )));
+        }
+        stored.threshold_usd = threshold;
+    }
+    if let Some(min_notional) = request.min_notional_usd {
+        if min_notional < rust_decimal::Decimal::ZERO {
+            return Err(bad_request(anyhow::anyhow!(
+                "min_notional_usd cannot be negative"
+            )));
+        }
+        stored.min_notional_usd = min_notional;
+    }
+    if let Some(reserves) = request.min_reserves {
+        if !reserves.is_object() {
+            return Err(bad_request(anyhow::anyhow!(
+                "min_reserves must be an object"
+            )));
+        }
+        stored.min_reserves = reserves;
+    }
+    if let Some(excluded) = request.excluded_assets {
+        if !excluded.is_array() {
+            return Err(bad_request(anyhow::anyhow!(
+                "excluded_assets must be an array"
+            )));
+        }
+        stored.excluded_assets = excluded;
+    }
+    if let Some(min_sell_prices) = request.min_sell_prices {
+        if !min_sell_prices.is_object() {
+            return Err(bad_request(anyhow::anyhow!(
+                "min_sell_prices must be an object"
+            )));
+        }
+        stored.min_sell_prices = min_sell_prices;
+    }
+    if let Some(safety) = request.breakeven_safety_bps {
+        if safety < rust_decimal::Decimal::ZERO {
+            return Err(bad_request(anyhow::anyhow!(
+                "breakeven_safety_bps cannot be negative"
+            )));
+        }
+        stored.breakeven_safety_bps = safety;
+    }
+    if let Some(fee) = request.taker_fee_bps_override {
+        // Negative is the "clear back to default" sentinel.
+        stored.taker_fee_bps_override = if fee < rust_decimal::Decimal::ZERO {
+            None
+        } else {
+            Some(fee)
+        };
+    }
+    if let Some(interval) = request.sweep_interval_secs {
+        if interval < 0 {
+            return Err(bad_request(anyhow::anyhow!(
+                "sweep_interval_secs cannot be negative"
+            )));
+        }
+        stored.sweep_interval_secs = interval;
+    }
+    if let Some(age) = request.min_hold_age_secs {
+        if age < 0 {
+            return Err(bad_request(anyhow::anyhow!(
+                "min_hold_age_secs cannot be negative"
+            )));
+        }
+        stored.min_hold_age_secs = age;
+    }
+    if let Some(style) = request.convert_style {
+        let lower = style.trim().to_ascii_lowercase();
+        if lower != "market" && lower != "maker" {
+            return Err(bad_request(anyhow::anyhow!(
+                "convert_style must be 'market' or 'maker'"
+            )));
+        }
+        stored.convert_style = lower;
+    }
+    if let Some(ttl) = request.maker_ttl_secs {
+        if ttl < 0 {
+            return Err(bad_request(anyhow::anyhow!(
+                "maker_ttl_secs cannot be negative"
+            )));
+        }
+        stored.maker_ttl_secs = ttl;
+    }
+    stored.updated_at_ms = now_ms();
+
+    state
+        .pg
+        .upsert_auto_sweep_settings(&stored)
+        .await
+        .map_err(internal_error)?;
+    Ok(Json(AutoSweepSettingsResponse::from_stored(&stored)))
+}
+
+#[derive(Debug, Deserialize)]
+pub struct ConvertRequest {
+    pub account_id: Uuid,
+    pub from_asset: String,
+    pub amount: rust_decimal::Decimal,
+    #[serde(default)]
+    pub target_stable: Option<String>,
+    /// Bypass the break-even guard and convert even if it locks in a loss.
+    /// Set by the dashboard's "convert anyway" confirmation.
+    #[serde(default)]
+    pub force: bool,
+}
+
+#[derive(Debug, Serialize)]
+struct ConversionsPage {
+    conversions: Vec<ConversionRow>,
+    next_cursor: Option<i64>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct ConversionsQuery {
+    pub account_id: Option<Uuid>,
+    pub source: Option<String>,
+    pub status: Option<String>,
+    pub before: Option<i64>,
+    pub limit: Option<i64>,
+}
+
+async fn post_convert(
+    State(state): State<ApiState>,
+    Extension(user): Extension<AuthenticatedUser>,
+    Json(request): Json<ConvertRequest>,
+) -> ApiResponse<Value> {
+    enforce_limit(&state, &user, "post_convert", 30).await?;
+    if request.amount <= rust_decimal::Decimal::ZERO {
+        return Err(bad_request(anyhow::anyhow!("amount must be positive")));
+    }
+    if request.from_asset.trim().is_empty() {
+        return Err(bad_request(anyhow::anyhow!(
+            "from_asset cannot be empty"
+        )));
+    }
+    let target = request
+        .target_stable
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("USDT")
+        .to_uppercase();
+    if !auto_sweep::is_stable(&target) {
+        return Err(bad_request(anyhow::anyhow!(
+            "target_stable {target} is not in the supported stablecoin set"
+        )));
+    }
+    if request.from_asset.to_uppercase() == target {
+        return Err(bad_request(anyhow::anyhow!(
+            "from_asset and target_stable cannot be the same"
+        )));
+    }
+
+    let result = auto_sweep::manual_convert(
+        &state.pg,
+        &user.user_id,
+        request.account_id,
+        request.from_asset.trim(),
+        request.amount,
+        &target,
+        request.force,
+    )
+    .await
+    .map_err(internal_error)?;
+    Ok(Json(json!({
+        "conversion_id": result.conversion_id,
+        "status": result.status,
+        "failure_reason": result.failure_reason,
+    })))
+}
+
+async fn list_conversions(
+    State(state): State<ApiState>,
+    Extension(user): Extension<AuthenticatedUser>,
+    Query(query): Query<ConversionsQuery>,
+) -> ApiResponse<ConversionsPage> {
+    enforce_limit(&state, &user, "list_conversions", 120).await?;
+    let filter = ConversionFilter {
+        account_id: query.account_id,
+        source: query.source,
+        status: query.status,
+        before_conversion_id: query.before,
+        limit: query.limit.unwrap_or(50),
+    };
+    let conversions = state
+        .pg
+        .list_conversions(&user.user_id, filter)
+        .await
+        .map_err(internal_error)?;
+    let next_cursor = conversions.last().map(|row| row.conversion_id);
+    Ok(Json(ConversionsPage {
+        conversions,
+        next_cursor,
+    }))
+}
+
+async fn enforce_limit(
+    state: &ApiState,
+    user: &AuthenticatedUser,
+    action: &str,
+    requests_per_minute: u32,
+) -> std::result::Result<(), (StatusCode, Json<ApiErrorBody>)> {
+    let key = format!("{}:{action}", user.user_id);
+    if state
+        .rate_limiter
+        .check(&key, RateLimit::per_minute(requests_per_minute))
+        .await
+    {
+        Ok(())
+    } else {
+        Err((
+            StatusCode::TOO_MANY_REQUESTS,
+            Json(ApiErrorBody {
+                error: "rate_limited".to_string(),
+                message: "request rate exceeded".to_string(),
+            }),
+        ))
+    }
+}
+
+fn bad_request(error: anyhow::Error) -> (StatusCode, Json<ApiErrorBody>) {
+    (
+        StatusCode::BAD_REQUEST,
+        Json(ApiErrorBody {
+            error: "bad_request".to_string(),
+            message: error.to_string(),
+        }),
+    )
+}
+
+fn not_found(message: &str) -> (StatusCode, Json<ApiErrorBody>) {
+    (
+        StatusCode::NOT_FOUND,
+        Json(ApiErrorBody {
+            error: "not_found".to_string(),
+            message: message.to_string(),
+        }),
+    )
+}
+
+fn internal_error(error: anyhow::Error) -> (StatusCode, Json<ApiErrorBody>) {
+    (
+        StatusCode::INTERNAL_SERVER_ERROR,
+        Json(ApiErrorBody {
+            error: "internal_error".to_string(),
+            message: error.to_string(),
+        }),
+    )
+}
+
+// --- Subscription-tier enforcement ------------------------------------------
+
+/// Resolve the caller's authoritative entitlement (DB-backed tier + live-risk
+/// acknowledgement), falling back to the JWT `tier` claim if the row is missing.
+async fn entitlement_for(state: &ApiState, user: &AuthenticatedUser) -> UserEntitlement {
+    let fallback = UserTier::from_str_lenient(&user.tier);
+    state.pg.lookup_entitlement(&user.user_id, fallback).await
+}
+
+/// 403 with the count + cap, surfaced to the dashboard panel.
+fn tier_limited(
+    resource: &str,
+    current: usize,
+    limit: u32,
+    tier: UserTier,
+) -> (StatusCode, Json<ApiErrorBody>) {
+    (
+        StatusCode::FORBIDDEN,
+        Json(ApiErrorBody {
+            error: "tier_limit_reached".to_string(),
+            message: format!(
+                "Your {} plan allows up to {} {} (you have {}). Upgrade your EpochalQuant plan to add more.",
+                tier.label(),
+                limit,
+                resource,
+                current
+            ),
+        }),
+    )
+}
+
+/// 403 for a tier-gated capability (e.g. live trading not allowed on this plan).
+fn tier_forbidden(message: impl Into<String>) -> (StatusCode, Json<ApiErrorBody>) {
+    (
+        StatusCode::FORBIDDEN,
+        Json(ApiErrorBody {
+            error: "tier_forbidden".to_string(),
+            message: message.into(),
+        }),
+    )
+}
+
+/// A profile is "live" (real money) when its metadata says `mode=live` and it
+/// is NOT in paper mode. Missing metadata → paper (safe default).
+fn metadata_is_live(meta: &Value) -> bool {
+    let mode_live = meta.get("mode").and_then(Value::as_str) == Some("live");
+    let paper = meta
+        .get("paper_trading")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    mode_live && !paper
+}
+
+/// Gate a live (real-money) profile on tier + the durable risk acknowledgement
+/// (set in the main EpochalQuant dashboard, shared via `public.users`).
+fn check_live_allowed(
+    ent: &UserEntitlement,
+) -> std::result::Result<(), (StatusCode, Json<ApiErrorBody>)> {
+    if !ent.limits.allow_live {
+        return Err(tier_forbidden(format!(
+            "Live (real-money) arbitrage isn't available on the {} plan — it runs in paper mode. Upgrade to trade live.",
+            ent.tier.label()
+        )));
+    }
+    if !ent.risk_acknowledged {
+        return Err(tier_forbidden(
+            "Acknowledge the live-trading risk disclosure in your EpochalQuant dashboard before running a live arbitrage bot.",
+        ));
+    }
+    Ok(())
+}
+
+/// Reject any configured per-trade notional above the tier's ceiling.
+fn check_notional_within_tier(
+    symbols: &[crate::user_profiles::ProfileSymbolRequest],
+    ent: &UserEntitlement,
+) -> std::result::Result<(), (StatusCode, Json<ApiErrorBody>)> {
+    if let Some(max) = symbols
+        .iter()
+        .filter_map(|s| s.trade_notional_usd)
+        .max()
+    {
+        if max > ent.limits.max_trade_notional_usd {
+            return Err(tier_forbidden(format!(
+                "A configured trade notional of ${} exceeds your {} plan cap of ${}. Lower the size or upgrade.",
+                max,
+                ent.tier.label(),
+                ent.limits.max_trade_notional_usd
+            )));
+        }
+    }
+    Ok(())
+}

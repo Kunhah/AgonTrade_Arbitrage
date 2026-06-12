@@ -1,0 +1,2323 @@
+use crate::config::{
+    ExecutionStyle, SymbolConfig, TriangleConfig, min_price_scale_for, venue_max_price_scale,
+    venue_max_quantity_scale, venue_min_notional_quote,
+};
+use crate::domain::{
+    ArbOpportunity, ExchangeId, ExecutionPlan, MarketEvent, PathKey, Quote, Side, Symbol,
+};
+use crate::scoring::{PathStats, ScoringConfig};
+use crate::venue_filters::SymbolFilters;
+use rust_decimal::Decimal;
+use rust_decimal::prelude::ToPrimitive;
+use std::collections::{BTreeSet, HashMap};
+use std::time::{Duration, Instant};
+
+/// How often the maker near-miss diagnostic may log when no opportunity
+/// clears the gate. Throttled because the detection path runs per quote tick.
+const NEARMISS_LOG_EVERY: Duration = Duration::from_secs(15);
+
+/// How often a near-miss may be *recorded to the dashboard* per symbol. Shorter
+/// than the tracing-log cadence so the operator accumulates a richer history to
+/// scroll through, while still keeping the per-tick hot path bounded.
+const NEARMISS_RECORD_EVERY: Duration = Duration::from_secs(5);
+
+/// A leg whose top-of-book price hasn't moved in this long is treated as a
+/// thin / heartbeating feed, not a live market, and excluded from
+/// opportunities. A genuine cross-venue gap on a liquid pair is constantly
+/// re-priced; a price frozen for seconds is the classic source of phantom,
+/// persistent stablecoin "edges" (one venue's stale quote vs another's live
+/// one). Tune against the freshness numbers in the emit log.
+const STALE_QUOTE_AFTER: Duration = Duration::from_secs(5);
+
+/// How often the stale/off-peg rejection diagnostic may log. Throttled like
+/// the near-miss log since the check runs per quote tick.
+const STALE_LOG_EVERY: Duration = Duration::from_secs(15);
+
+/// Gas cost of a venue's leg expressed in bps against the trade notional.
+/// On-chain venues carry a fixed per-fill gas cost (quote currency); a fixed
+/// cost is a larger bps bite on smaller trades, so it must be amortized over
+/// the notional. Returns 0 for CEX venues (no gas) and when no notional basis
+/// is configured (we can't amortize a fixed cost without one).
+fn gas_cost_bps(
+    gas_costs_usd: &HashMap<ExchangeId, Decimal>,
+    venue: &ExchangeId,
+    config: &RuntimeSymbolConfig,
+) -> i64 {
+    let gas = gas_costs_usd.get(venue).copied().unwrap_or(Decimal::ZERO);
+    if gas <= Decimal::ZERO {
+        return 0;
+    }
+    match config.trade_notional_usd {
+        Some(notional) if notional > Decimal::ZERO => ((gas / notional) * Decimal::from(10_000))
+            .round_dp(0)
+            .to_i64()
+            .unwrap_or(0),
+        _ => 0,
+    }
+}
+
+/// True when a leg shouldn't be traded against: its price is frozen (stale
+/// feed) or, for a stable/stable pair, it's quoting off-peg (bad/garbage
+/// data — e.g. a testnet feed pricing a stablecoin at 9.49). Reason string
+/// is for the throttled diagnostic log.
+fn leg_untradeable_reason(level: &QuoteLevel, symbol: &Symbol) -> Option<&'static str> {
+    if level.price_changed_at.elapsed() > STALE_QUOTE_AFTER {
+        return Some("price frozen (stale/thin feed)");
+    }
+    if crate::config::is_stable_pair(&symbol.0)
+        && (level.quote.best_bid < Decimal::new(90, 2)
+            || level.quote.best_ask > Decimal::new(110, 2))
+    {
+        return Some("stablecoin quoting off-peg (bad data)");
+    }
+    None
+}
+
+#[derive(Debug)]
+pub struct Aggregator {
+    configs: HashMap<Symbol, RuntimeSymbolConfig>,
+    books: HashMap<Symbol, AggregatedBook>,
+    cooldowns: HashMap<(Symbol, ExchangeId, ExchangeId), LastFire>,
+    cooldown: Duration,
+    /// Taker (default) or Maker. In maker mode `on_market_event` emits
+    /// [`ExecutionPlan::MakerThenHedge`] opportunities instead of the
+    /// classic cross-venue taker pair.
+    execution_style: ExecutionStyle,
+    /// Per-venue maker fee in bps, keyed by exchange id. Only consulted in
+    /// maker mode. Built alongside the taker fee map in `app.rs`; empty in
+    /// taker mode and in tests that don't opt in.
+    maker_fees_bps: HashMap<ExchangeId, i64>,
+    /// Throttle for the maker near-miss diagnostic. In maker mode, when no
+    /// opportunity clears the gate, we periodically log the *best* gap we
+    /// did see vs. the bar it missed — so the operator can tell whether the
+    /// pair ever gets close (tune fees/edge) or never does (wrong pair).
+    nearmiss_last_log: Option<Instant>,
+    /// Throttle for the stale/off-peg rejection diagnostic — logs which venue
+    /// legs are being excluded as frozen/bad data and for how long, so the
+    /// operator can confirm a phantom gap is a dead feed, not real edge.
+    stale_last_log: Option<Instant>,
+    /// Per-symbol throttle for *recording* a near-miss to the dashboard. The
+    /// detection path runs per quote tick, so without this an idle stablecoin
+    /// pair would flood the near-miss list with near-identical rows. Sampled
+    /// to one record per symbol per `NEARMISS_LOG_EVERY`.
+    nearmiss_last_record: HashMap<Symbol, Instant>,
+    /// The latest near-miss captured for the dashboard, drained by the caller
+    /// (`handle_market_event`) after each `on_market_event` so it can push the
+    /// entry to Redis. `None` on any tick that emitted an opportunity or whose
+    /// near-miss was throttled. See [`Aggregator::take_near_miss`].
+    pending_near_miss: Option<NearMiss>,
+    /// Triangular cycle definitions, consulted only when `execution_style` is
+    /// `Triangular`. Each leg's symbol must also be in `configs` so its book is
+    /// populated. Set via [`Aggregator::with_triangles`].
+    triangles: Vec<TriangleConfig>,
+    /// Per-venue gas cost in quote currency (≈ USD) for one fill — only
+    /// on-chain (DEX) venues are non-zero. Converted to bps against the
+    /// trade notional and charged against the edge, so a CEX↔DEX opportunity
+    /// reflects the swap's gas. Empty for pure-CEX profiles.
+    gas_costs_usd: HashMap<ExchangeId, Decimal>,
+}
+
+#[derive(Debug, Default)]
+struct AggregatedBook {
+    quotes: HashMap<ExchangeId, QuoteLevel>,
+    bids: BTreeSet<(i64, ExchangeId)>,
+    asks: BTreeSet<(i64, ExchangeId)>,
+}
+
+#[derive(Debug, Clone)]
+struct RuntimeSymbolConfig {
+    symbol: Symbol,
+    min_edge_bps_i64: i64,
+    max_quote_age: Duration,
+    /// Already capped against both the family default and any
+    /// venue-reported `tickSize` at construction time, so no further
+    /// `min(...)` is needed at opportunity-build time. May be raised lazily
+    /// (never above `max_price_scale`) once a live price reveals the symbol
+    /// needs finer precision — see `on_market_event`.
+    price_scale: u32,
+    /// Hard ceiling for `price_scale`: the venue-reported `tickSize` ∩ family
+    /// cap. The lazy price-magnitude upgrade never raises `price_scale` above
+    /// this, so live `PRICE_FILTER`s (`-1111: too much precision`) always hold.
+    max_price_scale: u32,
+    trade_size: Decimal,
+    trade_notional_usd: Option<Decimal>,
+    /// Same story as `price_scale` — pre-capped against the family
+    /// default and the strictest `stepSize` reported by any venue that
+    /// trades this symbol.
+    quantity_scale: u32,
+    /// Pre-resolved MIN_NOTIONAL floor in quote currency. Equals the
+    /// venue-reported `minNotional` when available (taking the max across
+    /// venues), otherwise the family default from
+    /// [`crate::config::venue_min_notional_quote`].
+    min_notional: Decimal,
+    /// Pre-resolved minimum order quantity in base currency, derived
+    /// from `LOT_SIZE.minQty` (Binance) or `minSz` (OKX). Only set when
+    /// at least one venue reported it — `None` means no per-qty floor.
+    min_qty: Option<Decimal>,
+    slippage_tolerance_bps: Decimal,
+}
+
+#[derive(Debug, Clone)]
+struct QuoteLevel {
+    quote: Quote,
+    bid_ticks: i64,
+    ask_ticks: i64,
+    /// When this venue's top-of-book *price* (bid/ask ticks) last actually
+    /// changed — carried forward across ticks that re-broadcast the same
+    /// price. `observed_at` only tells us when we last *received* a quote;
+    /// this tells us when the price last *moved*. A large gap here is the
+    /// signature of a thin / heartbeating feed (a stale market masquerading
+    /// as fresh), which produces phantom, persistent cross-venue gaps.
+    price_changed_at: Instant,
+}
+
+/// Record of the last time a given arb path fired, for the per-path
+/// re-fire gate. Couples the wall-clock instant with the exact top-of-book
+/// ticks (buy leg's ask, sell leg's bid) traded at that fire so the engine
+/// can tell a genuinely new edge from the same one re-detected on a
+/// thin/heartbeating feed.
+#[derive(Debug, Clone, Copy)]
+struct LastFire {
+    at: Instant,
+    /// `(buy ask ticks, sell bid ticks)` at the last fire. Compared by the
+    /// price-movement gate: if neither has moved, the "opportunity" is the
+    /// same one re-quoted, not a fresh one. Each leg is `Option` purely for
+    /// defensiveness — both are always present when a fire is recorded.
+    fire_ticks: (Option<i64>, Option<i64>),
+}
+
+impl Aggregator {
+    /// Build without venue-reported filters — falls back to the
+    /// family-default caps in [`crate::config`]. Kept for tests and any
+    /// caller that doesn't have a populated filter map.
+    pub fn new(configs: Vec<SymbolConfig>) -> Self {
+        Self::with_effective_filters(configs, HashMap::new())
+    }
+
+    /// Build with per-symbol filters merged from each venue's
+    /// `exchangeInfo` / `instruments` endpoint. The merged values
+    /// override the family-default caps in [`crate::config`] when
+    /// stricter — the caps still apply as an additional safety net for
+    /// symbols where no venue reported.
+    pub fn with_effective_filters(
+        configs: Vec<SymbolConfig>,
+        effective_filters: HashMap<Symbol, SymbolFilters>,
+    ) -> Self {
+        let configs = configs
+            .into_iter()
+            .map(|config| {
+                let family_price_cap = venue_max_price_scale(&config.symbol.0);
+                let family_qty_cap = venue_max_quantity_scale(&config.symbol.0);
+                let family_min_notional = venue_min_notional_quote(&config.symbol.0);
+                // Strictness chain: user-configured scale ∩ family cap ∩
+                // venue-reported cap. The venue cap is `u32::MAX` when the
+                // adapter didn't return filters, which collapses to a no-op
+                // under `min`.
+                let (venue_price_scale, venue_qty_scale, venue_min_notional, venue_min_qty) =
+                    match effective_filters.get(&config.symbol) {
+                        Some(filters) => (
+                            filters.price_scale,
+                            filters.quantity_scale,
+                            filters.min_notional,
+                            filters.min_qty,
+                        ),
+                        None => (u32::MAX, u32::MAX, None, None),
+                    };
+                // Hard ceiling for the symbol's price precision: the family cap
+                // ∩ the venue-reported tickSize. The configured scale is capped
+                // here, and the lazy magnitude-upgrade in `on_market_event`
+                // never raises `price_scale` above it.
+                let max_price_scale = family_price_cap.min(venue_price_scale);
+                let runtime = RuntimeSymbolConfig {
+                    symbol: config.symbol.clone(),
+                    min_edge_bps_i64: decimal_to_i64(config.min_edge_bps),
+                    max_quote_age: config.max_quote_age,
+                    price_scale: config.price_scale.min(max_price_scale),
+                    max_price_scale,
+                    trade_size: config.trade_size,
+                    trade_notional_usd: config.trade_notional_usd,
+                    quantity_scale: config
+                        .quantity_scale
+                        .min(family_qty_cap)
+                        .min(venue_qty_scale),
+                    // Family default acts as a floor — even if a venue
+                    // reports `$0.01` (or doesn't report at all), we won't
+                    // submit below the conservative family minimum.
+                    min_notional: venue_min_notional
+                        .map(|v| v.max(family_min_notional))
+                        .unwrap_or(family_min_notional),
+                    min_qty: venue_min_qty,
+                    slippage_tolerance_bps: config.slippage_tolerance_bps,
+                };
+                (runtime.symbol.clone(), runtime)
+            })
+            .collect();
+
+        Self {
+            configs,
+            books: HashMap::new(),
+            cooldowns: HashMap::new(),
+            cooldown: Duration::from_millis(500),
+            execution_style: ExecutionStyle::Taker,
+            maker_fees_bps: HashMap::new(),
+            nearmiss_last_log: None,
+            stale_last_log: None,
+            nearmiss_last_record: HashMap::new(),
+            pending_near_miss: None,
+            triangles: Vec::new(),
+            gas_costs_usd: HashMap::new(),
+        }
+    }
+
+    /// Opt this aggregator into triangular detection. `triangles` are the cycle
+    /// definitions; `style` should be [`ExecutionStyle::Triangular`] for them to
+    /// be evaluated. Builder-chained from `app.rs`. A no-op for other styles.
+    pub fn with_triangles(mut self, style: ExecutionStyle, triangles: Vec<TriangleConfig>) -> Self {
+        self.execution_style = style;
+        self.triangles = triangles;
+        self
+    }
+
+    /// Drain the near-miss captured on the most recent `on_market_event`, if
+    /// any. The caller pushes it to the dashboard's Redis list. Returns `None`
+    /// when the last tick emitted an opportunity or its near-miss was throttled.
+    pub fn take_near_miss(&mut self) -> Option<NearMiss> {
+        self.pending_near_miss.take()
+    }
+
+    /// Set per-venue gas costs (quote currency / fill) for the CEX↔DEX path.
+    /// A no-op for pure-CEX profiles (empty map). Builder-chained from app.rs.
+    pub fn with_gas_costs(mut self, gas_costs_usd: HashMap<ExchangeId, Decimal>) -> Self {
+        self.gas_costs_usd = gas_costs_usd;
+        self
+    }
+
+    /// Opt this aggregator into maker-then-hedge detection. `style` comes
+    /// from `ExecutionConfig::execution_style`; `maker_fees_bps` mirrors the
+    /// taker fee map but with each venue's maker rate. A no-op for
+    /// `ExecutionStyle::Taker`. Returns `self` for builder-style chaining
+    /// from `app.rs`.
+    pub fn with_maker_config(
+        mut self,
+        style: ExecutionStyle,
+        maker_fees_bps: HashMap<ExchangeId, i64>,
+    ) -> Self {
+        self.execution_style = style;
+        self.maker_fees_bps = maker_fees_bps;
+        self
+    }
+
+    /// Override the per-path cooldown. The backtester sets this to
+    /// `Duration::ZERO` because it enforces a *recorded-time* cooldown instead —
+    /// the wall-clock cooldown is meaningless when a replay processes hours of
+    /// data in seconds.
+    pub fn set_cooldown(&mut self, cooldown: Duration) {
+        self.cooldown = cooldown;
+    }
+
+    pub fn on_market_event(
+        &mut self,
+        event: MarketEvent,
+        fees_bps: &HashMap<ExchangeId, i64>,
+        path_stats: &HashMap<PathKey, PathStats>,
+        scoring: &ScoringConfig,
+    ) -> Option<ArbOpportunity> {
+        let quote = event.quote;
+        let symbol = quote.symbol.clone();
+        let exchange = quote.exchange.clone();
+
+        // Auto-correct a price_scale too coarse for this symbol's price magnitude.
+        // Raise toward the venue/family ceiling from the live price — never above it,
+        // so live PRICE_FILTERs hold. Monotonic; on a change, drop the symbol's book
+        // so its tick index rebuilds at one consistent scale.
+        if let Some(target) = self.configs.get(&symbol).map(|cfg| {
+            cfg.price_scale
+                .max(min_price_scale_for(quote.best_ask).min(cfg.max_price_scale))
+        }) {
+            if let Some(cfg) = self.configs.get_mut(&symbol) {
+                if target > cfg.price_scale {
+                    cfg.price_scale = target;
+                    self.books.remove(&symbol);
+                }
+            }
+        }
+
+        let config = self.configs.get(&symbol)?;
+        // Upsert the incoming quote under a *short-lived* mutable borrow of
+        // `self.books`, so the triangular path below can read across all
+        // symbols' books without a conflicting outstanding `&mut`.
+        {
+            let level = QuoteLevel {
+                bid_ticks: decimal_price_to_ticks(quote.best_bid, config.price_scale)?,
+                ask_ticks: decimal_price_to_ticks(quote.best_ask, config.price_scale)?,
+                // Seed with the receive time; `upsert` carries forward the prior
+                // change time when the price is unchanged from the last tick.
+                price_changed_at: quote.observed_at,
+                quote,
+            };
+            self.books
+                .entry(symbol.clone())
+                .or_default()
+                .upsert(exchange.clone(), level);
+        }
+
+        let now = Instant::now();
+
+        // Triangular detection is a self-contained path: it reads the three
+        // legs' top-of-book across symbols on a single venue and never uses the
+        // 2-leg `book`/`latest` machinery below. Dispatch here while no `&mut`
+        // borrow of `self.books` is outstanding.
+        if matches!(self.execution_style, ExecutionStyle::Triangular) {
+            return detect_triangular(
+                &self.books,
+                &self.triangles,
+                &self.configs,
+                fees_bps,
+                now,
+                scoring,
+                self.cooldown,
+                &mut self.cooldowns,
+                &mut self.nearmiss_last_record,
+                &mut self.pending_near_miss,
+            );
+        }
+
+        // 2-leg path: re-borrow the current symbol's book immutably.
+        let book = self.books.get(&symbol)?;
+        let latest = book.quotes.get(&exchange)?;
+        if latest.quote.observed_at.elapsed() > config.max_quote_age {
+            return None;
+        }
+
+        // Throttled staleness diagnostic: name any venue leg we're excluding
+        // as frozen/off-peg and how long its price has been stuck. This is the
+        // proof that a persistent phantom gap is a dead feed (e.g. a thin
+        // venue heartbeating a stale stablecoin quote) rather than real edge.
+        let stale_due = self
+            .stale_last_log
+            .map_or(true, |last| now.duration_since(last) >= STALE_LOG_EVERY);
+        if stale_due {
+            let flagged: Vec<(String, &'static str, u64)> = book
+                .quotes
+                .iter()
+                .filter(|(_, level)| level.quote.observed_at.elapsed() <= config.max_quote_age)
+                .filter_map(|(venue, level)| {
+                    leg_untradeable_reason(level, &config.symbol).map(|reason| {
+                        (
+                            venue.0.clone(),
+                            reason,
+                            level.price_changed_at.elapsed().as_millis() as u64,
+                        )
+                    })
+                })
+                .collect();
+            if !flagged.is_empty() {
+                self.stale_last_log = Some(now);
+                for (venue, reason, unchanged_ms) in &flagged {
+                    tracing::info!(
+                        symbol = %config.symbol,
+                        venue = %venue,
+                        reason,
+                        price_unchanged_ms = unchanged_ms,
+                        "excluding leg from arbitrage (a phantom-gap source, not real edge)"
+                    );
+                }
+            }
+        }
+
+        let opportunity = match self.execution_style {
+            // Triangular is fully handled by the early return above; this 2-leg
+            // dispatch is only reached for Taker/Maker. Defensive arm in case
+            // the early return is ever refactored away.
+            ExecutionStyle::Triangular => return None,
+            // Carry is a long-lived position strategy driven by `crate::carry`
+            // + the position manager, not the instant two-leg pair dispatch.
+            ExecutionStyle::Carry => return None,
+            ExecutionStyle::Taker => {
+                match best_candidate(
+                    [
+                        book.best_bid_excluding(&exchange, config.max_quote_age)
+                            .and_then(|best_bid| {
+                                build_opportunity(
+                                    latest,
+                                    best_bid,
+                                    config,
+                                    fees_bps,
+                                    &self.gas_costs_usd,
+                                    now,
+                                    path_stats,
+                                    scoring,
+                                )
+                            }),
+                        book.best_ask_excluding(&exchange, config.max_quote_age)
+                            .and_then(|best_ask| {
+                                build_opportunity(
+                                    best_ask,
+                                    latest,
+                                    config,
+                                    fees_bps,
+                                    &self.gas_costs_usd,
+                                    now,
+                                    path_stats,
+                                    scoring,
+                                )
+                            }),
+                    ]
+                    .into_iter(),
+                ) {
+                    Some(opportunity) => opportunity,
+                    None => {
+                        // No taker pair cleared the gates. Periodically capture
+                        // the closest miss for the dashboard so the operator can
+                        // see *why* this pair isn't trading (gross gap, fees, and
+                        // how far short of the bar it fell). Throttled per-symbol.
+                        let due = self
+                            .nearmiss_last_record
+                            .get(&symbol)
+                            .map_or(true, |last| now.duration_since(*last) >= NEARMISS_RECORD_EVERY);
+                        if due {
+                            // Taker eats slippage on *both* IOC legs, so the
+                            // breakeven bar is 2× the cushion (mirrors the gate
+                            // in `build_opportunity`).
+                            let slippage_bps = config
+                                .slippage_tolerance_bps
+                                .round_dp(0)
+                                .to_i64()
+                                .unwrap_or(0);
+                            let breakeven_bps = if scoring.require_breakeven_edge {
+                                2 * slippage_bps
+                            } else {
+                                0
+                            };
+                            if let Some(miss) = best_taker_nearmiss(
+                                book,
+                                config,
+                                fees_bps,
+                                &self.gas_costs_usd,
+                                config.min_edge_bps_i64,
+                                slippage_bps,
+                                breakeven_bps,
+                            ) {
+                                self.nearmiss_last_record.insert(symbol.clone(), now);
+                                self.pending_near_miss = Some(miss);
+                            }
+                        }
+                        return None;
+                    }
+                }
+            }
+            ExecutionStyle::Maker => {
+                match best_maker_opportunity(
+                    book,
+                    config,
+                    fees_bps,
+                    &self.maker_fees_bps,
+                    &self.gas_costs_usd,
+                    now,
+                    path_stats,
+                    scoring,
+                ) {
+                    Some(opportunity) => opportunity,
+                    None => {
+                        // Nothing cleared the gate. Periodically surface the
+                        // *closest* gap we saw so the operator can tell whether
+                        // the pair ever approaches the bar (→ tune fees/edge)
+                        // or never does (→ wrong pair). Throttled to once per
+                        // 15s across all symbols to keep the hot path quiet.
+                        // Maker leg only eats slippage on the hedge, so the
+                        // breakeven bar is 1× the cushion (mirrors the maker gate).
+                        let slippage_bps = config
+                            .slippage_tolerance_bps
+                            .round_dp(0)
+                            .to_i64()
+                            .unwrap_or(0);
+                        let breakeven_bps = if scoring.require_breakeven_edge {
+                            slippage_bps
+                        } else {
+                            0
+                        };
+                        let log_due = self
+                            .nearmiss_last_log
+                            .map_or(true, |last| now.duration_since(last) >= NEARMISS_LOG_EVERY);
+                        let record_due = self
+                            .nearmiss_last_record
+                            .get(&symbol)
+                            .map_or(true, |last| now.duration_since(*last) >= NEARMISS_RECORD_EVERY);
+                        if log_due || record_due {
+                            if let Some(miss) = best_maker_nearmiss(
+                                book,
+                                config,
+                                fees_bps,
+                                &self.maker_fees_bps,
+                                config.min_edge_bps_i64,
+                                slippage_bps,
+                                breakeven_bps,
+                            ) {
+                                if log_due {
+                                    self.nearmiss_last_log = Some(now);
+                                    tracing::info!(
+                                        symbol = %config.symbol,
+                                        best_gross_gap_bps = miss.gross_spread_bps,
+                                        best_net_edge_bps = miss.net_edge_bps,
+                                        required_min_edge_bps = config.min_edge_bps_i64,
+                                        short_by_bps = miss.short_by_bps,
+                                        buy = %miss.buy_exchange,
+                                        sell = %miss.sell_exchange,
+                                        "maker near-miss: best cross-venue gap fell short of the edge bar (no trade)"
+                                    );
+                                }
+                                if record_due {
+                                    self.nearmiss_last_record.insert(symbol.clone(), now);
+                                    self.pending_near_miss = Some(miss);
+                                }
+                            }
+                        }
+                        return None;
+                    }
+                }
+            }
+        };
+        let cooldown_key = (
+            opportunity.symbol.clone(),
+            opportunity.buy_exchange.clone(),
+            opportunity.sell_exchange.clone(),
+        );
+
+        // The exact top-of-book ticks this fire would trade against: buy at the
+        // buy leg's ask, sell at the sell leg's bid. The price-movement gate
+        // below compares these against the previous fire to distinguish a fresh
+        // edge from the same one re-detected on an unchanged book.
+        let fire_ticks = (
+            book.quotes
+                .get(&opportunity.buy_exchange)
+                .map(|level| level.ask_ticks),
+            book.quotes
+                .get(&opportunity.sell_exchange)
+                .map(|level| level.bid_ticks),
+        );
+
+        if let Some(last) = self.cooldowns.get(&cooldown_key) {
+            // Wall-clock cooldown: never re-fire a path faster than this.
+            if last.at.elapsed() < self.cooldown {
+                return None;
+            }
+            // Price-movement gate. Even once the timer lapses, refuse to
+            // re-fire an *identical* edge: if neither leg's top-of-book has
+            // moved since the last fire, this is the same opportunity re-quoted
+            // by a thin/heartbeating feed, not a new one. Re-trading it churns
+            // paper fills endlessly and, live, books losses on a phantom edge
+            // after the real book has already moved away from the cached quote.
+            // Scoped to live mode (`cooldown > 0`): the backtester runs with a
+            // ZERO wall-clock cooldown and enforces its own recorded-time
+            // gating, so its replay path is left byte-for-byte unchanged.
+            if self.cooldown > Duration::ZERO && last.fire_ticks == fire_ticks {
+                return None;
+            }
+        }
+
+        self.cooldowns.insert(
+            cooldown_key,
+            LastFire {
+                at: now,
+                fire_ticks,
+            },
+        );
+
+        // Freshness diagnostic on the emitted opportunity: show each leg's age
+        // and how long its price has been unchanged. A leg whose price has sat
+        // still for seconds while "producing" an edge is a stale/thin feed, not
+        // a live market — the persistent one-directional gap that looks like
+        // free money but isn't.
+        if let (Some(buy_level), Some(sell_level)) = (
+            book.quotes.get(&opportunity.buy_exchange),
+            book.quotes.get(&opportunity.sell_exchange),
+        ) {
+            tracing::info!(
+                symbol = %opportunity.symbol,
+                buy = %opportunity.buy_exchange,
+                sell = %opportunity.sell_exchange,
+                net_edge_bps = %opportunity.net_edge_bps,
+                gross_spread_bps = %opportunity.gross_spread_bps,
+                buy_quote_age_ms = buy_level.quote.observed_at.elapsed().as_millis() as u64,
+                sell_quote_age_ms = sell_level.quote.observed_at.elapsed().as_millis() as u64,
+                buy_price_unchanged_ms = buy_level.price_changed_at.elapsed().as_millis() as u64,
+                sell_price_unchanged_ms = sell_level.price_changed_at.elapsed().as_millis() as u64,
+                "opportunity emitted (check leg freshness — a price unchanged for seconds is a stale feed)"
+            );
+        }
+
+        Some(opportunity)
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_opportunity(
+    buy_quote: &QuoteLevel,
+    sell_quote: &QuoteLevel,
+    config: &RuntimeSymbolConfig,
+    fees_bps: &HashMap<ExchangeId, i64>,
+    gas_costs_usd: &HashMap<ExchangeId, Decimal>,
+    now: Instant,
+    path_stats: &HashMap<PathKey, PathStats>,
+    scoring: &ScoringConfig,
+) -> Option<ArbOpportunity> {
+    if buy_quote.ask_ticks <= 0 || sell_quote.bid_ticks <= 0 {
+        return None;
+    }
+    // Reject stale (price-frozen) or off-peg legs — the same guard the maker
+    // path uses, so a garbage/testnet quote can't manufacture a taker "edge".
+    if leg_untradeable_reason(buy_quote, &config.symbol).is_some()
+        || leg_untradeable_reason(sell_quote, &config.symbol).is_some()
+    {
+        return None;
+    }
+
+    // Gross spread from the real Decimal touches, NOT the quantized `*_ticks`.
+    // Tick counts lose resolution for low-priced / coarse-scale assets — a
+    // ~$0.10 symbol at price_scale 2 is only ~10 ticks, so a 1-tick gap
+    // misreports as ~1000 bps, which would both misgate the trade and show a
+    // garbage edge on the dashboard. Mirrors `build_maker_candidate`. The
+    // `*_ticks` checked above still guard quote validity and drive book order.
+    let buy_price = buy_quote.quote.best_ask;
+    let sell_price = sell_quote.quote.best_bid;
+    if buy_price <= Decimal::ZERO || sell_price <= buy_price {
+        return None;
+    }
+    let gross_spread_bps_i64 = match (((sell_price - buy_price) / buy_price)
+        * Decimal::from(10_000))
+    .round_dp(0)
+    .to_i64()
+    {
+        Some(value) => value,
+        None => return None,
+    };
+    let buy_fee_bps = fees_bps
+        .get(&buy_quote.quote.exchange)
+        .copied()
+        .unwrap_or_default();
+    let sell_fee_bps = fees_bps
+        .get(&sell_quote.quote.exchange)
+        .copied()
+        .unwrap_or_default();
+    // Gas on any on-chain leg (CEX legs are 0), amortized over the notional.
+    let gas_bps = gas_cost_bps(gas_costs_usd, &buy_quote.quote.exchange, config)
+        + gas_cost_bps(gas_costs_usd, &sell_quote.quote.exchange, config);
+    let net_edge_bps_i64 = gross_spread_bps_i64 - buy_fee_bps - sell_fee_bps - gas_bps;
+    if net_edge_bps_i64 < config.min_edge_bps_i64 {
+        return None;
+    }
+
+    // Hard breakeven gate — see strategy.rs for the full rationale.
+    // Toggleable via `ScoringConfig::require_breakeven_edge`.
+    if scoring.require_breakeven_edge {
+        let slippage_bps_i64 = config
+            .slippage_tolerance_bps
+            .round_dp(0)
+            .to_i64()
+            .unwrap_or(0);
+        if net_edge_bps_i64 < 2 * slippage_bps_i64 {
+            return None;
+        }
+    }
+
+    let path_key = PathKey {
+        symbol: config.symbol.clone(),
+        buy_exchange: buy_quote.quote.exchange.clone(),
+        sell_exchange: sell_quote.quote.exchange.clone(),
+    };
+
+    if let Some(stats) = path_stats.get(&path_key) {
+        if stats.attempts >= scoring.warmup_attempts {
+            let success_rate = stats.success_rate();
+            if success_rate < scoring.min_success_rate {
+                return None;
+            }
+
+            let expected_edge_bps = (Decimal::from(net_edge_bps_i64) * success_rate)
+                - (scoring.miss_penalty_bps
+                    * Decimal::from(stats.hedged_failures + stats.hard_failures)
+                    / Decimal::from(stats.attempts));
+
+            if expected_edge_bps < scoring.min_expected_edge_bps {
+                return None;
+            }
+        }
+    }
+
+    // Sizing: prefer notional-mode (USD / quote-currency cap) when set so a
+    // single number sensibly bounds 1 BTC ($80k), 1 ETH ($2.5k), 1 SOL ($100)
+    // etc. without per-symbol tweaks. Fall back to the legacy base-asset
+    // `trade_size` when notional is None for backwards compatibility.
+    let desired_qty = match config.trade_notional_usd {
+        Some(notional) if buy_quote.quote.best_ask > Decimal::ZERO => {
+            notional / buy_quote.quote.best_ask
+        }
+        _ => config.trade_size,
+    };
+    let unrounded = desired_qty
+        .min(buy_quote.quote.ask_size)
+        .min(sell_quote.quote.bid_size);
+    // Round DOWN to the venue's LOT_SIZE precision. `config.quantity_scale`
+    // was pre-capped in `Aggregator::with_effective_filters` against the
+    // strictest `stepSize` any participating venue reported (plus the
+    // family fallback), so no extra `min` is needed here.
+    let quantity = unrounded.round_dp_with_strategy(
+        config.quantity_scale,
+        rust_decimal::RoundingStrategy::ToZero,
+    );
+    if quantity <= Decimal::ZERO {
+        return None;
+    }
+    // LOT_SIZE.minQty pre-flight when a venue reported one — surfaces a
+    // floor like Binance USDCUSDT's `minQty=1` before we submit.
+    if let Some(min_qty) = config.min_qty {
+        if quantity < min_qty {
+            return None;
+        }
+    }
+    // MIN_NOTIONAL pre-flight — reject opportunities below the venue's
+    // minimum order value so we don't burn an API call on a guaranteed
+    // `-1013: Filter failure: NOTIONAL` rejection.
+    let notional = quantity * buy_quote.quote.best_ask;
+    if notional < config.min_notional {
+        return None;
+    }
+
+    Some(ArbOpportunity {
+        symbol: config.symbol.clone(),
+        buy_exchange: buy_quote.quote.exchange.clone(),
+        sell_exchange: sell_quote.quote.exchange.clone(),
+        buy_price: buy_quote.quote.best_ask,
+        sell_price: sell_quote.quote.best_bid,
+        quantity,
+        gross_spread_bps: Decimal::from(gross_spread_bps_i64),
+        net_edge_bps: Decimal::from(net_edge_bps_i64),
+        buy_fee_bps: Decimal::from(buy_fee_bps),
+        sell_fee_bps: Decimal::from(sell_fee_bps),
+        slippage_tolerance_bps: config.slippage_tolerance_bps,
+        max_quote_age: config.max_quote_age,
+        // Already capped at construction time — see RuntimeSymbolConfig.
+        price_scale: config.price_scale,
+        detected_at: now,
+        db_id: None,
+        plan: ExecutionPlan::Taker,
+    })
+}
+
+/// Scan every fresh cross-venue pair for the best maker-then-hedge
+/// opportunity. For each ordered pair `(maker, hedge)` we evaluate two
+/// structures:
+///   - **maker-buy**: rest a bid on `maker` at its best bid and, on fill,
+///     taker-sell-hedge on `hedge`. Profitable when `hedge.bid` exceeds
+///     `maker.bid` by more than `maker_fee + taker_fee`.
+///   - **maker-sell**: rest an ask on `maker` at its best ask and, on fill,
+///     taker-buy-hedge on `hedge`. Profitable when `maker.ask` exceeds
+///     `hedge.ask` by more than `maker_fee + taker_fee`.
+///
+/// Crucially the maker leg only needs the two venues' *best bid/ask* to
+/// diverge — not the full ask-over-bid cross a taker arb requires — which
+/// is why a 1–3 bps stablecoin dislocation can clear fees here when the
+/// taker path can't. Returns the highest-net-edge candidate, or `None`.
+#[allow(clippy::too_many_arguments)]
+fn best_maker_opportunity(
+    book: &AggregatedBook,
+    config: &RuntimeSymbolConfig,
+    taker_fees_bps: &HashMap<ExchangeId, i64>,
+    maker_fees_bps: &HashMap<ExchangeId, i64>,
+    gas_costs_usd: &HashMap<ExchangeId, Decimal>,
+    now: Instant,
+    path_stats: &HashMap<PathKey, PathStats>,
+    scoring: &ScoringConfig,
+) -> Option<ArbOpportunity> {
+    // Collect only quotes still inside the freshness window — a stale book
+    // on either leg makes the maker price we'd post (and the hedge we'd
+    // chase) fiction.
+    let fresh: Vec<&QuoteLevel> = book
+        .quotes
+        .values()
+        .filter(|level| level.quote.observed_at.elapsed() <= config.max_quote_age)
+        .collect();
+
+    let mut best: Option<ArbOpportunity> = None;
+    for maker in &fresh {
+        for hedge in &fresh {
+            if maker.quote.exchange == hedge.quote.exchange {
+                continue;
+            }
+            for maker_leg in [Side::Buy, Side::Sell] {
+                if let Some(candidate) = build_maker_candidate(
+                    maker,
+                    hedge,
+                    maker_leg,
+                    config,
+                    taker_fees_bps,
+                    maker_fees_bps,
+                    gas_costs_usd,
+                    now,
+                    path_stats,
+                    scoring,
+                ) {
+                    let better = best
+                        .as_ref()
+                        .map(|b| candidate.net_edge_bps > b.net_edge_bps)
+                        .unwrap_or(true);
+                    if better {
+                        best = Some(candidate);
+                    }
+                }
+            }
+        }
+    }
+    best
+}
+
+/// The closest a candidate came to clearing the trade gates, captured for the
+/// near-miss panel so the operator can see *why* a pair isn't trading — the
+/// dominant question for thin stablecoin spreads. All bps are integers;
+/// `net_edge_bps = gross_spread_bps − buy_fee − sell_fee − gas`.
+#[derive(Debug, Clone)]
+pub struct NearMiss {
+    pub symbol: Symbol,
+    /// Which execution path evaluated this miss — `Taker` or `Maker`. Lets the
+    /// dashboard show whether a pair was actually being traded maker-style (and
+    /// therefore which fees applied), so a bot believed to be in maker mode but
+    /// running on taker fees is obvious at a glance.
+    pub execution_style: ExecutionStyle,
+    pub buy_exchange: ExchangeId,
+    pub sell_exchange: ExchangeId,
+    /// Price we'd have bought at (buy-leg ask for taker; the relevant
+    /// maker/hedge price for maker).
+    pub buy_price: Decimal,
+    /// Price we'd have sold at.
+    pub sell_price: Decimal,
+    pub gross_spread_bps: i64,
+    pub buy_fee_bps: i64,
+    pub sell_fee_bps: i64,
+    pub net_edge_bps: i64,
+    /// Configured minimum edge (`min_spread`/`min_edge`) — one input to the
+    /// required-edge bar.
+    pub min_edge_bps: i64,
+    /// Raw per-leg slippage tolerance. The breakeven cushion is a multiple of
+    /// this (2× for taker, 1× for maker); `0` here means no cushion configured.
+    pub slippage_bps: i64,
+    /// The breakeven cushion that must be cleared (multiplier × slippage), or
+    /// `0` when the breakeven gate is disabled — the other input to the bar.
+    pub breakeven_bps: i64,
+    /// The edge bar this near-miss had to clear: `max(min_edge, breakeven)`.
+    pub required_edge_bps: i64,
+    /// How far short the net edge fell (`required_edge_bps − net_edge_bps`,
+    /// clamped at ≥ 0). The single number that answers "how close were we?".
+    pub short_by_bps: i64,
+    /// Human-readable classification of the blocking gate.
+    pub reason: &'static str,
+}
+
+impl NearMiss {
+    /// Assemble a near-miss and classify why it didn't trade. `breakeven_bps`
+    /// is the slippage-cushion bar (0 when the breakeven gate is disabled);
+    /// the required bar is the larger of it and `min_edge_bps`.
+    #[allow(clippy::too_many_arguments)]
+    fn classified(
+        symbol: Symbol,
+        execution_style: ExecutionStyle,
+        buy_exchange: ExchangeId,
+        sell_exchange: ExchangeId,
+        buy_price: Decimal,
+        sell_price: Decimal,
+        gross_spread_bps: i64,
+        buy_fee_bps: i64,
+        sell_fee_bps: i64,
+        net_edge_bps: i64,
+        min_edge_bps: i64,
+        slippage_bps: i64,
+        breakeven_bps: i64,
+    ) -> Self {
+        let required_edge_bps = min_edge_bps.max(breakeven_bps);
+        let reason = if gross_spread_bps <= 0 {
+            "no cross-venue spread (best sell ≤ best buy, before fees)"
+        } else if net_edge_bps < min_edge_bps {
+            "spread too thin to cover fees + min edge"
+        } else if net_edge_bps < breakeven_bps {
+            "below breakeven cushion (net edge < slippage buffer)"
+        } else {
+            "edge cleared — blocked by size/liquidity or scoring"
+        };
+        Self {
+            symbol,
+            execution_style,
+            buy_exchange,
+            sell_exchange,
+            buy_price,
+            sell_price,
+            gross_spread_bps,
+            buy_fee_bps,
+            sell_fee_bps,
+            net_edge_bps,
+            min_edge_bps,
+            slippage_bps,
+            breakeven_bps,
+            required_edge_bps,
+            short_by_bps: (required_edge_bps - net_edge_bps).max(0),
+            reason,
+        }
+    }
+}
+
+/// Scan every fresh venue pair (both maker directions) and return the
+/// highest-net-edge candidate **ignoring** the min-edge / breakeven /
+/// scoring / sizing gates — i.e. the best gap the market actually offered,
+/// even when it wasn't tradeable. Used only by the throttled near-miss log
+/// so the operator can see how far short the pair is falling.
+fn best_maker_nearmiss(
+    book: &AggregatedBook,
+    config: &RuntimeSymbolConfig,
+    taker_fees_bps: &HashMap<ExchangeId, i64>,
+    maker_fees_bps: &HashMap<ExchangeId, i64>,
+    min_edge_bps: i64,
+    slippage_bps: i64,
+    breakeven_bps: i64,
+) -> Option<NearMiss> {
+    let fresh: Vec<&QuoteLevel> = book
+        .quotes
+        .values()
+        .filter(|level| {
+            level.quote.observed_at.elapsed() <= config.max_quote_age
+                && leg_untradeable_reason(level, &config.symbol).is_none()
+        })
+        .collect();
+
+    let mut best: Option<NearMiss> = None;
+    for maker in &fresh {
+        for hedge in &fresh {
+            if maker.quote.exchange == hedge.quote.exchange {
+                continue;
+            }
+            let maker_fee = maker_fees_bps
+                .get(&maker.quote.exchange)
+                .copied()
+                .unwrap_or_default();
+            let hedge_fee = taker_fees_bps
+                .get(&hedge.quote.exchange)
+                .copied()
+                .unwrap_or_default();
+            // Same two structures as build_maker_candidate, but only the raw
+            // gap math — no gates. Tuple: (buy_price, sell_price, reference,
+            // buy_exchange, sell_exchange, buy_fee_bps, sell_fee_bps).
+            let variants = [
+                // maker-buy on `maker`, taker-sell on `hedge`
+                (
+                    maker.quote.best_bid,
+                    hedge.quote.best_bid,
+                    maker.quote.best_bid,
+                    maker.quote.exchange.clone(),
+                    hedge.quote.exchange.clone(),
+                    maker_fee,
+                    hedge_fee,
+                ),
+                // maker-sell on `maker`, taker-buy on `hedge`
+                (
+                    hedge.quote.best_ask,
+                    maker.quote.best_ask,
+                    hedge.quote.best_ask,
+                    hedge.quote.exchange.clone(),
+                    maker.quote.exchange.clone(),
+                    hedge_fee,
+                    maker_fee,
+                ),
+            ];
+            for (low, high, reference, buy_exchange, sell_exchange, buy_fee, sell_fee) in variants {
+                if reference <= Decimal::ZERO || high <= low {
+                    continue;
+                }
+                let gross_bps = match (((high - low) / reference) * Decimal::from(10_000))
+                    .round_dp(0)
+                    .to_i64()
+                {
+                    Some(value) => value,
+                    None => continue,
+                };
+                let net_bps = gross_bps - buy_fee - sell_fee;
+                let better = best
+                    .as_ref()
+                    .map(|b| net_bps > b.net_edge_bps)
+                    .unwrap_or(true);
+                if better {
+                    best = Some(NearMiss::classified(
+                        config.symbol.clone(),
+                        ExecutionStyle::Maker,
+                        buy_exchange,
+                        sell_exchange,
+                        low,
+                        high,
+                        gross_bps,
+                        buy_fee,
+                        sell_fee,
+                        net_bps,
+                        min_edge_bps,
+                        slippage_bps,
+                        breakeven_bps,
+                    ));
+                }
+            }
+        }
+    }
+    best
+}
+
+/// Taker-path equivalent of [`best_maker_nearmiss`]: scan every fresh,
+/// tradeable cross-venue pair and return the one whose net edge came closest
+/// to clearing the bar — **ignoring** the min-edge / breakeven / scoring /
+/// sizing gates. Unlike the opportunity builder this does *not* require a
+/// positive cross: a pair whose best sell bid sits at or below the best buy
+/// ask is reported with a non-positive gross spread so the operator can see
+/// the pair never crosses at all (the most common reason a thin stablecoin
+/// pair just sits there). Returns the highest-net candidate, or `None` when
+/// no fresh tradeable pair exists.
+fn best_taker_nearmiss(
+    book: &AggregatedBook,
+    config: &RuntimeSymbolConfig,
+    fees_bps: &HashMap<ExchangeId, i64>,
+    gas_costs_usd: &HashMap<ExchangeId, Decimal>,
+    min_edge_bps: i64,
+    slippage_bps: i64,
+    breakeven_bps: i64,
+) -> Option<NearMiss> {
+    let fresh: Vec<&QuoteLevel> = book
+        .quotes
+        .values()
+        .filter(|level| {
+            level.quote.observed_at.elapsed() <= config.max_quote_age
+                && leg_untradeable_reason(level, &config.symbol).is_none()
+        })
+        .collect();
+
+    let mut best: Option<NearMiss> = None;
+    for buy in &fresh {
+        for sell in &fresh {
+            if buy.quote.exchange == sell.quote.exchange {
+                continue;
+            }
+            if buy.quote.best_ask <= Decimal::ZERO || sell.quote.best_bid <= Decimal::ZERO {
+                continue;
+            }
+            // Signed gross spread straight from the Decimal touches — see build_opportunity.
+            let gross_bps = match (((sell.quote.best_bid - buy.quote.best_ask)
+                / buy.quote.best_ask)
+                * Decimal::from(10_000))
+            .round_dp(0)
+            .to_i64()
+            {
+                Some(value) => value,
+                None => continue,
+            };
+            let buy_fee = fees_bps
+                .get(&buy.quote.exchange)
+                .copied()
+                .unwrap_or_default();
+            let sell_fee = fees_bps
+                .get(&sell.quote.exchange)
+                .copied()
+                .unwrap_or_default();
+            let gas_bps = gas_cost_bps(gas_costs_usd, &buy.quote.exchange, config)
+                + gas_cost_bps(gas_costs_usd, &sell.quote.exchange, config);
+            let net_bps = gross_bps - buy_fee - sell_fee - gas_bps;
+            let better = best
+                .as_ref()
+                .map(|b| net_bps > b.net_edge_bps)
+                .unwrap_or(true);
+            if better {
+                best = Some(NearMiss::classified(
+                    config.symbol.clone(),
+                    ExecutionStyle::Taker,
+                    buy.quote.exchange.clone(),
+                    sell.quote.exchange.clone(),
+                    buy.quote.best_ask,
+                    sell.quote.best_bid,
+                    gross_bps,
+                    buy_fee,
+                    sell_fee,
+                    net_bps,
+                    min_edge_bps,
+                    slippage_bps,
+                    breakeven_bps,
+                ));
+            }
+        }
+    }
+    best
+}
+
+/// Build a single maker-then-hedge candidate for the `(maker, hedge)` pair
+/// in the given `maker_leg` direction, or `None` if it doesn't clear the
+/// edge/sizing gates. See [`best_maker_opportunity`] for the structures.
+#[allow(clippy::too_many_arguments)]
+fn build_maker_candidate(
+    maker: &QuoteLevel,
+    hedge: &QuoteLevel,
+    maker_leg: Side,
+    config: &RuntimeSymbolConfig,
+    taker_fees_bps: &HashMap<ExchangeId, i64>,
+    maker_fees_bps: &HashMap<ExchangeId, i64>,
+    gas_costs_usd: &HashMap<ExchangeId, Decimal>,
+    now: Instant,
+    path_stats: &HashMap<PathKey, PathStats>,
+    scoring: &ScoringConfig,
+) -> Option<ArbOpportunity> {
+    // Reject stale (price-frozen) or off-peg legs before anything else — these
+    // are the source of phantom persistent stablecoin "edges".
+    if leg_untradeable_reason(maker, &config.symbol).is_some()
+        || leg_untradeable_reason(hedge, &config.symbol).is_some()
+    {
+        return None;
+    }
+    let maker_fee_bps = maker_fees_bps
+        .get(&maker.quote.exchange)
+        .copied()
+        .unwrap_or_default();
+    let hedge_taker_fee_bps = taker_fees_bps
+        .get(&hedge.quote.exchange)
+        .copied()
+        .unwrap_or_default();
+
+    // Resolve the canonical (buy_exchange, sell_exchange) framing the rest
+    // of the system uses, plus the maker resting price, the per-leg fill
+    // prices, the reference price for the gross-spread %, and the depth we
+    // can lean on. `maker_price` is where our post-only order rests; the
+    // hedge fills at the opposite venue's near touch.
+    let (
+        buy_exchange,
+        sell_exchange,
+        buy_price,
+        sell_price,
+        buy_fee_bps,
+        sell_fee_bps,
+        maker_price,
+        spread_ref_price,
+        spread_high,
+        spread_low,
+        depth,
+    ) = match maker_leg {
+        // Rest a BUY on `maker` (fill ≈ maker.bid), taker-SELL on `hedge`
+        // (fill ≈ hedge.bid). We profit when hedge.bid > maker.bid.
+        Side::Buy => (
+            maker.quote.exchange.clone(),
+            hedge.quote.exchange.clone(),
+            maker.quote.best_bid,
+            hedge.quote.best_bid,
+            maker_fee_bps,
+            hedge_taker_fee_bps,
+            maker.quote.best_bid,
+            maker.quote.best_bid,
+            hedge.quote.best_bid,
+            maker.quote.best_bid,
+            hedge.quote.bid_size.min(maker.quote.bid_size),
+        ),
+        // Rest a SELL on `maker` (fill ≈ maker.ask), taker-BUY on `hedge`
+        // (fill ≈ hedge.ask). We profit when maker.ask > hedge.ask.
+        Side::Sell => (
+            hedge.quote.exchange.clone(),
+            maker.quote.exchange.clone(),
+            hedge.quote.best_ask,
+            maker.quote.best_ask,
+            hedge_taker_fee_bps,
+            maker_fee_bps,
+            maker.quote.best_ask,
+            hedge.quote.best_ask,
+            maker.quote.best_ask,
+            hedge.quote.best_ask,
+            hedge.quote.ask_size.min(maker.quote.ask_size),
+        ),
+    };
+
+    if spread_ref_price <= Decimal::ZERO || spread_high <= spread_low {
+        return None;
+    }
+
+    // Gross spread in bps between the two venues' relevant touches.
+    let gross_spread_bps_i64 =
+        (((spread_high - spread_low) / spread_ref_price) * Decimal::from(10_000))
+            .round_dp(0)
+            .to_i64()?;
+    // Gas on the on-chain leg (CEX legs are 0) — the whole point of the
+    // CEX↔DEX path is that one leg is a DEX swap that costs gas.
+    let gas_bps = gas_cost_bps(gas_costs_usd, &buy_exchange, config)
+        + gas_cost_bps(gas_costs_usd, &sell_exchange, config);
+    let net_edge_bps_i64 = gross_spread_bps_i64 - buy_fee_bps - sell_fee_bps - gas_bps;
+    if net_edge_bps_i64 < config.min_edge_bps_i64 {
+        return None;
+    }
+
+    // Breakeven gate. Unlike the taker pair, only ONE leg (the hedge) is a
+    // taker IOC that eats the slippage cushion — the maker leg fills at its
+    // resting limit. So a single slippage cushion must fit inside the edge.
+    if scoring.require_breakeven_edge {
+        let slippage_bps_i64 = config
+            .slippage_tolerance_bps
+            .round_dp(0)
+            .to_i64()
+            .unwrap_or(0);
+        if net_edge_bps_i64 < slippage_bps_i64 {
+            return None;
+        }
+    }
+
+    let path_key = PathKey {
+        symbol: config.symbol.clone(),
+        buy_exchange: buy_exchange.clone(),
+        sell_exchange: sell_exchange.clone(),
+    };
+    if let Some(stats) = path_stats.get(&path_key) {
+        if stats.attempts >= scoring.warmup_attempts {
+            let success_rate = stats.success_rate();
+            if success_rate < scoring.min_success_rate {
+                return None;
+            }
+            let expected_edge_bps = (Decimal::from(net_edge_bps_i64) * success_rate)
+                - (scoring.miss_penalty_bps
+                    * Decimal::from(stats.hedged_failures + stats.hard_failures)
+                    / Decimal::from(stats.attempts));
+            if expected_edge_bps < scoring.min_expected_edge_bps {
+                return None;
+            }
+        }
+    }
+
+    // Sizing mirrors the taker path: notional cap (preferred) or base-asset
+    // `trade_size`, clamped to the depth we can actually lean on at the
+    // maker price and the hedge touch.
+    let desired_qty = match config.trade_notional_usd {
+        Some(notional) if maker_price > Decimal::ZERO => notional / maker_price,
+        _ => config.trade_size,
+    };
+    let quantity = desired_qty
+        .min(depth)
+        .round_dp_with_strategy(config.quantity_scale, rust_decimal::RoundingStrategy::ToZero);
+    if quantity <= Decimal::ZERO {
+        return None;
+    }
+    if let Some(min_qty) = config.min_qty {
+        if quantity < min_qty {
+            return None;
+        }
+    }
+    let notional = quantity * maker_price;
+    if notional < config.min_notional {
+        return None;
+    }
+
+    Some(ArbOpportunity {
+        symbol: config.symbol.clone(),
+        buy_exchange,
+        sell_exchange,
+        buy_price,
+        sell_price,
+        quantity,
+        gross_spread_bps: Decimal::from(gross_spread_bps_i64),
+        net_edge_bps: Decimal::from(net_edge_bps_i64),
+        buy_fee_bps: Decimal::from(buy_fee_bps),
+        sell_fee_bps: Decimal::from(sell_fee_bps),
+        slippage_tolerance_bps: config.slippage_tolerance_bps,
+        max_quote_age: config.max_quote_age,
+        price_scale: config.price_scale,
+        detected_at: now,
+        db_id: None,
+        plan: ExecutionPlan::MakerThenHedge {
+            maker_leg,
+            maker_price,
+        },
+    })
+}
+
+fn decimal_to_i64(value: Decimal) -> i64 {
+    value.round_dp(0).to_i64().unwrap_or_default()
+}
+
+/// Split a pair symbol like `"ETH/BTC"` into `(base, quote)` = `("ETH","BTC")`.
+fn split_pair(symbol: &Symbol) -> Option<(String, String)> {
+    let raw = &symbol.0;
+    let idx = raw.find('/')?;
+    let base = raw[..idx].to_string();
+    let quote = raw[idx + 1..].to_string();
+    if base.is_empty() || quote.is_empty() {
+        return None;
+    }
+    Some((base, quote))
+}
+
+/// Walk a 3-leg cycle, converting 1 unit of `base_asset` through each leg using
+/// top-of-book (ask when the leg buys the pair, bid when it sells). Returns the
+/// gross cycle edge in bps (before fees) and the per-leg prices used, or `None`
+/// if the asset chain doesn't close back to `base_asset` or a price is invalid.
+fn triangular_cycle(
+    triangle: &TriangleConfig,
+    legs: [&QuoteLevel; 3],
+) -> Option<(Decimal, [Decimal; 3])> {
+    let mut amount = Decimal::ONE;
+    let mut held = triangle.base_asset.clone();
+    let mut prices = [Decimal::ZERO; 3];
+    for (i, leg) in triangle.legs.iter().enumerate() {
+        let (base, quote) = split_pair(&leg.symbol)?;
+        let q = legs[i];
+        match leg.side {
+            Side::Buy => {
+                // Spend the `quote` asset to buy `base` at the ask.
+                if held != quote || q.quote.best_ask <= Decimal::ZERO {
+                    return None;
+                }
+                amount /= q.quote.best_ask;
+                prices[i] = q.quote.best_ask;
+                held = base;
+            }
+            Side::Sell => {
+                // Sell the `base` asset for `quote` at the bid.
+                if held != base || q.quote.best_bid <= Decimal::ZERO {
+                    return None;
+                }
+                amount *= q.quote.best_bid;
+                prices[i] = q.quote.best_bid;
+                held = quote;
+            }
+        }
+    }
+    if held != triangle.base_asset {
+        return None;
+    }
+    Some(((amount - Decimal::ONE) * Decimal::from(10_000), prices))
+}
+
+/// Build a triangular opportunity from three fresh quotes if the cycle clears
+/// the edge + breakeven gates. `venue_fee_bps` is the single venue's taker fee
+/// (all three legs trade there). `leg0_cfg` supplies the leg-1 sizing scale.
+fn build_triangular(
+    triangle: &TriangleConfig,
+    legs: [&QuoteLevel; 3],
+    venue_fee_bps: i64,
+    leg0_cfg: &RuntimeSymbolConfig,
+    now: Instant,
+    scoring: &ScoringConfig,
+) -> Option<ArbOpportunity> {
+    let (gross_edge_bps, prices) = triangular_cycle(triangle, legs)?;
+    let total_fee_bps = Decimal::from(venue_fee_bps * 3);
+    let net_edge_bps = gross_edge_bps - total_fee_bps;
+
+    // Edge gate.
+    if net_edge_bps < triangle.min_edge_bps {
+        return None;
+    }
+    // Breakeven gate: 3 IOC legs each eat a slippage cushion.
+    if scoring.require_breakeven_edge
+        && net_edge_bps < triangle.slippage_tolerance_bps * Decimal::from(3)
+    {
+        return None;
+    }
+
+    // Size leg 1 from the notional, depth-clamp to its top-of-book, round down.
+    let notional = triangle.trade_notional_usd?;
+    let leg0_price = prices[0];
+    if leg0_price <= Decimal::ZERO {
+        return None;
+    }
+    let desired_qty = notional / leg0_price;
+    let depth = match triangle.legs[0].side {
+        Side::Buy => legs[0].quote.ask_size,
+        Side::Sell => legs[0].quote.bid_size,
+    };
+    let quantity = desired_qty
+        .min(depth)
+        .round_dp_with_strategy(leg0_cfg.quantity_scale, rust_decimal::RoundingStrategy::ToZero);
+    if quantity <= Decimal::ZERO {
+        return None;
+    }
+
+    let leg_specs: [crate::domain::TriangularLeg; 3] = [
+        crate::domain::TriangularLeg {
+            symbol: triangle.legs[0].symbol.clone(),
+            side: triangle.legs[0].side,
+            limit_price: prices[0],
+            fee_bps: Decimal::from(venue_fee_bps),
+        },
+        crate::domain::TriangularLeg {
+            symbol: triangle.legs[1].symbol.clone(),
+            side: triangle.legs[1].side,
+            limit_price: prices[1],
+            fee_bps: Decimal::from(venue_fee_bps),
+        },
+        crate::domain::TriangularLeg {
+            symbol: triangle.legs[2].symbol.clone(),
+            side: triangle.legs[2].side,
+            limit_price: prices[2],
+            fee_bps: Decimal::from(venue_fee_bps),
+        },
+    ];
+
+    Some(ArbOpportunity {
+        symbol: triangle.legs[0].symbol.clone(),
+        // Single venue: both "exchange" slots carry it so downstream
+        // (cooldown key, recording) treats it as a same-venue cycle.
+        buy_exchange: triangle.venue.clone(),
+        sell_exchange: triangle.venue.clone(),
+        buy_price: prices[0],
+        sell_price: prices[2],
+        quantity,
+        gross_spread_bps: gross_edge_bps.round_dp(2),
+        net_edge_bps: net_edge_bps.round_dp(2),
+        // Stash the full (3-leg) fee total in buy_fee so the dashboard's
+        // "total fees" reads correctly; per-leg detail rides the plan.
+        buy_fee_bps: total_fee_bps,
+        sell_fee_bps: Decimal::ZERO,
+        slippage_tolerance_bps: triangle.slippage_tolerance_bps,
+        max_quote_age: triangle.max_quote_age,
+        price_scale: leg0_cfg.price_scale,
+        detected_at: now,
+        db_id: None,
+        plan: ExecutionPlan::Triangular {
+            venue: triangle.venue.clone(),
+            legs: leg_specs,
+        },
+    })
+}
+
+/// The closest a triangular cycle came to clearing the bar, ignoring the
+/// edge/breakeven/sizing gates — used for the dashboard near-miss panel.
+fn best_triangular_nearmiss(
+    triangles: &[TriangleConfig],
+    books: &HashMap<Symbol, AggregatedBook>,
+    fees_bps: &HashMap<ExchangeId, i64>,
+    scoring: &ScoringConfig,
+) -> Option<NearMiss> {
+    let mut best: Option<NearMiss> = None;
+    for triangle in triangles {
+        let mut quotes: Vec<&QuoteLevel> = Vec::with_capacity(3);
+        for leg in &triangle.legs {
+            let Some(level) = books
+                .get(&leg.symbol)
+                .and_then(|b| b.quotes.get(&triangle.venue))
+            else {
+                break;
+            };
+            if level.quote.observed_at.elapsed() > triangle.max_quote_age
+                || leg_untradeable_reason(level, &leg.symbol).is_some()
+            {
+                break;
+            }
+            quotes.push(level);
+        }
+        if quotes.len() != 3 {
+            continue;
+        }
+        let Some((gross_edge_bps, prices)) =
+            triangular_cycle(triangle, [quotes[0], quotes[1], quotes[2]])
+        else {
+            continue;
+        };
+        let venue_fee = fees_bps.get(&triangle.venue).copied().unwrap_or_default();
+        let total_fee = venue_fee * 3;
+        let net_bps = decimal_to_i64(gross_edge_bps) - total_fee;
+        let slippage_bps = decimal_to_i64(triangle.slippage_tolerance_bps);
+        let breakeven_bps = if scoring.require_breakeven_edge {
+            slippage_bps * 3
+        } else {
+            0
+        };
+        let better = best
+            .as_ref()
+            .map(|b| net_bps > b.net_edge_bps)
+            .unwrap_or(true);
+        if better {
+            best = Some(NearMiss::classified(
+                triangle.legs[0].symbol.clone(),
+                ExecutionStyle::Triangular,
+                triangle.venue.clone(),
+                triangle.venue.clone(),
+                prices[0],
+                prices[2],
+                decimal_to_i64(gross_edge_bps),
+                total_fee,
+                0,
+                net_bps,
+                decimal_to_i64(triangle.min_edge_bps),
+                slippage_bps,
+                breakeven_bps,
+            ));
+        }
+    }
+    best
+}
+
+/// Triangular detection entry point. Reads each configured cycle's three legs
+/// from the shared per-symbol books on the cycle's venue, emits the best
+/// cleared opportunity (gated by a wall-clock cooldown), or records a throttled
+/// near-miss when nothing clears.
+#[allow(clippy::too_many_arguments)]
+fn detect_triangular(
+    books: &HashMap<Symbol, AggregatedBook>,
+    triangles: &[TriangleConfig],
+    configs: &HashMap<Symbol, RuntimeSymbolConfig>,
+    fees_bps: &HashMap<ExchangeId, i64>,
+    now: Instant,
+    scoring: &ScoringConfig,
+    cooldown: Duration,
+    cooldowns: &mut HashMap<(Symbol, ExchangeId, ExchangeId), LastFire>,
+    nearmiss_last_record: &mut HashMap<Symbol, Instant>,
+    pending_near_miss: &mut Option<NearMiss>,
+) -> Option<ArbOpportunity> {
+    let mut best: Option<ArbOpportunity> = None;
+    for triangle in triangles {
+        let mut quotes: Vec<&QuoteLevel> = Vec::with_capacity(3);
+        for leg in &triangle.legs {
+            let Some(level) = books
+                .get(&leg.symbol)
+                .and_then(|b| b.quotes.get(&triangle.venue))
+            else {
+                break;
+            };
+            if level.quote.observed_at.elapsed() > triangle.max_quote_age
+                || leg_untradeable_reason(level, &leg.symbol).is_some()
+            {
+                break;
+            }
+            quotes.push(level);
+        }
+        if quotes.len() != 3 {
+            continue;
+        }
+        let Some(leg0_cfg) = configs.get(&triangle.legs[0].symbol) else {
+            continue;
+        };
+        let venue_fee = fees_bps.get(&triangle.venue).copied().unwrap_or_default();
+        if let Some(opp) = build_triangular(
+            triangle,
+            [quotes[0], quotes[1], quotes[2]],
+            venue_fee,
+            leg0_cfg,
+            now,
+            scoring,
+        ) {
+            let better = best
+                .as_ref()
+                .map(|b| opp.net_edge_bps > b.net_edge_bps)
+                .unwrap_or(true);
+            if better {
+                best = Some(opp);
+            }
+        }
+    }
+
+    if let Some(opp) = best {
+        // Wall-clock per-cycle cooldown (keyed on leg-1 symbol + venue). The
+        // 2-leg price-movement gate doesn't apply cleanly to a 3-leg cycle, so
+        // a plain cooldown is used here.
+        let key = (
+            opp.symbol.clone(),
+            opp.buy_exchange.clone(),
+            opp.sell_exchange.clone(),
+        );
+        if let Some(last) = cooldowns.get(&key) {
+            if cooldown > Duration::ZERO && last.at.elapsed() < cooldown {
+                return None;
+            }
+        }
+        cooldowns.insert(
+            key,
+            LastFire {
+                at: now,
+                fire_ticks: (None, None),
+            },
+        );
+        return Some(opp);
+    }
+
+    // Nothing cleared — capture the closest cycle for the dashboard, throttled
+    // per leg-1 symbol (reusing the near-miss record cadence).
+    if let Some(miss) = best_triangular_nearmiss(triangles, books, fees_bps, scoring) {
+        let due = nearmiss_last_record
+            .get(&miss.symbol)
+            .map_or(true, |last| now.duration_since(*last) >= NEARMISS_RECORD_EVERY);
+        if due {
+            nearmiss_last_record.insert(miss.symbol.clone(), now);
+            *pending_near_miss = Some(miss);
+        }
+    }
+    None
+}
+
+fn decimal_price_to_ticks(value: Decimal, price_scale: u32) -> Option<i64> {
+    let factor = Decimal::from(10_i64.pow(price_scale));
+    (value * factor).round_dp(0).to_i64()
+}
+
+impl AggregatedBook {
+    fn upsert(&mut self, exchange: ExchangeId, mut level: QuoteLevel) {
+        // Pull out the ticks before moving `level` into the quotes map so we
+        // don't have to clone the QuoteLevel just to keep the BTreeSet
+        // indexes in sync — this runs on every quote tick.
+        let bid_ticks = level.bid_ticks;
+        let ask_ticks = level.ask_ticks;
+        // Carry forward the price-change time when this tick repeats the
+        // previous top-of-book. Only a genuine bid/ask move resets it, so
+        // `price_changed_at.elapsed()` measures how long the price has truly
+        // been frozen — independent of how often the venue re-sends it.
+        if let Some(previous) = self.quotes.get(&exchange) {
+            if previous.bid_ticks == bid_ticks && previous.ask_ticks == ask_ticks {
+                level.price_changed_at = previous.price_changed_at;
+            }
+        }
+        if let Some(previous) = self.quotes.insert(exchange.clone(), level) {
+            self.bids.remove(&(previous.bid_ticks, exchange.clone()));
+            self.asks.remove(&(previous.ask_ticks, exchange.clone()));
+        }
+
+        self.bids.insert((bid_ticks, exchange.clone()));
+        self.asks.insert((ask_ticks, exchange));
+    }
+
+    fn best_bid_excluding(
+        &self,
+        exchange: &ExchangeId,
+        max_quote_age: Duration,
+    ) -> Option<&QuoteLevel> {
+        self.bids
+            .iter()
+            .rev()
+            .filter(|(_, candidate_exchange)| candidate_exchange != exchange)
+            .filter_map(|(_, candidate_exchange)| self.quotes.get(candidate_exchange))
+            .find(|level| level.quote.observed_at.elapsed() <= max_quote_age && level.bid_ticks > 0)
+    }
+
+    fn best_ask_excluding(
+        &self,
+        exchange: &ExchangeId,
+        max_quote_age: Duration,
+    ) -> Option<&QuoteLevel> {
+        self.asks
+            .iter()
+            .filter(|(_, candidate_exchange)| candidate_exchange != exchange)
+            .filter_map(|(_, candidate_exchange)| self.quotes.get(candidate_exchange))
+            .find(|level| level.quote.observed_at.elapsed() <= max_quote_age && level.ask_ticks > 0)
+    }
+}
+
+fn best_candidate(
+    candidates: impl Iterator<Item = Option<ArbOpportunity>>,
+) -> Option<ArbOpportunity> {
+    candidates.flatten().max_by(|left, right| {
+        left.net_edge_bps
+            .partial_cmp(&right.net_edge_bps)
+            .unwrap_or(std::cmp::Ordering::Equal)
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Aggregator;
+    use crate::config::SymbolConfig;
+    use crate::domain::{ExchangeId, MarketEvent, Quote, Symbol};
+    use crate::scoring::ScoringConfig;
+    use rust_decimal::Decimal;
+    use rust_decimal_macros::dec;
+    use std::collections::HashMap;
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn triangular_cycle_computes_gross_edge_bps() {
+        use crate::config::{TriangleConfig, TriangleLegConfig};
+        use crate::domain::Side;
+
+        let venue = ExchangeId::new("binance");
+        let mk = |sym: &str, bid: Decimal, ask: Decimal| super::QuoteLevel {
+            quote: Quote {
+                exchange: venue.clone(),
+                symbol: Symbol::new(sym),
+                best_bid: bid,
+                best_ask: ask,
+                bid_size: dec!(1000),
+                ask_size: dec!(1000),
+                observed_at: Instant::now(),
+            },
+            bid_ticks: 0,
+            ask_ticks: 0,
+            price_changed_at: Instant::now(),
+        };
+        let triangle = TriangleConfig {
+            venue: venue.clone(),
+            legs: [
+                TriangleLegConfig {
+                    symbol: Symbol::new("BTC/USDT"),
+                    side: Side::Buy,
+                },
+                TriangleLegConfig {
+                    symbol: Symbol::new("ETH/BTC"),
+                    side: Side::Buy,
+                },
+                TriangleLegConfig {
+                    symbol: Symbol::new("ETH/USDT"),
+                    side: Side::Sell,
+                },
+            ],
+            base_asset: "USDT".to_string(),
+            min_edge_bps: dec!(5),
+            trade_notional_usd: Some(dec!(100)),
+            slippage_tolerance_bps: dec!(1),
+            max_quote_age: Duration::from_secs(5),
+        };
+        // 1 USDT -> /100 = 0.01 BTC -> /0.05 = 0.2 ETH -> *5.01 = 1.002 USDT.
+        // Fair ETH/USDT would be 5.00; selling at 5.01 is a ~20 bps gross cycle.
+        let l0 = mk("BTC/USDT", dec!(99.9), dec!(100));
+        let l1 = mk("ETH/BTC", dec!(0.0499), dec!(0.05));
+        let l2 = mk("ETH/USDT", dec!(5.01), dec!(5.02));
+        let (gross, prices) =
+            super::triangular_cycle(&triangle, [&l0, &l1, &l2]).expect("cycle should close");
+        assert_eq!(prices[0], dec!(100));
+        assert_eq!(prices[2], dec!(5.01));
+        assert!((gross - dec!(20)).abs() < dec!(0.01), "gross={gross}");
+
+        // A broken chain (wrong base asset) must not produce a cycle.
+        let mut bad = triangle.clone();
+        bad.base_asset = "BTC".to_string();
+        assert!(super::triangular_cycle(&bad, [&l0, &l1, &l2]).is_none());
+    }
+
+    fn make_event(
+        exchange: &str,
+        symbol: &Symbol,
+        bid: Decimal,
+        ask: Decimal,
+        size: Decimal,
+    ) -> MarketEvent {
+        MarketEvent {
+            quote: Quote {
+                exchange: ExchangeId::new(exchange),
+                symbol: symbol.clone(),
+                best_bid: bid,
+                best_ask: ask,
+                bid_size: size,
+                ask_size: size,
+                observed_at: Instant::now(),
+            },
+        }
+    }
+
+    #[test]
+    fn selects_best_cross_venue_edge() {
+        let symbol = Symbol::new("WETH/USDC");
+        let mut aggregator = Aggregator::new(vec![SymbolConfig {
+            symbol: symbol.clone(),
+            min_edge_bps: dec!(5),
+            max_quote_age: Duration::from_secs(1),
+            price_scale: 2,
+            trade_size: dec!(1),
+            slippage_tolerance_bps: dec!(0),
+            trade_notional_usd: None,
+            quantity_scale: 4,
+        }]);
+        aggregator.cooldown = Duration::ZERO;
+        let scoring = ScoringConfig {
+            min_success_rate: dec!(0.3),
+            min_expected_edge_bps: dec!(1),
+            miss_penalty_bps: dec!(5),
+            warmup_attempts: 3,
+            require_breakeven_edge: true,
+        };
+
+        let mut fees = HashMap::new();
+        fees.insert(ExchangeId::new("sushi"), 20);
+        fees.insert(ExchangeId::new("pancake"), 20);
+
+        assert!(
+            aggregator
+                .on_market_event(
+                    make_event("sushi", &symbol, dec!(3498), dec!(3500), dec!(5)),
+                    &fees,
+                    &HashMap::new(),
+                    &scoring,
+                )
+                .is_none()
+        );
+
+        let opportunity = aggregator
+            .on_market_event(
+                make_event("pancake", &symbol, dec!(3520), dec!(3522), dec!(5)),
+                &fees,
+                &HashMap::new(),
+                &scoring,
+            )
+            .expect("expected arbitrage edge");
+
+        assert_eq!(opportunity.buy_exchange, ExchangeId::new("sushi"));
+        assert_eq!(opportunity.sell_exchange, ExchangeId::new("pancake"));
+        assert!(opportunity.net_edge_bps > dec!(5));
+    }
+
+    #[test]
+    fn near_miss_gross_from_decimal_not_ticks_on_subdollar() {
+        // Two non-crossing venues for a sub-dollar symbol at a coarse
+        // price_scale: 2 (ask 0.0950 > bid 0.0949 on both). With the old
+        // tick-based math this ~10-tick price misreported the 1-tick gap as
+        // ~-1000 bps; from the Decimal touches the real gap is ~-10.5 bps.
+        let symbol = Symbol::new("ABC/USDT");
+        let mut aggregator = Aggregator::new(vec![SymbolConfig {
+            symbol: symbol.clone(),
+            min_edge_bps: dec!(5),
+            max_quote_age: Duration::from_secs(1),
+            price_scale: 2,
+            trade_size: dec!(1),
+            slippage_tolerance_bps: dec!(0),
+            trade_notional_usd: None,
+            quantity_scale: 4,
+        }]);
+        aggregator.cooldown = Duration::ZERO;
+        let scoring = ScoringConfig {
+            min_success_rate: dec!(0.3),
+            min_expected_edge_bps: dec!(1),
+            miss_penalty_bps: dec!(5),
+            warmup_attempts: 3,
+            require_breakeven_edge: true,
+        };
+        let fees = HashMap::new();
+
+        // First venue seeds the book (single leg → no pair, no near-miss yet).
+        assert!(
+            aggregator
+                .on_market_event(
+                    make_event("binance", &symbol, dec!(0.0949), dec!(0.0950), dec!(1000)),
+                    &fees,
+                    &HashMap::new(),
+                    &scoring,
+                )
+                .is_none()
+        );
+        // Second venue completes the (non-crossing) pair → a near-miss is recorded.
+        assert!(
+            aggregator
+                .on_market_event(
+                    make_event("bybit", &symbol, dec!(0.0949), dec!(0.0950), dec!(1000)),
+                    &fees,
+                    &HashMap::new(),
+                    &scoring,
+                )
+                .is_none()
+        );
+
+        let miss = aggregator
+            .take_near_miss()
+            .expect("a near-miss should be recorded for the non-crossing pair");
+        assert!(
+            miss.gross_spread_bps > -50 && miss.gross_spread_bps < 0,
+            "gross should be the real ~-10 bps from Decimal touches, not -1000; got {}",
+            miss.gross_spread_bps
+        );
+    }
+
+    #[test]
+    fn price_scale_raised_to_venue_ceiling_for_subdollar() {
+        // A $0.49 symbol shipped with a coarse profile price_scale: 2. The
+        // unknown-pair family cap is 4, so once a live price arrives the lazy
+        // magnitude upgrade must raise the emitted opportunity's price_scale to
+        // 4 (not stay at 2, which would round IOC limits to whole cents).
+        let symbol = Symbol::new("ABC/USDT");
+        let mut aggregator = Aggregator::new(vec![SymbolConfig {
+            symbol: symbol.clone(),
+            min_edge_bps: dec!(5),
+            max_quote_age: Duration::from_secs(1),
+            price_scale: 2,
+            trade_size: dec!(100),
+            slippage_tolerance_bps: dec!(0),
+            trade_notional_usd: None,
+            quantity_scale: 0,
+        }]);
+        aggregator.cooldown = Duration::ZERO;
+        let scoring = ScoringConfig {
+            min_success_rate: dec!(0.3),
+            min_expected_edge_bps: dec!(1),
+            miss_penalty_bps: dec!(5),
+            warmup_attempts: 3,
+            require_breakeven_edge: true,
+        };
+        let fees = HashMap::new();
+
+        // Cheap buy leg, then a rich sell leg ~40 bps above → a crossing edge.
+        assert!(
+            aggregator
+                .on_market_event(
+                    make_event("binance", &symbol, dec!(0.4899), dec!(0.4900), dec!(1000)),
+                    &fees,
+                    &HashMap::new(),
+                    &scoring,
+                )
+                .is_none()
+        );
+        let opportunity = aggregator
+            .on_market_event(
+                make_event("bybit", &symbol, dec!(0.4920), dec!(0.4921), dec!(1000)),
+                &fees,
+                &HashMap::new(),
+                &scoring,
+            )
+            .expect("expected a crossing arbitrage edge");
+
+        assert_eq!(
+            opportunity.price_scale, 4,
+            "price_scale should be raised from the profile's 2 to the family cap 4"
+        );
+    }
+
+    #[test]
+    fn price_move_gate_suppresses_unchanged_refire() {
+        let symbol = Symbol::new("WETH/USDC");
+        let mut aggregator = Aggregator::new(vec![SymbolConfig {
+            symbol: symbol.clone(),
+            min_edge_bps: dec!(5),
+            max_quote_age: Duration::from_secs(1),
+            price_scale: 2,
+            trade_size: dec!(1),
+            slippage_tolerance_bps: dec!(0),
+            trade_notional_usd: None,
+            quantity_scale: 4,
+        }]);
+        // Tiny but non-zero cooldown: the wall-clock timer is satisfied between
+        // calls, so this test exercises the price-movement gate in isolation.
+        // (Zero cooldown is the backtester sentinel that disables this gate.)
+        aggregator.cooldown = Duration::from_nanos(1);
+        let scoring = ScoringConfig {
+            min_success_rate: dec!(0.3),
+            min_expected_edge_bps: dec!(1),
+            miss_penalty_bps: dec!(5),
+            warmup_attempts: 3,
+            require_breakeven_edge: true,
+        };
+
+        let mut fees = HashMap::new();
+        fees.insert(ExchangeId::new("sushi"), 20);
+        fees.insert(ExchangeId::new("pancake"), 20);
+
+        // Seed the cheap buy leg; no cross-venue counterpart yet.
+        assert!(
+            aggregator
+                .on_market_event(
+                    make_event("sushi", &symbol, dec!(3498), dec!(3500), dec!(5)),
+                    &fees,
+                    &HashMap::new(),
+                    &scoring,
+                )
+                .is_none()
+        );
+
+        // The rich sell leg completes the cross — first fire is allowed.
+        assert!(
+            aggregator
+                .on_market_event(
+                    make_event("pancake", &symbol, dec!(3520), dec!(3522), dec!(5)),
+                    &fees,
+                    &HashMap::new(),
+                    &scoring,
+                )
+                .is_some(),
+            "the first detection of a fresh edge should fire"
+        );
+
+        // Same quote re-broadcast: identical top-of-book ticks on both legs.
+        // The timer has lapsed (1 ns cooldown) but the edge has not changed, so
+        // the price-movement gate must suppress this re-fire.
+        assert!(
+            aggregator
+                .on_market_event(
+                    make_event("pancake", &symbol, dec!(3520), dec!(3522), dec!(5)),
+                    &fees,
+                    &HashMap::new(),
+                    &scoring,
+                )
+                .is_none(),
+            "an unchanged edge must not re-fire even after the cooldown elapses"
+        );
+
+        // The sell leg's price genuinely moves — a new edge — so firing resumes.
+        assert!(
+            aggregator
+                .on_market_event(
+                    make_event("pancake", &symbol, dec!(3525), dec!(3527), dec!(5)),
+                    &fees,
+                    &HashMap::new(),
+                    &scoring,
+                )
+                .is_some(),
+            "a moved top-of-book is a fresh edge and should fire again"
+        );
+    }
+
+    fn stable_symbol() -> Symbol {
+        Symbol::new("USDC/USDT")
+    }
+
+    fn maker_aggregator() -> Aggregator {
+        use crate::config::ExecutionStyle;
+        let mut maker_fees = HashMap::new();
+        maker_fees.insert(ExchangeId::new("binance"), 0);
+        maker_fees.insert(ExchangeId::new("mexc"), 0);
+        let mut aggregator = Aggregator::new(vec![SymbolConfig {
+            symbol: stable_symbol(),
+            min_edge_bps: dec!(2),
+            max_quote_age: Duration::from_secs(1),
+            price_scale: 5,
+            trade_size: dec!(500),
+            slippage_tolerance_bps: dec!(1),
+            trade_notional_usd: Some(dec!(500)),
+            quantity_scale: 1,
+        }])
+        .with_maker_config(ExecutionStyle::Maker, maker_fees);
+        aggregator.cooldown = Duration::ZERO;
+        aggregator
+    }
+
+    fn permissive_scoring() -> ScoringConfig {
+        ScoringConfig {
+            min_success_rate: dec!(0.3),
+            min_expected_edge_bps: dec!(0),
+            miss_penalty_bps: dec!(1),
+            warmup_attempts: 3,
+            require_breakeven_edge: true,
+        }
+    }
+
+    #[test]
+    fn maker_mode_finds_edge_a_taker_pair_cannot() {
+        // Books overlap (no ask-over-bid cross → zero taker edge) but the
+        // bids diverge by ~6 bps. With 0 maker fee + 5 bps taker hedge that
+        // still clears, so maker mode must surface a maker-buy on the venue
+        // with the lower bid, hedged on the higher.
+        let symbol = stable_symbol();
+        let mut aggregator = maker_aggregator();
+        let scoring = permissive_scoring();
+        let mut taker_fees = HashMap::new();
+        taker_fees.insert(ExchangeId::new("binance"), 5);
+        taker_fees.insert(ExchangeId::new("mexc"), 5);
+
+        // Bids diverge 10 bps (binance 1.00000 vs mexc 1.00100) but the asks
+        // are set wide enough that no taker buy/sell pair crosses — so this is
+        // a maker-only edge. Net ≈ 10 gross − 0 maker − 5 taker = 5 bps.
+        aggregator.on_market_event(
+            make_event("binance", &symbol, dec!(1.00000), dec!(1.00150), dec!(100000)),
+            &taker_fees,
+            &HashMap::new(),
+            &scoring,
+        );
+        let opp = aggregator
+            .on_market_event(
+                make_event("mexc", &symbol, dec!(1.00100), dec!(1.00200), dec!(100000)),
+                &taker_fees,
+                &HashMap::new(),
+                &scoring,
+            )
+            .expect("maker opportunity expected from diverging bids");
+
+        match opp.plan {
+            crate::domain::ExecutionPlan::MakerThenHedge { maker_leg, .. } => {
+                // Rest the buy on the cheaper bid (binance), hedge-sell on mexc.
+                assert_eq!(maker_leg, crate::domain::Side::Buy);
+                assert_eq!(opp.buy_exchange, ExchangeId::new("binance"));
+                assert_eq!(opp.sell_exchange, ExchangeId::new("mexc"));
+            }
+            other => panic!("expected MakerThenHedge plan, got {other:?}"),
+        }
+        // ~6 bps gross − 0 maker − 5 taker ≈ 1 bp net; must be > 0 and ≥ min_edge.
+        assert!(opp.net_edge_bps >= dec!(2));
+    }
+
+    #[test]
+    fn maker_mode_skips_when_fees_swamp_the_bid_divergence() {
+        // Same 6 bps bid divergence but a 5 bps maker fee + 5 bps taker hedge
+        // (10 bps round trip) swamps it → no opportunity.
+        let symbol = stable_symbol();
+        use crate::config::ExecutionStyle;
+        let mut maker_fees = HashMap::new();
+        maker_fees.insert(ExchangeId::new("binance"), 5);
+        maker_fees.insert(ExchangeId::new("mexc"), 5);
+        let mut aggregator = Aggregator::new(vec![SymbolConfig {
+            symbol: symbol.clone(),
+            min_edge_bps: dec!(2),
+            max_quote_age: Duration::from_secs(1),
+            price_scale: 5,
+            trade_size: dec!(500),
+            slippage_tolerance_bps: dec!(1),
+            trade_notional_usd: Some(dec!(500)),
+            quantity_scale: 1,
+        }])
+        .with_maker_config(ExecutionStyle::Maker, maker_fees);
+        aggregator.cooldown = Duration::ZERO;
+        let scoring = permissive_scoring();
+        let mut taker_fees = HashMap::new();
+        taker_fees.insert(ExchangeId::new("binance"), 5);
+        taker_fees.insert(ExchangeId::new("mexc"), 5);
+
+        aggregator.on_market_event(
+            make_event("binance", &symbol, dec!(1.00000), dec!(1.00040), dec!(100000)),
+            &taker_fees,
+            &HashMap::new(),
+            &scoring,
+        );
+        let opp = aggregator.on_market_event(
+            make_event("mexc", &symbol, dec!(1.00060), dec!(1.00080), dec!(100000)),
+            &taker_fees,
+            &HashMap::new(),
+            &scoring,
+        );
+        assert!(opp.is_none(), "fees should swamp the bid divergence");
+    }
+
+    #[test]
+    fn maker_mode_excludes_off_peg_stablecoin_leg() {
+        // Reproduces the testnet/garbage-feed bug: one venue quotes a
+        // stablecoin wildly off peg (9.49). Without the guard this is a
+        // gigantic phantom edge; with it, that leg is excluded and no
+        // opportunity is produced.
+        let symbol = stable_symbol();
+        let mut aggregator = maker_aggregator();
+        let scoring = permissive_scoring();
+        let mut taker_fees = HashMap::new();
+        taker_fees.insert(ExchangeId::new("binance"), 5);
+        taker_fees.insert(ExchangeId::new("mexc"), 5);
+
+        aggregator.on_market_event(
+            make_event("binance", &symbol, dec!(1.00000), dec!(1.00020), dec!(100000)),
+            &taker_fees,
+            &HashMap::new(),
+            &scoring,
+        );
+        let opp = aggregator.on_market_event(
+            make_event("mexc", &symbol, dec!(9.49000), dec!(9.49200), dec!(100000)),
+            &taker_fees,
+            &HashMap::new(),
+            &scoring,
+        );
+        assert!(opp.is_none(), "off-peg stablecoin leg must be excluded");
+    }
+
+    #[test]
+    fn gas_cost_can_kill_a_marginal_cex_dex_edge() {
+        // A ~10 bps cross-venue gap (buy cex @100.00, sell dex @100.10) is a
+        // real taker opportunity with no gas. Charge $1 of gas on the DEX leg
+        // over a $1000 notional (= 10 bps) and it must vanish.
+        let symbol = Symbol::new("AAA/USDT");
+        let scoring = permissive_scoring();
+        let mut fees = HashMap::new();
+        fees.insert(ExchangeId::new("cex"), 0);
+        fees.insert(ExchangeId::new("dex"), 0);
+        let make = || {
+            let mut a = Aggregator::new(vec![SymbolConfig {
+                symbol: symbol.clone(),
+                min_edge_bps: dec!(2),
+                max_quote_age: Duration::from_secs(1),
+                price_scale: 2,
+                trade_size: dec!(1),
+                slippage_tolerance_bps: dec!(0),
+                trade_notional_usd: Some(dec!(1000)),
+                quantity_scale: 4,
+            }]);
+            a.cooldown = Duration::ZERO;
+            a
+        };
+
+        let mut no_gas = make();
+        no_gas.on_market_event(
+            make_event("cex", &symbol, dec!(99.90), dec!(100.00), dec!(100)),
+            &fees,
+            &HashMap::new(),
+            &scoring,
+        );
+        let opp = no_gas.on_market_event(
+            make_event("dex", &symbol, dec!(100.10), dec!(100.20), dec!(100)),
+            &fees,
+            &HashMap::new(),
+            &scoring,
+        );
+        assert!(opp.is_some(), "10 bps gap is an opportunity without gas");
+
+        let mut gas = HashMap::new();
+        gas.insert(ExchangeId::new("dex"), dec!(1)); // $1 / $1000 = 10 bps
+        let mut with_gas = make().with_gas_costs(gas);
+        with_gas.on_market_event(
+            make_event("cex", &symbol, dec!(99.90), dec!(100.00), dec!(100)),
+            &fees,
+            &HashMap::new(),
+            &scoring,
+        );
+        let opp = with_gas.on_market_event(
+            make_event("dex", &symbol, dec!(100.10), dec!(100.20), dec!(100)),
+            &fees,
+            &HashMap::new(),
+            &scoring,
+        );
+        assert!(opp.is_none(), "gas on the DEX leg should erase the marginal edge");
+    }
+
+    #[test]
+    fn skips_same_exchange_and_uses_next_best_venue() {
+        let symbol = Symbol::new("BTC/USDT");
+        let mut aggregator = Aggregator::new(vec![SymbolConfig {
+            symbol: symbol.clone(),
+            min_edge_bps: dec!(5),
+            max_quote_age: Duration::from_secs(1),
+            price_scale: 2,
+            trade_size: dec!(1),
+            slippage_tolerance_bps: dec!(0),
+            trade_notional_usd: None,
+            quantity_scale: 4,
+        }]);
+        let scoring = ScoringConfig {
+            min_success_rate: dec!(0.3),
+            min_expected_edge_bps: dec!(1),
+            miss_penalty_bps: dec!(5),
+            warmup_attempts: 3,
+            require_breakeven_edge: true,
+        };
+
+        let mut fees = HashMap::new();
+        fees.insert(ExchangeId::new("alpha"), 0);
+        fees.insert(ExchangeId::new("beta"), 0);
+        fees.insert(ExchangeId::new("gamma"), 0);
+
+        assert!(
+            aggregator
+                .on_market_event(
+                    make_event("alpha", &symbol, dec!(101), dec!(102), dec!(1)),
+                    &fees,
+                    &HashMap::new(),
+                    &scoring,
+                )
+                .is_none()
+        );
+        assert!(
+            aggregator
+                .on_market_event(
+                    make_event("beta", &symbol, dec!(102), dec!(103), dec!(1)),
+                    &fees,
+                    &HashMap::new(),
+                    &scoring,
+                )
+                .is_none()
+        );
+
+        let opportunity = aggregator
+            .on_market_event(
+                make_event("beta", &symbol, dec!(110), dec!(111), dec!(1)),
+                &fees,
+                &HashMap::new(),
+                &scoring,
+            )
+            .expect("expected opportunity against second venue");
+
+        assert_eq!(opportunity.buy_exchange, ExchangeId::new("alpha"));
+        assert_eq!(opportunity.sell_exchange, ExchangeId::new("beta"));
+
+        let opportunity = aggregator
+            .on_market_event(
+                make_event("gamma", &symbol, dec!(109), dec!(110), dec!(1)),
+                &fees,
+                &HashMap::new(),
+                &scoring,
+            )
+            .expect("expected opportunity");
+
+        assert_eq!(opportunity.buy_exchange, ExchangeId::new("alpha"));
+        assert_eq!(opportunity.sell_exchange, ExchangeId::new("gamma"));
+    }
+}

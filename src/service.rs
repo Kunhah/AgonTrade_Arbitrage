@@ -1,0 +1,99 @@
+use std::sync::Arc;
+use std::time::Duration;
+
+use anyhow::Result;
+use tokio::sync::watch;
+
+use crate::api::{ApiState, serve};
+use crate::auto_sweep;
+use crate::database::{BOT_LEADER_LOCK_KEY, LeaderHandle, PgClient, RedisStateClient};
+use crate::runtime::UserBotManager;
+use crate::security::{AuthService, RateLimiter};
+
+pub async fn run_from_env() -> Result<()> {
+    let bind_addr = std::env::var("ARB_API_BIND").unwrap_or_else(|_| "0.0.0.0:8080".to_string());
+    let pg = PgClient::from_env().await?;
+    let redis = RedisStateClient::from_env().await?;
+    let auth = Arc::new(AuthService::from_env()?);
+    let manager = UserBotManager::new(pg.clone(), redis.clone());
+
+    // Two layers of safety against double-trading across replicas:
+    //   1. ARB_RUN_PROFILES — operator intent (per Dokploy service)
+    //   2. Postgres advisory lock — hard guarantee even if (1) is misset
+    let wants_to_trade = std::env::var("ARB_RUN_PROFILES")
+        .map(|value| !matches!(value.trim().to_ascii_lowercase().as_str(), "0" | "false" | "no"))
+        .unwrap_or(true);
+
+    if wants_to_trade {
+        match pg.try_become_leader(BOT_LEADER_LOCK_KEY).await? {
+            Some(handle) => {
+                tracing::info!("acquired trading leader lock — starting profile workers");
+                manager.start_active_profiles().await?;
+                spawn_leader_keepalive(handle);
+
+                // Auto-sweep runs only on the leader replica — otherwise two
+                // replicas would each try to convert the same balance and one
+                // would race the other to a "insufficient funds" error.
+                let (_sweep_shutdown_tx, sweep_shutdown_rx) = watch::channel(false);
+                // Hold the sender forever so the worker only stops when the
+                // process exits. Future cleanup work could thread this through
+                // a shared shutdown signal alongside the leader keepalive.
+                std::mem::forget(_sweep_shutdown_tx);
+                auto_sweep::spawn_worker(pg.clone(), sweep_shutdown_rx);
+            }
+            None => {
+                tracing::warn!(
+                    "another replica owns the trading leader lock — running as API-only standby"
+                );
+            }
+        }
+    } else {
+        tracing::warn!(
+            "trading disabled (ARB_RUN_PROFILES=false) — running as API-only standby"
+        );
+    }
+
+    // Background partition rollover so writes near month boundary always
+    // land in a pre-created partition.
+    {
+        let pg = pg.clone();
+        tokio::spawn(async move {
+            let mut interval = tokio::time::interval(Duration::from_secs(6 * 3600));
+            loop {
+                interval.tick().await;
+                if let Err(error) = pg.ensure_recent_partitions().await {
+                    tracing::warn!(?error, "failed to ensure recent partitions");
+                }
+            }
+        });
+    }
+
+    let state = ApiState {
+        pg,
+        redis,
+        auth,
+        rate_limiter: RateLimiter::new(),
+        manager,
+    };
+
+    serve(state, &bind_addr).await
+}
+
+/// Pings the leader connection periodically. If it ever fails (network
+/// blip, Postgres restart, lock revoked), abort the process so Docker
+/// restarts us and we either re-acquire or correctly hand off to a peer.
+/// Crashing is the safe response: trading without lock confirmation could
+/// cause double-fills.
+fn spawn_leader_keepalive(mut handle: LeaderHandle) {
+    tokio::spawn(async move {
+        let mut interval = tokio::time::interval(Duration::from_secs(15));
+        interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        loop {
+            interval.tick().await;
+            if let Err(error) = handle.ping().await {
+                tracing::error!(?error, "leader lock connection lost — exiting to fail over");
+                std::process::exit(1);
+            }
+        }
+    });
+}

@@ -1,0 +1,1500 @@
+use anyhow::{Context, Result};
+use chrono::{DateTime, Utc};
+use rust_decimal::Decimal;
+use serde::Serialize;
+use serde_json::Value;
+use sqlx::Connection;
+use sqlx::Row;
+use sqlx::postgres::{PgConnection, PgPool, PgPoolOptions};
+use tracing::{debug, info};
+use uuid::Uuid;
+
+/// Fixed advisory-lock key used to elect the single trading leader across
+/// every bot replica. Same value for blue, green, or any future replica.
+/// Hex-encoded ASCII "Arbtrage" — distinctive, never collides with random
+/// app keys.
+pub const BOT_LEADER_LOCK_KEY: i64 = 0x4172_6274_7261_6765_i64;
+
+use super::models::{
+    ConversionRecord, OpportunityRecord, StoredArbitrageProfile, StoredAutoSweepSettings,
+    StoredExchangeAccount, TradeRecord,
+};
+
+/// A carry position row for the dashboard read (`GET /carry-positions`).
+/// Timestamps are epoch-ms for JSON consistency with the rest of the API.
+#[derive(Debug, Clone, Serialize)]
+pub struct CarryPositionRow {
+    pub carry_id: i64,
+    pub profile_id: Option<String>,
+    pub symbol: String,
+    pub spot_exchange: String,
+    pub perp_exchange: String,
+    pub notional_usd: Decimal,
+    pub quantity: Decimal,
+    pub spot_entry_price: Decimal,
+    pub perp_entry_price: Decimal,
+    pub leverage: i32,
+    pub entry_funding_apr_pct: Decimal,
+    pub accrued_funding_usd: Decimal,
+    pub status: String,
+    pub close_reason: Option<String>,
+    pub opened_at_ms: i64,
+    pub closed_at_ms: Option<i64>,
+    pub updated_at_ms: i64,
+}
+
+/// A row from `carry_positions` loaded on restart. Maps back into a live
+/// [`crate::carry_position::CarryPosition`] so the manager resumes monitoring.
+#[derive(Debug, Clone)]
+pub struct StoredCarryPosition {
+    pub carry_id: i64,
+    pub symbol: String,
+    pub spot_exchange: String,
+    pub perp_exchange: String,
+    pub notional_usd: Decimal,
+    pub quantity: Decimal,
+    pub spot_entry_price: Decimal,
+    pub perp_entry_price: Decimal,
+    pub leverage: i32,
+    pub entry_funding_apr_pct: Decimal,
+    pub accrued_funding_usd: Decimal,
+    pub opened_at_ms: i64,
+}
+
+impl StoredCarryPosition {
+    pub fn into_position(self) -> crate::carry_position::CarryPosition {
+        use crate::carry_position::{CarryPosition, CarryPositionStatus};
+        use crate::domain::{ExchangeId, Symbol};
+        CarryPosition {
+            id: self.carry_id as u64,
+            db_id: Some(self.carry_id),
+            symbol: Symbol::new(self.symbol),
+            spot_venue: ExchangeId::new(self.spot_exchange),
+            perp_venue: ExchangeId::new(self.perp_exchange),
+            notional_usd: self.notional_usd,
+            quantity: self.quantity,
+            spot_entry_price: self.spot_entry_price,
+            perp_entry_price: self.perp_entry_price,
+            leverage: self.leverage.max(0) as u32,
+            entry_funding_apr_pct: self.entry_funding_apr_pct,
+            accrued_funding_usd: self.accrued_funding_usd,
+            opened_at_ms: self.opened_at_ms,
+            // Resume accrual from now so the restart gap isn't double-counted.
+            last_accrual_ms: Utc::now().timestamp_millis(),
+            status: CarryPositionStatus::Open,
+            close_reason: None,
+            closed_at_ms: None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct TradeFilter {
+    pub profile_id: Option<Uuid>,
+    pub symbol: Option<String>,
+    pub status: Option<String>,
+    /// Cursor: return rows with `trade_id` strictly less than this. Use the
+    /// last `trade_id` from the previous page.
+    pub before_trade_id: Option<i64>,
+    /// Hard-capped at 200 server-side.
+    pub limit: i64,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct ConversionFilter {
+    pub account_id: Option<Uuid>,
+    pub source: Option<String>,
+    pub status: Option<String>,
+    /// Cursor: rows with `conversion_id` strictly less than this.
+    pub before_conversion_id: Option<i64>,
+    /// Hard-capped at 200 server-side.
+    pub limit: i64,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct ConversionRow {
+    pub conversion_id: i64,
+    pub user_id: String,
+    pub account_id: Uuid,
+    pub exchange: String,
+    pub from_asset: String,
+    pub to_asset: String,
+    pub requested_amount: Decimal,
+    pub executed_amount: Option<Decimal>,
+    pub executed_price: Option<Decimal>,
+    pub source: String,
+    pub status: String,
+    pub failure_reason: Option<String>,
+    pub metadata: Value,
+    pub recorded_at: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct TradeRow {
+    pub trade_id: i64,
+    pub user_id: String,
+    pub profile_id: Uuid,
+    pub opportunity_id: Option<i64>,
+    pub symbol: String,
+    pub buy_exchange: String,
+    pub sell_exchange: String,
+    pub buy_price: Decimal,
+    pub sell_price: Decimal,
+    pub buy_executed_price: Option<Decimal>,
+    pub sell_executed_price: Option<Decimal>,
+    pub quantity: Decimal,
+    pub expected_edge_bps: Decimal,
+    pub realized_edge_bps: Option<Decimal>,
+    pub status: String,
+    pub failure_reason: Option<String>,
+    pub metadata: Value,
+    pub detected_at: DateTime<Utc>,
+    pub recorded_at: DateTime<Utc>,
+}
+
+/// Cost basis + recency of a user's still-held lots for one base asset.
+/// Returned by [`PgClient::held_basis_summary`] and consumed by the
+/// auto-sweep break-even guard and min-hold-age gate.
+#[derive(Debug, Clone)]
+pub struct HeldBasis {
+    pub cost_basis: Decimal,
+    pub newest_age_secs: i64,
+}
+
+#[derive(Clone)]
+pub struct PgClient {
+    pool: PgPool,
+    database_url: String,
+}
+
+/// Holds the dedicated Postgres connection that owns the trading-leader
+/// advisory lock. Dropping it closes the connection, which auto-releases
+/// the lock so a standby replica can take over.
+pub struct LeaderHandle {
+    conn: PgConnection,
+    key: i64,
+}
+
+impl LeaderHandle {
+    /// Sends a no-op query to confirm the connection (and therefore the
+    /// lock) is still alive. If the connection has died, this returns Err
+    /// and the caller should treat itself as no longer the leader.
+    pub async fn ping(&mut self) -> Result<()> {
+        sqlx::query("SELECT 1")
+            .execute(&mut self.conn)
+            .await
+            .context("leader connection ping failed")?;
+        Ok(())
+    }
+
+    pub fn key(&self) -> i64 {
+        self.key
+    }
+}
+
+/// Dedicated Postgres schema the arbitrage service lives in. EpochalQuant
+/// shares a single Postgres instance/database (`epochalquant`) across services;
+/// keeping every arbitrage table in its own schema guarantees we never collide
+/// with the backend's `public` tables (e.g. a generic `trades`). Override with
+/// `ARB_PG_SCHEMA` if a deployment wants a different namespace.
+fn arb_schema() -> String {
+    std::env::var("ARB_PG_SCHEMA")
+        .ok()
+        .map(|v| v.trim().to_string())
+        .filter(|v| !v.is_empty())
+        .unwrap_or_else(|| "arbitrage".to_string())
+}
+
+/// Validate the schema name is a bare identifier before interpolating it into
+/// DDL / `SET search_path` (it can't be bound as a parameter). Anything other
+/// than `[A-Za-z0-9_]` is rejected so the env var can't smuggle SQL.
+fn sanitize_ident(name: &str) -> Result<String> {
+    if !name.is_empty()
+        && name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '_')
+        && !name.chars().next().unwrap().is_ascii_digit()
+    {
+        Ok(name.to_string())
+    } else {
+        Err(anyhow::anyhow!("invalid ARB_PG_SCHEMA identifier: {name}"))
+    }
+}
+
+impl PgClient {
+    pub async fn new(database_url: &str, max_connections: u32) -> Result<Self> {
+        let schema = sanitize_ident(&arb_schema())?;
+        let search_path = format!("SET search_path TO {schema}, public");
+        let pool = PgPoolOptions::new()
+            .max_connections(max_connections)
+            // Keep a couple of connections warm so the trading/sweep hot paths
+            // don't pay a TLS handshake + `SET search_path` round-trip on the
+            // first query after an idle dip. Capped at max_connections so a
+            // tiny pool (e.g. max=1 in tests) stays valid.
+            .min_connections(max_connections.min(2))
+            .after_connect({
+                let search_path = search_path.clone();
+                move |conn, _meta| {
+                    let search_path = search_path.clone();
+                    Box::pin(async move {
+                        sqlx::query(&search_path).execute(conn).await?;
+                        Ok(())
+                    })
+                }
+            })
+            .connect(database_url)
+            .await
+            .with_context(|| format!("failed to connect to Postgres at {database_url}"))?;
+
+        // Ensure the namespace exists before any pooled connection (which has
+        // already run `SET search_path` above) tries to create tables in it.
+        sqlx::query(&format!("CREATE SCHEMA IF NOT EXISTS {schema}"))
+            .execute(&pool)
+            .await
+            .with_context(|| format!("failed to create schema {schema}"))?;
+
+        let client = Self {
+            pool,
+            database_url: database_url.to_string(),
+        };
+        client.run_migrations().await?;
+        client.ensure_recent_partitions().await?;
+        info!(schema = %schema, "postgres ready");
+        Ok(client)
+    }
+
+    pub async fn from_env() -> Result<Self> {
+        let url = std::env::var("DATABASE_URL")
+            .context("DATABASE_URL must be set for the bot to start")?;
+        let max_connections: u32 = std::env::var("PG_MAX_CONNECTIONS")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(10);
+        Self::new(&url, max_connections).await
+    }
+
+    /// Try to become the trading leader. Acquires a Postgres SESSION-scoped
+    /// advisory lock on a dedicated connection (held in the returned
+    /// LeaderHandle). The lock auto-releases if the connection drops or the
+    /// process exits, so failover is automatic without operator action.
+    ///
+    /// Returns Ok(Some(handle)) if leadership was acquired, Ok(None) if
+    /// another replica already holds it.
+    pub async fn try_become_leader(&self, key: i64) -> Result<Option<LeaderHandle>> {
+        let mut conn = PgConnection::connect(&self.database_url)
+            .await
+            .context("failed to open dedicated connection for leader lock")?;
+        let acquired: bool = sqlx::query_scalar("SELECT pg_try_advisory_lock($1)")
+            .bind(key)
+            .fetch_one(&mut conn)
+            .await
+            .context("failed to issue pg_try_advisory_lock")?;
+        if acquired {
+            Ok(Some(LeaderHandle { conn, key }))
+        } else {
+            // Drop conn here; we never held the lock so nothing to release.
+            Ok(None)
+        }
+    }
+
+    /// Resolve a user's authoritative subscription entitlement from the shared
+    /// `public.users` row (tier, live-risk acknowledgement, Enterprise config).
+    /// The JWT carries a `tier` claim but it is NOT trusted for enforcement —
+    /// we always re-read the DB, mirroring the backend. Falls back to
+    /// `fallback_tier` with live disabled if the row can't be read, so a schema
+    /// mismatch fails safe (no live trading) rather than open.
+    pub async fn lookup_entitlement(
+        &self,
+        user_id: &str,
+        fallback_tier: crate::security::tiers::UserTier,
+    ) -> crate::security::tiers::UserEntitlement {
+        use crate::security::tiers::{UserEntitlement, UserTier};
+
+        let Ok(uuid) = Uuid::parse_str(user_id) else {
+            return UserEntitlement::new(fallback_tier, false, None);
+        };
+
+        let row = sqlx::query(
+            "SELECT tier, risk_acknowledged, enterprise_config, tier_expires_at \
+             FROM public.users WHERE id = $1 AND is_active = TRUE",
+        )
+        .bind(uuid)
+        .fetch_optional(&self.pool)
+        .await;
+
+        match row {
+            Ok(Some(row)) => {
+                let mut tier = UserTier::from_i32(row.try_get::<i32, _>("tier").unwrap_or(0));
+                // Honor tier expiry (mirrors the backend's downgrade worker):
+                // an elapsed paid window reverts to Free until renewed.
+                if let Ok(Some(exp)) = row.try_get::<Option<DateTime<Utc>>, _>("tier_expires_at") {
+                    if exp <= Utc::now() {
+                        tier = UserTier::Free;
+                    }
+                }
+                let risk = row
+                    .try_get::<Option<bool>, _>("risk_acknowledged")
+                    .ok()
+                    .flatten()
+                    .unwrap_or(false);
+                let enterprise = row
+                    .try_get::<Option<Value>, _>("enterprise_config")
+                    .ok()
+                    .flatten();
+                UserEntitlement::new(tier, risk, enterprise.as_ref())
+            }
+            Ok(None) => UserEntitlement::new(fallback_tier, false, None),
+            Err(error) => {
+                tracing::warn!(
+                    ?error,
+                    "entitlement lookup failed; falling back to JWT tier with live disabled"
+                );
+                UserEntitlement::new(fallback_tier, false, None)
+            }
+        }
+    }
+
+    async fn run_migrations(&self) -> Result<()> {
+        let migrations: &[(&str, &str)] = &[
+            ("0001_init.sql", include_str!("../migrations/0001_init.sql")),
+            (
+                "0002_conversions.sql",
+                include_str!("../migrations/0002_conversions.sql"),
+            ),
+            (
+                "0003_rename_broker_to_exchange.sql",
+                include_str!("../migrations/0003_rename_broker_to_exchange.sql"),
+            ),
+            (
+                "0004_sweep_breakeven.sql",
+                include_str!("../migrations/0004_sweep_breakeven.sql"),
+            ),
+            (
+                "0005_sweep_options.sql",
+                include_str!("../migrations/0005_sweep_options.sql"),
+            ),
+            (
+                "0006_onchain_text.sql",
+                include_str!("../migrations/0006_onchain_text.sql"),
+            ),
+            (
+                "0007_carry_positions.sql",
+                include_str!("../migrations/0007_carry_positions.sql"),
+            ),
+            (
+                "0008_query_optimization_indexes.sql",
+                include_str!("../migrations/0008_query_optimization_indexes.sql"),
+            ),
+        ];
+        for (name, sql) in migrations {
+            let statements = split_sql_statements(sql);
+            info!(
+                migration = name,
+                count = statements.len(),
+                "applying bot schema migration"
+            );
+            for (idx, stmt) in statements.iter().enumerate() {
+                sqlx::query(stmt).execute(&self.pool).await.with_context(|| {
+                    format!(
+                        "migration {} statement #{} failed (first line: {})",
+                        name,
+                        idx + 1,
+                        stmt.lines().next().unwrap_or("").trim()
+                    )
+                })?;
+            }
+        }
+        debug!("postgres migrations applied");
+        Ok(())
+    }
+
+    /// Create partitions for the current and next month so writes never hit
+    /// "no partition of relation" errors near month boundaries.
+    pub async fn ensure_recent_partitions(&self) -> Result<()> {
+        let now = Utc::now();
+        let next_month = now + chrono::Duration::days(31);
+        for table in ["opportunities", "trades", "conversions"] {
+            for anchor in [now, next_month] {
+                sqlx::query("SELECT ensure_monthly_partition($1, $2)")
+                    .bind(table)
+                    .bind(anchor)
+                    .execute(&self.pool)
+                    .await
+                    .with_context(|| format!("failed to ensure partition for {table}"))?;
+            }
+        }
+        Ok(())
+    }
+
+    pub async fn upsert_exchange_account(&self, account: &StoredExchangeAccount) -> Result<()> {
+        sqlx::query(
+            r#"
+            INSERT INTO exchange_accounts (
+                account_id, user_id, label, exchange_type,
+                api_key_encrypted, secret_key_encrypted, passphrase_encrypted,
+                is_testnet, onchain, metadata, created_at, updated_at
+            ) VALUES (
+                $1, $2, $3, $4, $5, $6, $7, $8,
+                NULLIF($9, ''), $10::jsonb,
+                to_timestamp($11::double precision / 1000.0),
+                to_timestamp($12::double precision / 1000.0)
+            )
+            ON CONFLICT (account_id) DO UPDATE SET
+                user_id = EXCLUDED.user_id,
+                label = EXCLUDED.label,
+                exchange_type = EXCLUDED.exchange_type,
+                api_key_encrypted = EXCLUDED.api_key_encrypted,
+                secret_key_encrypted = EXCLUDED.secret_key_encrypted,
+                passphrase_encrypted = EXCLUDED.passphrase_encrypted,
+                is_testnet = EXCLUDED.is_testnet,
+                onchain = EXCLUDED.onchain,
+                metadata = EXCLUDED.metadata,
+                updated_at = EXCLUDED.updated_at
+            "#,
+        )
+        .bind(account.account_id)
+        .bind(&account.user_id)
+        .bind(&account.label)
+        .bind(&account.exchange_type)
+        .bind(&account.api_key_encrypted)
+        .bind(&account.secret_key_encrypted)
+        .bind(&account.passphrase_encrypted)
+        .bind(account.is_testnet)
+        .bind(account.onchain_json.clone().unwrap_or_default())
+        .bind(&account.metadata_json)
+        .bind(account.created_at_ms)
+        .bind(account.updated_at_ms)
+        .execute(&self.pool)
+        .await
+        .context("failed to upsert exchange_account")?;
+        Ok(())
+    }
+
+    pub async fn list_exchange_accounts(
+        &self,
+        user_id: &str,
+    ) -> Result<Vec<StoredExchangeAccount>> {
+        let rows = sqlx::query(
+            r#"
+            SELECT account_id, user_id, label, exchange_type,
+                   api_key_encrypted, secret_key_encrypted, passphrase_encrypted,
+                   is_testnet, onchain, metadata,
+                   created_at, updated_at
+            FROM exchange_accounts
+            WHERE user_id = $1
+            ORDER BY created_at DESC
+            "#,
+        )
+        .bind(user_id)
+        .fetch_all(&self.pool)
+        .await
+        .context("failed to list exchange_accounts")?;
+
+        rows.into_iter().map(row_to_exchange_account).collect()
+    }
+
+    /// Names of profiles that reference this account in their `exchanges`
+    /// JSONB. Empty vec ⇒ safe to delete.
+    pub async fn profiles_referencing_account(
+        &self,
+        user_id: &str,
+        account_id: Uuid,
+    ) -> Result<Vec<String>> {
+        let rows = sqlx::query(
+            r#"
+            SELECT name
+            FROM arbitrage_profiles
+            WHERE user_id = $1
+              AND exchanges @> jsonb_build_array(jsonb_build_object('account_id', $2::text))
+            "#,
+        )
+        .bind(user_id)
+        .bind(account_id.to_string())
+        .fetch_all(&self.pool)
+        .await
+        .context("failed to scan profiles for account reference")?;
+
+        rows.into_iter()
+            .map(|row| row.try_get::<String, _>("name").context("missing name"))
+            .collect()
+    }
+
+    pub async fn delete_exchange_account(
+        &self,
+        user_id: &str,
+        account_id: Uuid,
+    ) -> Result<bool> {
+        let result = sqlx::query(
+            r#"
+            DELETE FROM exchange_accounts
+            WHERE user_id = $1 AND account_id = $2
+            "#,
+        )
+        .bind(user_id)
+        .bind(account_id)
+        .execute(&self.pool)
+        .await
+        .context("failed to delete exchange_account")?;
+        Ok(result.rows_affected() > 0)
+    }
+
+    /// Replace stored credentials in-place, leaving label / exchange_type /
+    /// is_testnet untouched. Bumps `updated_at`.
+    pub async fn rotate_exchange_account_credentials(
+        &self,
+        user_id: &str,
+        account_id: Uuid,
+        api_key_encrypted: &str,
+        secret_key_encrypted: &str,
+        passphrase_encrypted: Option<&str>,
+        updated_at_ms: i64,
+    ) -> Result<bool> {
+        let result = sqlx::query(
+            r#"
+            UPDATE exchange_accounts
+               SET api_key_encrypted = $3,
+                   secret_key_encrypted = $4,
+                   passphrase_encrypted = $5,
+                   updated_at = to_timestamp($6::double precision / 1000.0)
+             WHERE user_id = $1 AND account_id = $2
+            "#,
+        )
+        .bind(user_id)
+        .bind(account_id)
+        .bind(api_key_encrypted)
+        .bind(secret_key_encrypted)
+        .bind(passphrase_encrypted)
+        .bind(updated_at_ms)
+        .execute(&self.pool)
+        .await
+        .context("failed to rotate exchange_account credentials")?;
+        Ok(result.rows_affected() > 0)
+    }
+
+    pub async fn get_exchange_account(
+        &self,
+        user_id: &str,
+        account_id: Uuid,
+    ) -> Result<Option<StoredExchangeAccount>> {
+        let row = sqlx::query(
+            r#"
+            SELECT account_id, user_id, label, exchange_type,
+                   api_key_encrypted, secret_key_encrypted, passphrase_encrypted,
+                   is_testnet, onchain, metadata,
+                   created_at, updated_at
+            FROM exchange_accounts
+            WHERE user_id = $1 AND account_id = $2
+            "#,
+        )
+        .bind(user_id)
+        .bind(account_id)
+        .fetch_optional(&self.pool)
+        .await
+        .context("failed to fetch exchange_account")?;
+
+        row.map(row_to_exchange_account).transpose()
+    }
+
+    pub async fn upsert_arbitrage_profile(&self, profile: &StoredArbitrageProfile) -> Result<()> {
+        sqlx::query(
+            r#"
+            INSERT INTO arbitrage_profiles (
+                profile_id, user_id, name, description, is_active,
+                symbols, exchanges, execution, scoring, metadata,
+                created_at, updated_at
+            ) VALUES (
+                $1, $2, $3, $4, $5,
+                $6::jsonb, $7::jsonb, $8::jsonb, $9::jsonb, $10::jsonb,
+                to_timestamp($11::double precision / 1000.0),
+                to_timestamp($12::double precision / 1000.0)
+            )
+            ON CONFLICT (profile_id) DO UPDATE SET
+                user_id = EXCLUDED.user_id,
+                name = EXCLUDED.name,
+                description = EXCLUDED.description,
+                is_active = EXCLUDED.is_active,
+                symbols = EXCLUDED.symbols,
+                exchanges = EXCLUDED.exchanges,
+                execution = EXCLUDED.execution,
+                scoring = EXCLUDED.scoring,
+                metadata = EXCLUDED.metadata,
+                updated_at = EXCLUDED.updated_at
+            "#,
+        )
+        .bind(profile.profile_id)
+        .bind(&profile.user_id)
+        .bind(&profile.name)
+        .bind(&profile.description)
+        .bind(profile.is_active)
+        .bind(&profile.symbols_json)
+        .bind(&profile.exchanges_json)
+        .bind(&profile.execution_json)
+        .bind(&profile.scoring_json)
+        .bind(&profile.metadata_json)
+        .bind(profile.created_at_ms)
+        .bind(profile.updated_at_ms)
+        .execute(&self.pool)
+        .await
+        .context("failed to upsert arbitrage_profile")?;
+        Ok(())
+    }
+
+    pub async fn list_arbitrage_profiles(
+        &self,
+        user_id: &str,
+    ) -> Result<Vec<StoredArbitrageProfile>> {
+        let rows = sqlx::query(
+            r#"
+            SELECT profile_id, user_id, name, description, is_active,
+                   symbols, exchanges, execution, scoring, metadata,
+                   created_at, updated_at
+            FROM arbitrage_profiles
+            WHERE user_id = $1
+            ORDER BY updated_at DESC
+            "#,
+        )
+        .bind(user_id)
+        .fetch_all(&self.pool)
+        .await
+        .context("failed to list arbitrage_profiles")?;
+        rows.into_iter().map(row_to_arbitrage_profile).collect()
+    }
+
+    pub async fn get_arbitrage_profile(
+        &self,
+        user_id: &str,
+        profile_id: Uuid,
+    ) -> Result<Option<StoredArbitrageProfile>> {
+        let row = sqlx::query(
+            r#"
+            SELECT profile_id, user_id, name, description, is_active,
+                   symbols, exchanges, execution, scoring, metadata,
+                   created_at, updated_at
+            FROM arbitrage_profiles
+            WHERE user_id = $1 AND profile_id = $2
+            "#,
+        )
+        .bind(user_id)
+        .bind(profile_id)
+        .fetch_optional(&self.pool)
+        .await
+        .context("failed to fetch arbitrage_profile")?;
+        row.map(row_to_arbitrage_profile).transpose()
+    }
+
+    /// Hard-delete a profile. Returns true if a row was removed. Caller is
+    /// responsible for stopping any running bot for this profile first
+    /// (`UserBotManager::stop_profile`) so the runtime task winds down before
+    /// the row vanishes from under it.
+    pub async fn delete_arbitrage_profile(
+        &self,
+        user_id: &str,
+        profile_id: Uuid,
+    ) -> Result<bool> {
+        let result = sqlx::query(
+            r#"
+            DELETE FROM arbitrage_profiles
+            WHERE user_id = $1 AND profile_id = $2
+            "#,
+        )
+        .bind(user_id)
+        .bind(profile_id)
+        .execute(&self.pool)
+        .await
+        .context("failed to delete arbitrage_profile")?;
+        Ok(result.rows_affected() > 0)
+    }
+
+    pub async fn load_all_active_profiles(&self) -> Result<Vec<StoredArbitrageProfile>> {
+        let rows = sqlx::query(
+            r#"
+            SELECT profile_id, user_id, name, description, is_active,
+                   symbols, exchanges, execution, scoring, metadata,
+                   created_at, updated_at
+            FROM arbitrage_profiles
+            WHERE is_active = TRUE
+            "#,
+        )
+        .fetch_all(&self.pool)
+        .await
+        .context("failed to load active profiles")?;
+        rows.into_iter().map(row_to_arbitrage_profile).collect()
+    }
+
+    /// Append a detected opportunity. Returns its server-assigned id.
+    pub async fn record_opportunity(&self, record: &OpportunityRecord) -> Result<i64> {
+        let row = sqlx::query(
+            r#"
+            INSERT INTO opportunities (
+                user_id, profile_id, symbol, buy_exchange, sell_exchange,
+                buy_price, sell_price, quantity, gross_spread_bps, net_edge_bps,
+                detected_at
+            ) VALUES (
+                $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11
+            )
+            RETURNING opportunity_id
+            "#,
+        )
+        .bind(&record.user_id)
+        .bind(record.profile_id)
+        .bind(&record.symbol)
+        .bind(&record.buy_exchange)
+        .bind(&record.sell_exchange)
+        .bind(record.buy_price)
+        .bind(record.sell_price)
+        .bind(record.quantity)
+        .bind(record.gross_spread_bps)
+        .bind(record.net_edge_bps)
+        .bind(record.detected_at)
+        .fetch_one(&self.pool)
+        .await
+        .context("failed to insert opportunity")?;
+        Ok(row.try_get::<i64, _>("opportunity_id")?)
+    }
+
+    /// Persist a newly-opened carry position; returns its `carry_id`.
+    pub async fn insert_carry_position(
+        &self,
+        user_id: &str,
+        profile_id: &str,
+        pos: &crate::carry_position::CarryPosition,
+    ) -> Result<i64> {
+        let opened_at = DateTime::<Utc>::from_timestamp_millis(pos.opened_at_ms)
+            .unwrap_or_else(Utc::now);
+        let row = sqlx::query(
+            r#"
+            INSERT INTO carry_positions (
+                user_id, profile_id, symbol, spot_exchange, perp_exchange,
+                notional_usd, quantity, spot_entry_price, perp_entry_price,
+                leverage, entry_funding_apr_pct, accrued_funding_usd,
+                status, opened_at
+            ) VALUES (
+                $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, 'open', $13
+            )
+            RETURNING carry_id
+            "#,
+        )
+        .bind(user_id)
+        .bind(profile_id)
+        .bind(&pos.symbol.0)
+        .bind(&pos.spot_venue.0)
+        .bind(&pos.perp_venue.0)
+        .bind(pos.notional_usd)
+        .bind(pos.quantity)
+        .bind(pos.spot_entry_price)
+        .bind(pos.perp_entry_price)
+        .bind(pos.leverage as i32)
+        .bind(pos.entry_funding_apr_pct)
+        .bind(pos.accrued_funding_usd)
+        .bind(opened_at)
+        .fetch_one(&self.pool)
+        .await
+        .context("failed to insert carry position")?;
+        Ok(row.try_get::<i64, _>("carry_id")?)
+    }
+
+    /// Update a carry position's accrued funding and status. When `status` is
+    /// `"closed"`, stamps `closed_at` and records `close_reason`.
+    pub async fn update_carry_position(
+        &self,
+        carry_id: i64,
+        accrued_funding_usd: Decimal,
+        status: &str,
+        close_reason: Option<&str>,
+    ) -> Result<()> {
+        sqlx::query(
+            r#"
+            UPDATE carry_positions
+            SET accrued_funding_usd = $1,
+                status = $2,
+                close_reason = COALESCE($3, close_reason),
+                closed_at = CASE WHEN $2 = 'closed' THEN now() ELSE closed_at END,
+                updated_at = now()
+            WHERE carry_id = $4
+            "#,
+        )
+        .bind(accrued_funding_usd)
+        .bind(status)
+        .bind(close_reason)
+        .bind(carry_id)
+        .execute(&self.pool)
+        .await
+        .context("failed to update carry position")?;
+        Ok(())
+    }
+
+    /// List carry positions for the dashboard (open and closed), newest first.
+    /// Optionally filtered by profile and status.
+    pub async fn list_carry_positions(
+        &self,
+        user_id: &str,
+        profile_id: Option<Uuid>,
+        status: Option<String>,
+        limit: i64,
+    ) -> Result<Vec<CarryPositionRow>> {
+        let limit = limit.clamp(1, 500);
+        let mut sql = String::from(
+            "SELECT carry_id, profile_id, symbol, spot_exchange, perp_exchange, \
+             notional_usd, quantity, spot_entry_price, perp_entry_price, leverage, \
+             entry_funding_apr_pct, accrued_funding_usd, status, close_reason, \
+             opened_at, closed_at, updated_at \
+             FROM carry_positions WHERE user_id = $1",
+        );
+        let mut idx = 2;
+        if profile_id.is_some() {
+            sql.push_str(&format!(" AND profile_id = ${idx}"));
+            idx += 1;
+        }
+        if status.is_some() {
+            sql.push_str(&format!(" AND status = ${idx}"));
+            idx += 1;
+        }
+        sql.push_str(&format!(" ORDER BY opened_at DESC, carry_id DESC LIMIT ${idx}"));
+
+        let mut q = sqlx::query(&sql).bind(user_id);
+        if let Some(pid) = profile_id {
+            q = q.bind(pid.to_string());
+        }
+        if let Some(s) = status.as_deref() {
+            q = q.bind(s.to_string());
+        }
+        q = q.bind(limit);
+
+        let rows = q
+            .fetch_all(&self.pool)
+            .await
+            .context("failed to list carry positions")?;
+        rows.into_iter()
+            .map(|row| {
+                Ok(CarryPositionRow {
+                    carry_id: row.try_get("carry_id")?,
+                    profile_id: row.try_get("profile_id")?,
+                    symbol: row.try_get("symbol")?,
+                    spot_exchange: row.try_get("spot_exchange")?,
+                    perp_exchange: row.try_get("perp_exchange")?,
+                    notional_usd: row.try_get("notional_usd")?,
+                    quantity: row.try_get("quantity")?,
+                    spot_entry_price: row.try_get("spot_entry_price")?,
+                    perp_entry_price: row.try_get("perp_entry_price")?,
+                    leverage: row.try_get("leverage")?,
+                    entry_funding_apr_pct: row.try_get("entry_funding_apr_pct")?,
+                    accrued_funding_usd: row.try_get("accrued_funding_usd")?,
+                    status: row.try_get("status")?,
+                    close_reason: row.try_get("close_reason")?,
+                    opened_at_ms: row
+                        .try_get::<DateTime<Utc>, _>("opened_at")?
+                        .timestamp_millis(),
+                    closed_at_ms: row
+                        .try_get::<Option<DateTime<Utc>>, _>("closed_at")?
+                        .map(|t| t.timestamp_millis()),
+                    updated_at_ms: row
+                        .try_get::<DateTime<Utc>, _>("updated_at")?
+                        .timestamp_millis(),
+                })
+            })
+            .collect()
+    }
+
+    /// Load a user/profile's still-open carry positions for restart recovery.
+    pub async fn load_open_carry_positions(
+        &self,
+        user_id: &str,
+        profile_id: &str,
+    ) -> Result<Vec<StoredCarryPosition>> {
+        let rows = sqlx::query(
+            r#"
+            SELECT carry_id, symbol, spot_exchange, perp_exchange, notional_usd,
+                   quantity, spot_entry_price, perp_entry_price, leverage,
+                   entry_funding_apr_pct, accrued_funding_usd, opened_at
+            FROM carry_positions
+            WHERE user_id = $1 AND profile_id = $2 AND status = 'open'
+            "#,
+        )
+        .bind(user_id)
+        .bind(profile_id)
+        .fetch_all(&self.pool)
+        .await
+        .context("failed to load open carry positions")?;
+
+        rows.into_iter()
+            .map(|row| {
+                Ok(StoredCarryPosition {
+                    carry_id: row.try_get("carry_id")?,
+                    symbol: row.try_get("symbol")?,
+                    spot_exchange: row.try_get("spot_exchange")?,
+                    perp_exchange: row.try_get("perp_exchange")?,
+                    notional_usd: row.try_get("notional_usd")?,
+                    quantity: row.try_get("quantity")?,
+                    spot_entry_price: row.try_get("spot_entry_price")?,
+                    perp_entry_price: row.try_get("perp_entry_price")?,
+                    leverage: row.try_get("leverage")?,
+                    entry_funding_apr_pct: row.try_get("entry_funding_apr_pct")?,
+                    accrued_funding_usd: row.try_get("accrued_funding_usd")?,
+                    opened_at_ms: row
+                        .try_get::<DateTime<Utc>, _>("opened_at")?
+                        .timestamp_millis(),
+                })
+            })
+            .collect()
+    }
+
+    /// Paginated trade history for a single user. Uses keyset pagination
+    /// on `trade_id` so it stays fast no matter how deep the user scrolls.
+    pub async fn list_trades(&self, user_id: &str, filter: TradeFilter) -> Result<Vec<TradeRow>> {
+        let limit = filter.limit.clamp(1, 200);
+        // Built dynamically because the optional filters change the WHERE shape.
+        let mut sql = String::from(
+            "SELECT trade_id, user_id, profile_id, opportunity_id, symbol, \
+             buy_exchange, sell_exchange, buy_price, sell_price, \
+             buy_executed_price, sell_executed_price, quantity, \
+             expected_edge_bps, realized_edge_bps, status, failure_reason, \
+             metadata, detected_at, recorded_at \
+             FROM trades WHERE user_id = $1",
+        );
+        let mut idx = 2;
+        if filter.profile_id.is_some() {
+            sql.push_str(&format!(" AND profile_id = ${idx}"));
+            idx += 1;
+        }
+        if filter.symbol.is_some() {
+            sql.push_str(&format!(" AND symbol = ${idx}"));
+            idx += 1;
+        }
+        if filter.status.is_some() {
+            sql.push_str(&format!(" AND status = ${idx}"));
+            idx += 1;
+        }
+        if filter.before_trade_id.is_some() {
+            sql.push_str(&format!(" AND trade_id < ${idx}"));
+            idx += 1;
+        }
+        sql.push_str(&format!(
+            " ORDER BY recorded_at DESC, trade_id DESC LIMIT ${idx}"
+        ));
+
+        let mut q = sqlx::query(&sql).bind(user_id);
+        if let Some(profile_id) = filter.profile_id {
+            q = q.bind(profile_id);
+        }
+        if let Some(symbol) = filter.symbol.as_deref() {
+            q = q.bind(symbol);
+        }
+        if let Some(status) = filter.status.as_deref() {
+            q = q.bind(status);
+        }
+        if let Some(before) = filter.before_trade_id {
+            q = q.bind(before);
+        }
+        q = q.bind(limit);
+
+        let rows = q
+            .fetch_all(&self.pool)
+            .await
+            .context("failed to list trades")?;
+        rows.into_iter().map(row_to_trade).collect()
+    }
+
+    /// Append an executed trade.
+    pub async fn record_trade(&self, record: &TradeRecord) -> Result<i64> {
+        let row = sqlx::query(
+            r#"
+            INSERT INTO trades (
+                user_id, profile_id, opportunity_id,
+                symbol, buy_exchange, sell_exchange,
+                buy_price, sell_price, buy_executed_price, sell_executed_price,
+                quantity, expected_edge_bps, realized_edge_bps,
+                status, failure_reason, metadata, detected_at
+            ) VALUES (
+                $1, $2, $3, $4, $5, $6, $7, $8, $9, $10,
+                $11, $12, $13, $14, $15, $16, $17
+            )
+            RETURNING trade_id
+            "#,
+        )
+        .bind(&record.user_id)
+        .bind(record.profile_id)
+        .bind(record.opportunity_id)
+        .bind(&record.symbol)
+        .bind(&record.buy_exchange)
+        .bind(&record.sell_exchange)
+        .bind(record.buy_price)
+        .bind(record.sell_price)
+        .bind(record.buy_executed_price)
+        .bind(record.sell_executed_price)
+        .bind(record.quantity)
+        .bind(record.expected_edge_bps)
+        .bind(record.realized_edge_bps)
+        .bind(&record.status)
+        .bind(&record.failure_reason)
+        .bind(&record.metadata)
+        .bind(record.detected_at)
+        .fetch_one(&self.pool)
+        .await
+        .context("failed to insert trade")?;
+        Ok(row.try_get::<i64, _>("trade_id")?)
+    }
+
+    pub async fn get_auto_sweep_settings(
+        &self,
+        user_id: &str,
+        account_id: Uuid,
+    ) -> Result<Option<StoredAutoSweepSettings>> {
+        let row = sqlx::query(
+            r#"
+            SELECT account_id, user_id, enabled, target_stable, threshold_usd,
+                   min_notional_usd, min_reserves, excluded_assets,
+                   min_sell_prices, breakeven_safety_bps, taker_fee_bps_override,
+                   sweep_interval_secs, min_hold_age_secs, convert_style,
+                   maker_ttl_secs, updated_at
+            FROM auto_sweep_settings
+            WHERE user_id = $1 AND account_id = $2
+            "#,
+        )
+        .bind(user_id)
+        .bind(account_id)
+        .fetch_optional(&self.pool)
+        .await
+        .context("failed to fetch auto_sweep_settings")?;
+
+        row.map(row_to_auto_sweep).transpose()
+    }
+
+    /// Cost basis (quantity-weighted average buy price) and the age in seconds
+    /// of the most recent still-held lot, for the user's `base_asset` holdings
+    /// (the base side of a `BASE/QUOTE` symbol). The auto-sweep break-even
+    /// guard compares net proceeds against the cost basis so it never dumps a
+    /// held position below what the failed arb leg paid; the age feeds the
+    /// `min_hold_age` gate so the sweep doesn't race the deferred resell.
+    ///
+    /// Keyed on user + base asset (not venue) on purpose: the trade ledger's
+    /// venue label is profile-defined and doesn't map cleanly to an account,
+    /// and an asset's acquisition cost is essentially venue-independent for
+    /// arbitrage-linked prices. Returns `None` when no held lot exists.
+    pub async fn held_basis_summary(
+        &self,
+        user_id: &str,
+        base_asset: &str,
+    ) -> Result<Option<HeldBasis>> {
+        let row = sqlx::query(
+            r#"
+            SELECT SUM(buy_executed_price * quantity)
+                       / NULLIF(SUM(quantity), 0) AS wavg_price,
+                   EXTRACT(EPOCH FROM (now() - MAX(recorded_at)))::bigint
+                       AS newest_age_secs
+            FROM trades
+            WHERE user_id = $1
+              AND status = 'buy_only_held'
+              AND buy_executed_price IS NOT NULL
+              AND quantity > 0
+              AND upper(split_part(symbol, '/', 1)) = $2
+            "#,
+        )
+        .bind(user_id)
+        .bind(base_asset.to_uppercase())
+        .fetch_one(&self.pool)
+        .await
+        .context("failed to compute held cost basis")?;
+
+        let cost_basis = row.try_get::<Option<Decimal>, _>("wavg_price")?;
+        let newest_age_secs = row.try_get::<Option<i64>, _>("newest_age_secs")?;
+        match (cost_basis, newest_age_secs) {
+            (Some(cost_basis), Some(newest_age_secs)) => Ok(Some(HeldBasis {
+                cost_basis,
+                newest_age_secs,
+            })),
+            _ => Ok(None),
+        }
+    }
+
+    pub async fn upsert_auto_sweep_settings(
+        &self,
+        settings: &StoredAutoSweepSettings,
+    ) -> Result<()> {
+        sqlx::query(
+            r#"
+            INSERT INTO auto_sweep_settings (
+                account_id, user_id, enabled, target_stable, threshold_usd,
+                min_notional_usd, min_reserves, excluded_assets,
+                min_sell_prices, breakeven_safety_bps, taker_fee_bps_override,
+                sweep_interval_secs, min_hold_age_secs, convert_style,
+                maker_ttl_secs, updated_at
+            ) VALUES (
+                $1, $2, $3, $4, $5, $6, $7::jsonb, $8::jsonb, $9::jsonb, $10,
+                $11, $12, $13, $14, $15,
+                to_timestamp($16::double precision / 1000.0)
+            )
+            ON CONFLICT (account_id) DO UPDATE SET
+                user_id = EXCLUDED.user_id,
+                enabled = EXCLUDED.enabled,
+                target_stable = EXCLUDED.target_stable,
+                threshold_usd = EXCLUDED.threshold_usd,
+                min_notional_usd = EXCLUDED.min_notional_usd,
+                min_reserves = EXCLUDED.min_reserves,
+                excluded_assets = EXCLUDED.excluded_assets,
+                min_sell_prices = EXCLUDED.min_sell_prices,
+                breakeven_safety_bps = EXCLUDED.breakeven_safety_bps,
+                taker_fee_bps_override = EXCLUDED.taker_fee_bps_override,
+                sweep_interval_secs = EXCLUDED.sweep_interval_secs,
+                min_hold_age_secs = EXCLUDED.min_hold_age_secs,
+                convert_style = EXCLUDED.convert_style,
+                maker_ttl_secs = EXCLUDED.maker_ttl_secs,
+                updated_at = EXCLUDED.updated_at
+            "#,
+        )
+        .bind(settings.account_id)
+        .bind(&settings.user_id)
+        .bind(settings.enabled)
+        .bind(&settings.target_stable)
+        .bind(settings.threshold_usd)
+        .bind(settings.min_notional_usd)
+        .bind(settings.min_reserves.to_string())
+        .bind(settings.excluded_assets.to_string())
+        .bind(settings.min_sell_prices.to_string())
+        .bind(settings.breakeven_safety_bps)
+        .bind(settings.taker_fee_bps_override)
+        .bind(settings.sweep_interval_secs as i32)
+        .bind(settings.min_hold_age_secs as i32)
+        .bind(&settings.convert_style)
+        .bind(settings.maker_ttl_secs as i32)
+        .bind(settings.updated_at_ms)
+        .execute(&self.pool)
+        .await
+        .context("failed to upsert auto_sweep_settings")?;
+        Ok(())
+    }
+
+    /// All accounts with sweep currently enabled. Used by the global
+    /// auto-sweep worker (runs at the leader replica, not per profile).
+    pub async fn list_enabled_auto_sweeps(&self) -> Result<Vec<StoredAutoSweepSettings>> {
+        let rows = sqlx::query(
+            r#"
+            SELECT account_id, user_id, enabled, target_stable, threshold_usd,
+                   min_notional_usd, min_reserves, excluded_assets,
+                   min_sell_prices, breakeven_safety_bps, taker_fee_bps_override,
+                   sweep_interval_secs, min_hold_age_secs, convert_style,
+                   maker_ttl_secs, updated_at
+            FROM auto_sweep_settings
+            WHERE enabled = TRUE
+            "#,
+        )
+        .fetch_all(&self.pool)
+        .await
+        .context("failed to list enabled auto_sweep_settings")?;
+        rows.into_iter().map(row_to_auto_sweep).collect()
+    }
+
+    pub async fn record_conversion(&self, record: &ConversionRecord) -> Result<i64> {
+        let row = sqlx::query(
+            r#"
+            INSERT INTO conversions (
+                user_id, account_id, exchange, from_asset, to_asset,
+                requested_amount, executed_amount, executed_price,
+                source, status, failure_reason, metadata
+            ) VALUES (
+                $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12
+            )
+            RETURNING conversion_id
+            "#,
+        )
+        .bind(&record.user_id)
+        .bind(record.account_id)
+        .bind(&record.exchange)
+        .bind(&record.from_asset)
+        .bind(&record.to_asset)
+        .bind(record.requested_amount)
+        .bind(record.executed_amount)
+        .bind(record.executed_price)
+        .bind(&record.source)
+        .bind(&record.status)
+        .bind(&record.failure_reason)
+        .bind(&record.metadata)
+        .fetch_one(&self.pool)
+        .await
+        .context("failed to insert conversion")?;
+        Ok(row.try_get::<i64, _>("conversion_id")?)
+    }
+
+    pub async fn list_conversions(
+        &self,
+        user_id: &str,
+        filter: ConversionFilter,
+    ) -> Result<Vec<ConversionRow>> {
+        let limit = filter.limit.clamp(1, 200);
+        let mut sql = String::from(
+            "SELECT conversion_id, user_id, account_id, exchange, \
+             from_asset, to_asset, requested_amount, executed_amount, \
+             executed_price, source, status, failure_reason, metadata, recorded_at \
+             FROM conversions WHERE user_id = $1",
+        );
+        let mut idx = 2;
+        if filter.account_id.is_some() {
+            sql.push_str(&format!(" AND account_id = ${idx}"));
+            idx += 1;
+        }
+        if filter.source.is_some() {
+            sql.push_str(&format!(" AND source = ${idx}"));
+            idx += 1;
+        }
+        if filter.status.is_some() {
+            sql.push_str(&format!(" AND status = ${idx}"));
+            idx += 1;
+        }
+        if filter.before_conversion_id.is_some() {
+            sql.push_str(&format!(" AND conversion_id < ${idx}"));
+            idx += 1;
+        }
+        sql.push_str(&format!(
+            " ORDER BY recorded_at DESC, conversion_id DESC LIMIT ${idx}"
+        ));
+
+        let mut q = sqlx::query(&sql).bind(user_id);
+        if let Some(account_id) = filter.account_id {
+            q = q.bind(account_id);
+        }
+        if let Some(source) = filter.source.as_deref() {
+            q = q.bind(source);
+        }
+        if let Some(status) = filter.status.as_deref() {
+            q = q.bind(status);
+        }
+        if let Some(before) = filter.before_conversion_id {
+            q = q.bind(before);
+        }
+        q = q.bind(limit);
+
+        let rows = q
+            .fetch_all(&self.pool)
+            .await
+            .context("failed to list conversions")?;
+        rows.into_iter().map(row_to_conversion).collect()
+    }
+}
+
+fn row_to_exchange_account(row: sqlx::postgres::PgRow) -> Result<StoredExchangeAccount> {
+    // `onchain` is TEXT (an encrypted blob), not JSONB — see migration 0006.
+    let onchain: Option<String> = row.try_get("onchain")?;
+    let metadata: Value = row.try_get("metadata")?;
+    let created: DateTime<Utc> = row.try_get("created_at")?;
+    let updated: DateTime<Utc> = row.try_get("updated_at")?;
+    Ok(StoredExchangeAccount {
+        account_id: row.try_get("account_id")?,
+        user_id: row.try_get("user_id")?,
+        label: row.try_get("label")?,
+        exchange_type: row.try_get("exchange_type")?,
+        api_key_encrypted: row.try_get("api_key_encrypted")?,
+        secret_key_encrypted: row.try_get("secret_key_encrypted")?,
+        passphrase_encrypted: row.try_get("passphrase_encrypted")?,
+        is_testnet: row.try_get("is_testnet")?,
+        onchain_json: onchain,
+        metadata_json: metadata.to_string(),
+        created_at_ms: created.timestamp_millis(),
+        updated_at_ms: updated.timestamp_millis(),
+    })
+}
+
+fn row_to_trade(row: sqlx::postgres::PgRow) -> Result<TradeRow> {
+    Ok(TradeRow {
+        trade_id: row.try_get("trade_id")?,
+        user_id: row.try_get("user_id")?,
+        profile_id: row.try_get("profile_id")?,
+        opportunity_id: row.try_get("opportunity_id")?,
+        symbol: row.try_get("symbol")?,
+        buy_exchange: row.try_get("buy_exchange")?,
+        sell_exchange: row.try_get("sell_exchange")?,
+        buy_price: row.try_get("buy_price")?,
+        sell_price: row.try_get("sell_price")?,
+        buy_executed_price: row.try_get("buy_executed_price")?,
+        sell_executed_price: row.try_get("sell_executed_price")?,
+        quantity: row.try_get("quantity")?,
+        expected_edge_bps: row.try_get("expected_edge_bps")?,
+        realized_edge_bps: row.try_get("realized_edge_bps")?,
+        status: row.try_get("status")?,
+        failure_reason: row.try_get("failure_reason")?,
+        metadata: row.try_get("metadata")?,
+        detected_at: row.try_get("detected_at")?,
+        recorded_at: row.try_get("recorded_at")?,
+    })
+}
+
+fn row_to_auto_sweep(row: sqlx::postgres::PgRow) -> Result<StoredAutoSweepSettings> {
+    let updated: DateTime<Utc> = row.try_get("updated_at")?;
+    Ok(StoredAutoSweepSettings {
+        account_id: row.try_get("account_id")?,
+        user_id: row.try_get("user_id")?,
+        enabled: row.try_get("enabled")?,
+        target_stable: row.try_get("target_stable")?,
+        threshold_usd: row.try_get("threshold_usd")?,
+        min_notional_usd: row.try_get("min_notional_usd")?,
+        min_reserves: row.try_get("min_reserves")?,
+        excluded_assets: row.try_get("excluded_assets")?,
+        min_sell_prices: row.try_get("min_sell_prices")?,
+        breakeven_safety_bps: row.try_get("breakeven_safety_bps")?,
+        taker_fee_bps_override: row.try_get("taker_fee_bps_override")?,
+        sweep_interval_secs: row.try_get::<i32, _>("sweep_interval_secs")? as i64,
+        min_hold_age_secs: row.try_get::<i32, _>("min_hold_age_secs")? as i64,
+        convert_style: row.try_get("convert_style")?,
+        maker_ttl_secs: row.try_get::<i32, _>("maker_ttl_secs")? as i64,
+        updated_at_ms: updated.timestamp_millis(),
+    })
+}
+
+fn row_to_conversion(row: sqlx::postgres::PgRow) -> Result<ConversionRow> {
+    Ok(ConversionRow {
+        conversion_id: row.try_get("conversion_id")?,
+        user_id: row.try_get("user_id")?,
+        account_id: row.try_get("account_id")?,
+        exchange: row.try_get("exchange")?,
+        from_asset: row.try_get("from_asset")?,
+        to_asset: row.try_get("to_asset")?,
+        requested_amount: row.try_get("requested_amount")?,
+        executed_amount: row.try_get("executed_amount")?,
+        executed_price: row.try_get("executed_price")?,
+        source: row.try_get("source")?,
+        status: row.try_get("status")?,
+        failure_reason: row.try_get("failure_reason")?,
+        metadata: row.try_get("metadata")?,
+        recorded_at: row.try_get("recorded_at")?,
+    })
+}
+
+fn row_to_arbitrage_profile(row: sqlx::postgres::PgRow) -> Result<StoredArbitrageProfile> {
+    let symbols: Value = row.try_get("symbols")?;
+    let exchanges: Value = row.try_get("exchanges")?;
+    let execution: Value = row.try_get("execution")?;
+    let scoring: Value = row.try_get("scoring")?;
+    let metadata: Value = row.try_get("metadata")?;
+    let created: DateTime<Utc> = row.try_get("created_at")?;
+    let updated: DateTime<Utc> = row.try_get("updated_at")?;
+    Ok(StoredArbitrageProfile {
+        profile_id: row.try_get("profile_id")?,
+        user_id: row.try_get("user_id")?,
+        name: row.try_get("name")?,
+        description: row.try_get("description")?,
+        is_active: row.try_get("is_active")?,
+        symbols_json: symbols.to_string(),
+        exchanges_json: exchanges.to_string(),
+        execution_json: execution.to_string(),
+        scoring_json: scoring.to_string(),
+        metadata_json: metadata.to_string(),
+        created_at_ms: created.timestamp_millis(),
+        updated_at_ms: updated.timestamp_millis(),
+    })
+}
+
+/// Split a multi-statement SQL script on `;` boundaries while respecting
+/// `$$ ... $$` dollar quotes (so PL/pgSQL function bodies stay intact)
+/// and skipping `--` line comments.
+fn split_sql_statements(sql: &str) -> Vec<String> {
+    let mut statements = Vec::new();
+    let mut current = String::new();
+    let mut chars = sql.chars().peekable();
+    let mut in_dollar = false;
+    let mut in_line_comment = false;
+
+    while let Some(ch) = chars.next() {
+        if in_line_comment {
+            current.push(ch);
+            if ch == '\n' {
+                in_line_comment = false;
+            }
+            continue;
+        }
+
+        // `$$` toggles dollar-quoted block (where `;` is data, not a separator)
+        if ch == '$' && chars.peek() == Some(&'$') {
+            chars.next();
+            current.push_str("$$");
+            in_dollar = !in_dollar;
+            continue;
+        }
+
+        // `--` starts a line comment (only outside dollar quotes)
+        if !in_dollar && ch == '-' && chars.peek() == Some(&'-') {
+            in_line_comment = true;
+            current.push(ch);
+            continue;
+        }
+
+        if ch == ';' && !in_dollar {
+            current.push(';');
+            push_if_meaningful(&mut statements, &current);
+            current.clear();
+        } else {
+            current.push(ch);
+        }
+    }
+
+    push_if_meaningful(&mut statements, &current);
+    statements
+}
+
+fn push_if_meaningful(statements: &mut Vec<String>, raw: &str) {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return;
+    }
+    let only_comments = trimmed.lines().all(|line| {
+        let line = line.trim();
+        line.is_empty() || line.starts_with("--")
+    });
+    if !only_comments {
+        statements.push(trimmed.to_string());
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::split_sql_statements;
+
+    #[test]
+    fn splits_basic_statements_and_skips_comments() {
+        let sql = "
+            -- create table
+            CREATE TABLE a (id int);
+
+            -- another
+            CREATE INDEX a_idx ON a(id);
+        ";
+        let stmts = split_sql_statements(sql);
+        assert_eq!(stmts.len(), 2);
+        assert!(stmts[0].contains("CREATE TABLE a"));
+        assert!(stmts[1].contains("CREATE INDEX a_idx"));
+    }
+
+    #[test]
+    fn keeps_dollar_quoted_function_body_intact() {
+        let sql = "
+            CREATE TABLE a (id int);
+
+            CREATE OR REPLACE FUNCTION f() RETURNS void AS $$
+            DECLARE
+              x int := 1;
+            BEGIN
+              RAISE NOTICE 'inside; with semicolons';
+              x := x + 1;
+            END;
+            $$ LANGUAGE plpgsql;
+        ";
+        let stmts = split_sql_statements(sql);
+        assert_eq!(stmts.len(), 2);
+        assert!(stmts[1].contains("RAISE NOTICE"));
+        assert!(stmts[1].contains("END;"));
+        assert!(stmts[1].contains("LANGUAGE plpgsql"));
+    }
+
+    #[test]
+    fn handles_real_migration_file() {
+        let sql = include_str!("../migrations/0001_init.sql");
+        let stmts = split_sql_statements(sql);
+        // 4 tables + ~9 indexes + 1 function = 14 statements expected.
+        // Looser bound to avoid flapping if the file evolves.
+        assert!(stmts.len() >= 10, "got {}", stmts.len());
+        // Function body must be one statement, not split on its inner `;`.
+        let function_stmt = stmts
+            .iter()
+            .find(|s| s.contains("CREATE OR REPLACE FUNCTION"))
+            .expect("function statement present");
+        assert!(function_stmt.contains("LANGUAGE plpgsql"));
+    }
+}
+

@@ -1,0 +1,33 @@
+FROM rust:1-bookworm AS builder
+
+WORKDIR /app
+
+COPY Cargo.toml Cargo.lock ./
+COPY src ./src
+COPY exchanges ./exchanges
+COPY database ./database
+COPY security ./security
+# include_str!() in database/postgres.rs reads this at compile time.
+COPY migrations ./migrations
+
+RUN cargo build --release --bin epochalquant_arbitrage
+
+FROM debian:bookworm-slim AS runner
+
+RUN apt-get update \
+  && apt-get install -y --no-install-recommends ca-certificates curl \
+  && rm -rf /var/lib/apt/lists/*
+
+WORKDIR /app
+
+# Multi-tenant service mode by default: Axum API + per-profile workers backed
+# by the shared EpochalQuant Postgres + Valkey.
+ENV ARB_RUN_MODE=service
+ENV ARB_API_BIND=0.0.0.0:8090
+ENV RUST_LOG=epochalquant_arbitrage=info
+
+COPY --from=builder /app/target/release/epochalquant_arbitrage /usr/local/bin/epochalquant_arbitrage
+
+EXPOSE 8090
+
+CMD ["/usr/local/bin/epochalquant_arbitrage"]

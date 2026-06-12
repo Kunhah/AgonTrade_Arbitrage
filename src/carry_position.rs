@@ -1,0 +1,876 @@
+//! Cash-and-carry position lifecycle + margin/leverage risk.
+//!
+//! A carry position is **long spot + short perp**, held for hours-to-days to
+//! collect funding. Unlike the fire-and-forget instant-arb path, it has a real
+//! lifecycle: *open* (subject to margin/leverage/collateral caps) → *monitor*
+//! (accrue funding each interval, watch funding/basis/margin) → *exit* (when
+//! funding turns unfavorable, the net APR decays below the exit floor, basis
+//! blows out, or the max hold elapses).
+//!
+//! This module owns that lifecycle and the risk gate. Position *prices* and
+//! funding come from live data passed in, so the same code runs in paper mode
+//! (the manager records and tracks simulated positions — no real orders) and,
+//! once the live-execution seam in [`CarryManager::open`] is wired, in live
+//! mode. The accrual and exit math is unit-tested because it decides real P&L.
+
+use crate::carry::{CarryConfig, CarryOpportunity};
+use crate::domain::{ExchangeId, Symbol};
+use crate::funding::FundingCache;
+use crate::venue::Venue;
+use rust_decimal::Decimal;
+use rust_decimal_macros::dec;
+use std::sync::Arc;
+use std::time::Duration;
+use tokio::time::{MissedTickBehavior, interval};
+use crate::domain::{OrderRequest as VenueOrderRequest, Side};
+use anyhow::{Result, anyhow};
+use tracing::{info, warn};
+
+/// Margin / collateral guardrails for the short-perp leg. Conservative
+/// defaults: a carry that needs more than 3× leverage or would push total
+/// open notional past the cap is refused.
+#[derive(Debug, Clone)]
+pub struct MarginLimits {
+    /// Hard ceiling on the short-perp leg's leverage. A delta-neutral carry
+    /// should run *low* leverage — the spot leg offsets P&L, but margin is
+    /// per-venue, so the perp can still be liquidated on an up-move if it's
+    /// thinly collateralized.
+    pub max_leverage: u32,
+    /// Minimum maintenance-margin buffer (percent of notional) to keep on the
+    /// perp venue beyond the exchange's maintenance requirement. Liquidation
+    /// safety cushion.
+    pub min_margin_buffer_pct: Decimal,
+    /// Cap on total open carry notional (USD) across all positions — the
+    /// collateral budget. Refuse opens that would exceed it.
+    pub max_total_notional_usd: Decimal,
+}
+
+impl Default for MarginLimits {
+    fn default() -> Self {
+        Self {
+            max_leverage: 3,
+            min_margin_buffer_pct: dec!(40),
+            max_total_notional_usd: dec!(1000),
+        }
+    }
+}
+
+/// Manager-level tunables: the carry scorer config plus exit thresholds and
+/// margin limits.
+#[derive(Debug, Clone)]
+pub struct CarryManagerConfig {
+    pub carry: CarryConfig,
+    /// Close a held position once its *current* funding APR decays below this.
+    /// Set below `carry.min_net_apr_pct` to add hysteresis (open high, exit
+    /// low) so a position isn't churned on small funding wiggles.
+    pub exit_net_apr_pct: Decimal,
+    /// Force-close after this many days regardless of funding.
+    pub max_hold_days: Decimal,
+    /// Slippage cushion (bps) added to each leg's IOC limit so it crosses and
+    /// fills on entry/exit. Carry isn't latency-sensitive, but the legs still
+    /// need to fill, so this is generous.
+    pub entry_slippage_bps: Decimal,
+    pub margin: MarginLimits,
+}
+
+impl Default for CarryManagerConfig {
+    fn default() -> Self {
+        Self {
+            carry: CarryConfig::default(),
+            exit_net_apr_pct: dec!(2),
+            max_hold_days: dec!(30),
+            entry_slippage_bps: dec!(10),
+            margin: MarginLimits::default(),
+        }
+    }
+}
+
+impl CarryManagerConfig {
+    /// Start from the conservative defaults and apply any `ARB_CARRY_*` env
+    /// overrides. This is how the fused funding-yield allocator controls
+    /// (min-funding gate, top-funder cap, budget split) reach the running
+    /// manager without a profile-schema change.
+    pub fn from_env() -> Self {
+        fn dec_env(key: &str) -> Option<Decimal> {
+            std::env::var(key).ok().and_then(|v| v.trim().parse().ok())
+        }
+        fn u32_env(key: &str) -> Option<u32> {
+            std::env::var(key).ok().and_then(|v| v.trim().parse().ok())
+        }
+        fn usize_env(key: &str) -> Option<usize> {
+            std::env::var(key).ok().and_then(|v| v.trim().parse().ok())
+        }
+
+        let mut cfg = Self::default();
+        if let Some(v) = dec_env("ARB_CARRY_MIN_NET_APR_PCT") {
+            cfg.carry.min_net_apr_pct = v;
+        }
+        if let Some(v) = u32_env("ARB_CARRY_TARGET_LEVERAGE") {
+            cfg.carry.target_leverage = v;
+        }
+        if let Some(v) = dec_env("ARB_CARRY_PER_POSITION_USD") {
+            cfg.carry.per_position_notional_usd = v;
+        }
+        if let Some(v) = usize_env("ARB_CARRY_MAX_POSITIONS") {
+            cfg.carry.max_concurrent_positions = v;
+        }
+        // Fused funding-yield allocator controls.
+        cfg.carry.min_funding_rate = dec_env("ARB_CARRY_MIN_FUNDING_RATE");
+        cfg.carry.max_symbols = usize_env("ARB_CARRY_MAX_SYMBOLS");
+        cfg.carry.total_budget_usd = dec_env("ARB_CARRY_TOTAL_BUDGET_USD");
+        // Lifecycle/exit tuning.
+        if let Some(v) = dec_env("ARB_CARRY_EXIT_NET_APR_PCT") {
+            cfg.exit_net_apr_pct = v;
+        }
+        if let Some(v) = dec_env("ARB_CARRY_MAX_HOLD_DAYS") {
+            cfg.max_hold_days = v;
+        }
+        if let Some(v) = u32_env("ARB_CARRY_MAX_LEVERAGE") {
+            cfg.margin.max_leverage = v;
+        }
+        if let Some(v) = dec_env("ARB_CARRY_MAX_TOTAL_NOTIONAL_USD") {
+            cfg.margin.max_total_notional_usd = v;
+        }
+        cfg
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CarryPositionStatus {
+    Open,
+    Closed,
+}
+
+/// A live (or simulated) cash-and-carry position.
+#[derive(Debug, Clone)]
+pub struct CarryPosition {
+    pub id: u64,
+    /// Server-assigned `carry_id` from the `carry_positions` table once
+    /// persisted; `None` for in-memory-only (no DB / paper without sink).
+    pub db_id: Option<i64>,
+    pub symbol: Symbol,
+    pub spot_venue: ExchangeId,
+    pub perp_venue: ExchangeId,
+    pub notional_usd: Decimal,
+    /// Base-asset quantity on each leg (equal and opposite → delta-neutral).
+    pub quantity: Decimal,
+    pub spot_entry_price: Decimal,
+    pub perp_entry_price: Decimal,
+    pub leverage: u32,
+    pub entry_funding_apr_pct: Decimal,
+    /// Cumulative funding collected (USD) since open.
+    pub accrued_funding_usd: Decimal,
+    pub opened_at_ms: i64,
+    pub last_accrual_ms: i64,
+    pub status: CarryPositionStatus,
+    pub close_reason: Option<String>,
+    pub closed_at_ms: Option<i64>,
+}
+
+impl CarryPosition {
+    pub fn age_days(&self, now_ms: i64) -> Decimal {
+        let ms = (now_ms - self.opened_at_ms).max(0);
+        Decimal::from(ms) / dec!(86_400_000)
+    }
+}
+
+/// Outcome of an attempted open — either the new position id or why it was
+/// refused by the risk gate.
+#[derive(Debug, Clone)]
+pub enum OpenOutcome {
+    Opened(u64),
+    Refused(String),
+}
+
+/// In-memory carry position book + lifecycle engine. Persistence (the
+/// `carry_positions` table) layers on top via [`PgClient`] — see the
+/// `persist_*` seam in the manager task.
+#[derive(Debug)]
+pub struct CarryManager {
+    cfg: CarryManagerConfig,
+    positions: Vec<CarryPosition>,
+    next_id: u64,
+}
+
+impl CarryManager {
+    pub fn new(cfg: CarryManagerConfig) -> Self {
+        Self {
+            cfg,
+            positions: Vec::new(),
+            next_id: 1,
+        }
+    }
+
+    pub fn config(&self) -> &CarryManagerConfig {
+        &self.cfg
+    }
+
+    pub fn open_positions(&self) -> impl Iterator<Item = &CarryPosition> {
+        self.positions
+            .iter()
+            .filter(|p| p.status == CarryPositionStatus::Open)
+    }
+
+    fn open_count(&self) -> usize {
+        self.open_positions().count()
+    }
+
+    fn open_notional_total(&self) -> Decimal {
+        self.open_positions().map(|p| p.notional_usd).sum()
+    }
+
+    /// Whether a position with `symbol`+`perp_venue` is already open — we don't
+    /// stack identical carries.
+    fn already_holding(&self, symbol: &Symbol, perp_venue: &ExchangeId) -> bool {
+        self.open_positions()
+            .any(|p| &p.symbol == symbol && &p.perp_venue == perp_venue)
+    }
+
+    /// The risk gate. Returns `Some(reason)` if opening this carry would breach
+    /// a margin/leverage/collateral/concurrency limit. Public so the executor
+    /// can check it *before* placing any orders.
+    pub fn risk_refusal(&self, opp: &CarryOpportunity) -> Option<String> {
+        let leverage = self.cfg.carry.target_leverage;
+        if leverage == 0 {
+            return Some("target leverage is 0".to_string());
+        }
+        if leverage > self.cfg.margin.max_leverage {
+            return Some(format!(
+                "leverage {} exceeds max {}",
+                leverage, self.cfg.margin.max_leverage
+            ));
+        }
+        if self.open_count() >= self.cfg.carry.max_concurrent_positions {
+            return Some(format!(
+                "at max concurrent positions ({})",
+                self.cfg.carry.max_concurrent_positions
+            ));
+        }
+        if self.open_notional_total() + opp.notional_usd > self.cfg.margin.max_total_notional_usd {
+            return Some(format!(
+                "total notional {} + {} would exceed collateral cap {}",
+                self.open_notional_total(),
+                opp.notional_usd,
+                self.cfg.margin.max_total_notional_usd
+            ));
+        }
+        if let Some(spot) = &opp.spot_venue {
+            if spot == &opp.perp_venue {
+                return Some("spot and perp legs on the same venue".to_string());
+            }
+        } else {
+            return Some("no spot venue for the long leg".to_string());
+        }
+        if self.already_holding(&opp.symbol, &opp.perp_venue) {
+            return Some("already holding this symbol/perp carry".to_string());
+        }
+        None
+    }
+
+    /// Attempt to open a carry from a recommended opportunity at the given live
+    /// prices. Applies the risk gate first.
+    ///
+    /// LIVE-EXECUTION SEAM: in paper/observe mode this just books the position
+    /// (no orders). To go live, place the spot buy + leveraged perp short here
+    /// (set margin mode + leverage on the perp venue, IOC both legs) and only
+    /// book the position if *both* legs fill; abort/unwind otherwise.
+    pub fn open(
+        &mut self,
+        opp: &CarryOpportunity,
+        spot_price: Decimal,
+        perp_price: Decimal,
+        now_ms: i64,
+    ) -> OpenOutcome {
+        if !opp.recommended {
+            return OpenOutcome::Refused(
+                opp.reject_reason
+                    .clone()
+                    .unwrap_or_else(|| "not recommended".to_string()),
+            );
+        }
+        if let Some(reason) = self.risk_refusal(opp) {
+            return OpenOutcome::Refused(reason);
+        }
+        if opp.spot_venue.is_none() {
+            return OpenOutcome::Refused("no spot venue".to_string());
+        }
+        if spot_price <= Decimal::ZERO {
+            return OpenOutcome::Refused("invalid spot price".to_string());
+        }
+        let quantity = opp.notional_usd / spot_price;
+        OpenOutcome::Opened(self.book(opp, spot_price, perp_price, quantity, now_ms))
+    }
+
+    /// Unconditionally record a position from already-determined fills (the
+    /// executor calls this after both legs fill; `open` calls it after the risk
+    /// gate). Returns the new local id.
+    pub fn book(
+        &mut self,
+        opp: &CarryOpportunity,
+        spot_price: Decimal,
+        perp_price: Decimal,
+        quantity: Decimal,
+        now_ms: i64,
+    ) -> u64 {
+        let spot_venue = opp
+            .spot_venue
+            .clone()
+            .unwrap_or_else(|| ExchangeId::new("<none>"));
+        let id = self.next_id;
+        self.next_id += 1;
+        self.positions.push(CarryPosition {
+            id,
+            db_id: None,
+            symbol: opp.symbol.clone(),
+            spot_venue,
+            perp_venue: opp.perp_venue.clone(),
+            notional_usd: opp.notional_usd,
+            quantity,
+            spot_entry_price: spot_price,
+            perp_entry_price: perp_price,
+            leverage: self.cfg.carry.target_leverage,
+            entry_funding_apr_pct: opp.funding_apr_pct,
+            accrued_funding_usd: Decimal::ZERO,
+            opened_at_ms: now_ms,
+            last_accrual_ms: now_ms,
+            status: CarryPositionStatus::Open,
+            close_reason: None,
+            closed_at_ms: None,
+        });
+        id
+    }
+
+    /// Mutable access to a position by local id (for the executor to stamp the
+    /// DB id after persisting, and the persister to read closed positions).
+    pub fn position_mut(&mut self, id: u64) -> Option<&mut CarryPosition> {
+        self.positions.iter_mut().find(|p| p.id == id)
+    }
+
+    /// Seed a previously-persisted open position on restart so monitoring
+    /// resumes. Bumps `next_id` past any restored local id.
+    pub fn restore(&mut self, position: CarryPosition) {
+        self.next_id = self.next_id.max(position.id + 1);
+        self.positions.push(position);
+    }
+
+    /// Accrue funding income on every open position for the time elapsed since
+    /// its last accrual, using the *current* funding rate for its symbol+perp.
+    /// income = notional × rate × (elapsed / interval).
+    pub fn accrue(&mut self, funding: &FundingCache, now_ms: i64) {
+        for pos in self
+            .positions
+            .iter_mut()
+            .filter(|p| p.status == CarryPositionStatus::Open)
+        {
+            let Some(reading) = funding.get(&pos.perp_venue, &pos.symbol) else {
+                continue;
+            };
+            let interval_ms = i64::from(reading.interval_hours).max(1) * 3_600_000;
+            let elapsed_ms = (now_ms - pos.last_accrual_ms).max(0);
+            if elapsed_ms == 0 {
+                continue;
+            }
+            let intervals = Decimal::from(elapsed_ms) / Decimal::from(interval_ms);
+            // Short perp collects funding when rate > 0 (longs pay shorts);
+            // pays when rate < 0. Either way the sign of `rate` is correct.
+            let income = pos.notional_usd * reading.rate * intervals;
+            pos.accrued_funding_usd += income;
+            pos.last_accrual_ms = now_ms;
+        }
+    }
+
+    /// Evaluate exit conditions and close any position that trips one. Returns
+    /// the ids closed this pass (for persistence / logging).
+    pub fn evaluate_exits(&mut self, funding: &FundingCache, now_ms: i64) -> Vec<u64> {
+        let exit_floor = self.cfg.exit_net_apr_pct;
+        let max_basis = self.cfg.carry.max_abs_basis_bps;
+        let max_hold = self.cfg.max_hold_days;
+        let mut closed = Vec::new();
+        for pos in self
+            .positions
+            .iter_mut()
+            .filter(|p| p.status == CarryPositionStatus::Open)
+        {
+            let reason = if pos.age_days(now_ms) >= max_hold {
+                Some(format!("max hold {} days reached", max_hold))
+            } else if let Some(reading) = funding.get(&pos.perp_venue, &pos.symbol) {
+                if reading.rate <= Decimal::ZERO {
+                    Some("funding turned non-positive".to_string())
+                } else if reading.apr_pct() < exit_floor {
+                    Some(format!(
+                        "funding APR {:.2}% decayed below exit floor {:.2}%",
+                        reading.apr_pct(),
+                        exit_floor
+                    ))
+                } else if reading.basis_bps().abs() > max_basis {
+                    Some(format!(
+                        "basis {:.1} bps blew past max {:.1}",
+                        reading.basis_bps(),
+                        max_basis
+                    ))
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+
+            if let Some(reason) = reason {
+                // LIVE-EXECUTION SEAM: unwind both legs here (spot sell + perp
+                // buy-to-close) before marking closed; in paper mode we just
+                // record the close.
+                pos.status = CarryPositionStatus::Closed;
+                pos.close_reason = Some(reason);
+                pos.closed_at_ms = Some(now_ms);
+                closed.push(pos.id);
+            }
+        }
+        closed
+    }
+}
+
+/// Actual fills returned by opening both legs of a carry.
+#[derive(Debug, Clone)]
+pub struct CarryFills {
+    /// Delta-neutral base quantity actually held on both legs (= the perp fill,
+    /// after reconciling any spot/perp size mismatch).
+    pub quantity: Decimal,
+    pub spot_price: Decimal,
+    pub perp_price: Decimal,
+}
+
+/// Apply a slippage cushion to a limit price: `up` for a buy (cross the ask),
+/// down for a sell (cross the bid).
+fn slip(price: Decimal, bps: Decimal, up: bool) -> Decimal {
+    let factor = bps / dec!(10_000);
+    if up {
+        price * (Decimal::ONE + factor)
+    } else {
+        price * (Decimal::ONE - factor)
+    }
+}
+
+/// Open both legs of a carry: long spot (buy) + short perp (sell), matched in
+/// size. Sets perp leverage first (best-effort). If the perp leg can't be
+/// established, the spot leg is unwound so we never carry naked directional
+/// exposure. In paper mode the venues are [`crate::shadow::ShadowVenue`]s, so
+/// these "orders" are simulated against the live book — safe and exercising the
+/// same code path as live.
+pub async fn open_carry_legs(
+    spot: &Arc<dyn Venue>,
+    perp: &Arc<dyn Venue>,
+    symbol: &Symbol,
+    quantity: Decimal,
+    leverage: u32,
+    slip_bps: Decimal,
+) -> Result<CarryFills> {
+    if let Err(error) = perp.set_leverage(symbol, leverage).await {
+        warn!(perp = %perp.id(), ?error, "carry: set_leverage failed; continuing (size is set by quantity, not leverage)");
+    }
+    let spot_q = spot
+        .latest_quote(symbol)
+        .ok_or_else(|| anyhow!("carry: no spot quote for {symbol} on {}", spot.id()))?;
+    let perp_q = perp
+        .latest_quote(symbol)
+        .ok_or_else(|| anyhow!("carry: no perp quote for {symbol} on {}", perp.id()))?;
+
+    // Leg 1 — long spot.
+    let spot_buy = spot
+        .place_order(VenueOrderRequest {
+            symbol: symbol.clone(),
+            side: Side::Buy,
+            quantity,
+            limit_price: slip(spot_q.best_ask, slip_bps, true),
+        })
+        .await
+        .map_err(|e| anyhow!("carry: spot buy on {} failed: {e}", spot.id()))?;
+    let spot_filled = spot_buy.quantity;
+    if spot_filled <= Decimal::ZERO {
+        return Err(anyhow!("carry: spot buy filled zero"));
+    }
+
+    // Leg 2 — short perp, matched to the spot fill.
+    let unwind_spot = |qty: Decimal| async move {
+        let _ = spot
+            .place_order(VenueOrderRequest {
+                symbol: symbol.clone(),
+                side: Side::Sell,
+                quantity: qty,
+                limit_price: slip(spot_q.best_bid, slip_bps, false),
+            })
+            .await;
+    };
+    match perp
+        .place_order(VenueOrderRequest {
+            symbol: symbol.clone(),
+            side: Side::Sell,
+            quantity: spot_filled,
+            limit_price: slip(perp_q.best_bid, slip_bps, false),
+        })
+        .await
+    {
+        Ok(perp_sell) => {
+            let perp_filled = perp_sell.quantity;
+            if perp_filled <= Decimal::ZERO {
+                unwind_spot(spot_filled).await;
+                return Err(anyhow!("carry: perp short filled zero; unwound spot leg"));
+            }
+            // Reconcile a partial perp fill so we stay delta-neutral.
+            if perp_filled < spot_filled {
+                unwind_spot(spot_filled - perp_filled).await;
+            }
+            Ok(CarryFills {
+                quantity: perp_filled,
+                spot_price: spot_buy.executed_price,
+                perp_price: perp_sell.executed_price,
+            })
+        }
+        Err(error) => {
+            unwind_spot(spot_filled).await;
+            Err(anyhow!("carry: perp short failed ({error}); unwound spot leg"))
+        }
+    }
+}
+
+/// Close both legs: sell the spot, buy-to-close the perp short. Best-effort on
+/// each leg — returns an error listing whichever leg(s) didn't unwind so the
+/// caller can alert on residual exposure.
+pub async fn close_carry_legs(
+    spot: &Arc<dyn Venue>,
+    perp: &Arc<dyn Venue>,
+    symbol: &Symbol,
+    quantity: Decimal,
+    slip_bps: Decimal,
+) -> Result<()> {
+    let mut errors = Vec::new();
+    match spot.latest_quote(symbol) {
+        Some(q) => {
+            if let Err(e) = spot
+                .place_order(VenueOrderRequest {
+                    symbol: symbol.clone(),
+                    side: Side::Sell,
+                    quantity,
+                    limit_price: slip(q.best_bid, slip_bps, false),
+                })
+                .await
+            {
+                errors.push(format!("spot sell: {e}"));
+            }
+        }
+        None => errors.push("no spot quote to close".to_string()),
+    }
+    match perp.latest_quote(symbol) {
+        Some(q) => {
+            if let Err(e) = perp
+                .place_order(VenueOrderRequest {
+                    symbol: symbol.clone(),
+                    side: Side::Buy,
+                    quantity,
+                    limit_price: slip(q.best_ask, slip_bps, true),
+                })
+                .await
+            {
+                errors.push(format!("perp buy-to-close: {e}"));
+            }
+        }
+        None => errors.push("no perp quote to close".to_string()),
+    }
+    if errors.is_empty() {
+        Ok(())
+    } else {
+        Err(anyhow!("carry close incomplete: {}", errors.join("; ")))
+    }
+}
+
+/// DB persistence handle for the carry manager: the Postgres client plus the
+/// owning user/profile the rows are keyed to.
+#[derive(Clone)]
+pub struct CarryPersistence {
+    pub pg: crate::database::PgClient,
+    pub user_id: String,
+    pub profile_id: String,
+}
+
+/// Default cadence for the carry manager loop.
+pub const DEFAULT_CARRY_MANAGE_EVERY: Duration = Duration::from_secs(60);
+
+/// Look up a venue handle by id.
+fn find_venue<'a>(venues: &'a [Arc<dyn Venue>], id: &ExchangeId) -> Option<&'a Arc<dyn Venue>> {
+    venues.iter().find(|v| v.id() == id)
+}
+
+/// Spawn the carry position manager. Each tick it: detects recommended carries,
+/// opens those that clear the risk gate (placing real legs when `execute`,
+/// which in paper mode are simulated by the shadow venue), accrues funding,
+/// evaluates exits and unwinds closed positions, and persists state.
+///
+/// `execute = false` (live mode without explicit opt-in) makes the manager
+/// observe-only: it logs recommendations but books and places nothing.
+pub fn spawn_carry_manager(
+    venues: Vec<Arc<dyn Venue>>,
+    funding: FundingCache,
+    cfg: CarryManagerConfig,
+    every: Duration,
+    execute: bool,
+    persist: Option<CarryPersistence>,
+) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        let slip_bps = cfg.entry_slippage_bps;
+        let mut manager = CarryManager::new(cfg);
+
+        // Restart recovery: reload still-open positions so monitoring resumes.
+        if let Some(p) = &persist {
+            match p.pg.load_open_carry_positions(&p.user_id, &p.profile_id).await {
+                Ok(rows) => {
+                    let n = rows.len();
+                    for row in rows {
+                        manager.restore(row.into_position());
+                    }
+                    if n > 0 {
+                        info!(target: "carry_manager", restored = n, "restored open carry positions from DB");
+                    }
+                }
+                Err(error) => warn!(target: "carry_manager", ?error, "failed to load open carry positions"),
+            }
+        }
+
+        let mut ticker = interval(every);
+        ticker.set_missed_tick_behavior(MissedTickBehavior::Skip);
+        ticker.tick().await; // skip t=0
+        loop {
+            ticker.tick().await;
+            let now_ms = now_ms();
+
+            // 1) Open new carries from the selected portfolio. The selection
+            //    (fused from EpochalQuant_Bot's funding-yield allocator) ranks
+            //    recommended signals by funding APR, caps the held set, and
+            //    splits any configured budget across the top funders.
+            let signals =
+                crate::carry::select_carry_portfolio(&venues, &funding, &manager.config().carry);
+            for opp in signals.iter() {
+                if let Some(reason) = manager.risk_refusal(opp) {
+                    info!(target: "carry_manager", symbol = %opp.symbol, perp = %opp.perp_venue, %reason, "carry open refused");
+                    continue;
+                }
+                if !execute {
+                    info!(target: "carry_manager", symbol = %opp.symbol, perp = %opp.perp_venue, funding_apr_pct = %opp.funding_apr_pct.round_dp(2), "carry recommended (observe-only; set ARB_CARRY_LIVE=1 to trade)");
+                    continue;
+                }
+                let Some(spot_id) = opp.spot_venue.clone() else { continue };
+                let (Some(spot), Some(perp)) =
+                    (find_venue(&venues, &spot_id), find_venue(&venues, &opp.perp_venue))
+                else {
+                    continue;
+                };
+                let quantity = opp.notional_usd
+                    / spot
+                        .latest_quote(&opp.symbol)
+                        .map(|q| q.best_ask)
+                        .filter(|p| *p > Decimal::ZERO)
+                        .unwrap_or(Decimal::ONE);
+                match open_carry_legs(
+                    spot,
+                    perp,
+                    &opp.symbol,
+                    quantity,
+                    manager.config().carry.target_leverage,
+                    slip_bps,
+                )
+                .await
+                {
+                    Ok(fills) => {
+                        let id = manager.book(opp, fills.spot_price, fills.perp_price, fills.quantity, now_ms);
+                        // Persist the new position and stamp its DB id.
+                        if let Some(p) = &persist {
+                            if let Some(pos) = manager.position_mut(id) {
+                                match p.pg.insert_carry_position(&p.user_id, &p.profile_id, pos).await {
+                                    Ok(db_id) => pos.db_id = Some(db_id),
+                                    Err(error) => warn!(target: "carry_manager", ?error, "failed to persist new carry position"),
+                                }
+                            }
+                        }
+                        info!(target: "carry_manager", id, symbol = %opp.symbol, perp = %opp.perp_venue, qty = %fills.quantity, funding_apr_pct = %opp.funding_apr_pct.round_dp(2), "carry OPENED");
+                    }
+                    Err(error) => warn!(target: "carry_manager", symbol = %opp.symbol, ?error, "carry open failed"),
+                }
+            }
+
+            // 2) Accrue funding, then 3) evaluate exits.
+            manager.accrue(&funding, now_ms);
+            let closed = manager.evaluate_exits(&funding, now_ms);
+            for id in &closed {
+                // Collect the closed position's facts before any await.
+                let Some((symbol, spot_id, perp_id, quantity, accrued, reason, db_id)) =
+                    manager.position_mut(*id).map(|p| {
+                        (
+                            p.symbol.clone(),
+                            p.spot_venue.clone(),
+                            p.perp_venue.clone(),
+                            p.quantity,
+                            p.accrued_funding_usd,
+                            p.close_reason.clone().unwrap_or_default(),
+                            p.db_id,
+                        )
+                    })
+                else {
+                    continue;
+                };
+                if execute {
+                    if let (Some(spot), Some(perp)) =
+                        (find_venue(&venues, &spot_id), find_venue(&venues, &perp_id))
+                    {
+                        if let Err(error) =
+                            close_carry_legs(spot, perp, &symbol, quantity, slip_bps).await
+                        {
+                            warn!(target: "carry_manager", id, ?error, "carry unwind incomplete — CHECK FOR RESIDUAL EXPOSURE");
+                        }
+                    }
+                }
+                if let (Some(p), Some(db_id)) = (&persist, db_id) {
+                    if let Err(error) = p
+                        .pg
+                        .update_carry_position(db_id, accrued, "closed", Some(&reason))
+                        .await
+                    {
+                        warn!(target: "carry_manager", id, ?error, "failed to persist carry close");
+                    }
+                }
+                info!(target: "carry_manager", id, symbol = %symbol, accrued_funding_usd = %accrued.round_dp(4), %reason, "carry CLOSED");
+            }
+
+            // 4) Persist accrual + log book summary.
+            let open_ids: Vec<(u64, Option<i64>, Decimal)> = manager
+                .open_positions()
+                .map(|p| (p.id, p.db_id, p.accrued_funding_usd))
+                .collect();
+            if let Some(p) = &persist {
+                for (_, db_id, accrued) in &open_ids {
+                    if let Some(db_id) = db_id {
+                        let _ = p.pg.update_carry_position(*db_id, *accrued, "open", None).await;
+                    }
+                }
+            }
+            if !open_ids.is_empty() {
+                let total_accrued: Decimal = open_ids.iter().map(|(_, _, a)| *a).sum();
+                info!(
+                    target: "carry_manager",
+                    open_positions = open_ids.len(),
+                    open_notional_usd = %manager.open_notional_total(),
+                    accrued_funding_usd = %total_accrued.round_dp(4),
+                    "carry book"
+                );
+            }
+        }
+    })
+}
+
+/// Current wall-clock in epoch-ms. Isolated so tests pass fixed timestamps.
+fn now_ms() -> i64 {
+    chrono::Utc::now().timestamp_millis()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::carry::score_carry;
+    use crate::domain::FundingRate;
+    use std::time::Instant;
+
+    fn reading(rate: Decimal, mark: Decimal, index: Decimal) -> FundingRate {
+        FundingRate {
+            exchange: ExchangeId::new("perp"),
+            symbol: Symbol::new("BTC/USDT"),
+            rate,
+            interval_hours: 8,
+            mark_price: mark,
+            index_price: index,
+            next_funding_time_ms: 0,
+            observed_at: Instant::now(),
+        }
+    }
+
+    fn recommended_opp() -> CarryOpportunity {
+        let f = reading(dec!(0.0003), dec!(100), dec!(100));
+        score_carry(
+            &f,
+            Some(ExchangeId::new("spot")),
+            dec!(10),
+            dec!(5),
+            &CarryConfig::default(),
+            dec!(100),
+        )
+    }
+
+    #[test]
+    fn open_then_accrue_collects_funding() {
+        let mut m = CarryManager::new(CarryManagerConfig::default());
+        let opp = recommended_opp();
+        assert!(matches!(
+            m.open(&opp, dec!(100), dec!(100), 0),
+            OpenOutcome::Opened(1)
+        ));
+        // One full 8h interval at 3 bps on $100 notional → $0.03.
+        let cache = FundingCache::new();
+        cache.insert(reading(dec!(0.0003), dec!(100), dec!(100)));
+        m.accrue(&cache, 8 * 3_600_000);
+        let pos = m.open_positions().next().unwrap();
+        assert_eq!(pos.accrued_funding_usd.round_dp(4), dec!(0.0300));
+    }
+
+    #[test]
+    fn leverage_over_cap_is_refused() {
+        let mut cfg = CarryManagerConfig::default();
+        cfg.carry.target_leverage = 10; // > max_leverage 3
+        let mut m = CarryManager::new(cfg);
+        let opp = recommended_opp();
+        match m.open(&opp, dec!(100), dec!(100), 0) {
+            OpenOutcome::Refused(r) => assert!(r.contains("leverage")),
+            other => panic!("expected refusal, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn collateral_cap_blocks_second_position() {
+        let mut cfg = CarryManagerConfig::default();
+        cfg.margin.max_total_notional_usd = dec!(100); // only room for one
+        cfg.carry.max_concurrent_positions = 5;
+        let mut m = CarryManager::new(cfg);
+        let opp = recommended_opp();
+        assert!(matches!(
+            m.open(&opp, dec!(100), dec!(100), 0),
+            OpenOutcome::Opened(_)
+        ));
+        // Second identical-notional open would exceed the $100 cap. Use a
+        // different perp venue so the "already holding" gate isn't what trips.
+        let mut opp2 = opp.clone();
+        opp2.perp_venue = ExchangeId::new("perp2");
+        match m.open(&opp2, dec!(100), dec!(100), 0) {
+            OpenOutcome::Refused(r) => assert!(r.contains("collateral cap")),
+            other => panic!("expected refusal, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn slip_crosses_in_the_right_direction() {
+        // Buy must price ABOVE the ask to cross; sell BELOW the bid.
+        assert!(slip(dec!(100), dec!(10), true) > dec!(100));
+        assert!(slip(dec!(100), dec!(10), false) < dec!(100));
+        // 10 bps on 100 = 0.1.
+        assert_eq!(slip(dec!(100), dec!(10), true), dec!(100.1));
+        assert_eq!(slip(dec!(100), dec!(10), false), dec!(99.9));
+    }
+
+    #[test]
+    fn funding_flip_triggers_exit() {
+        let mut m = CarryManager::new(CarryManagerConfig::default());
+        let opp = recommended_opp();
+        m.open(&opp, dec!(100), dec!(100), 0);
+        let cache = FundingCache::new();
+        cache.insert(reading(dec!(-0.0001), dec!(100), dec!(100))); // flipped
+        let closed = m.evaluate_exits(&cache, 3_600_000);
+        assert_eq!(closed, vec![1]);
+        let pos = &m.positions[0];
+        assert_eq!(pos.status, CarryPositionStatus::Closed);
+        assert!(pos.close_reason.as_ref().unwrap().contains("non-positive"));
+    }
+}

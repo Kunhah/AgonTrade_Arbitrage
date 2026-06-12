@@ -1,0 +1,804 @@
+use crate::aggregator::Aggregator;
+use crate::exchange_adapter::ExchangeVenueAdapter;
+use crate::config::{BotConfig, BotOwner, SymbolConfig};
+use crate::database::models::{OpportunityRecord, TradeRecord};
+use crate::database::{PgClient, RedisStateClient};
+use crate::domain::{ArbOpportunity, ExchangeId, ExecutionFeedback, ExecutionStatus, MarketEvent, Symbol};
+use crate::venue::Venue;
+use crate::venue_filters::{SymbolFilters, VenueFilterMap, effective_filters_for};
+use crate::execution::ExecutionEngine;
+use crate::mock::MockExchange;
+use crate::risk::{LiveModeDecision, RiskController, evaluate_live_mode};
+use crate::scoring::OpportunityScorer;
+use anyhow::Result;
+use chrono::Utc;
+use rust_decimal::prelude::ToPrimitive;
+use serde_json::json;
+use std::collections::HashMap;
+use std::sync::Arc;
+use std::time::Duration;
+use tokio::sync::{mpsc, watch};
+use tokio::time::{MissedTickBehavior, interval};
+use tracing::{error, info, warn};
+
+/// Sinks the bot writes to during a run. None for the demo runtime, Some
+/// when the bot is launched from the multi-tenant runtime with a known
+/// owner.
+#[derive(Clone, Default)]
+pub struct PersistenceSinks {
+    pub pg: Option<PgClient>,
+    pub redis: Option<RedisStateClient>,
+}
+
+pub async fn run(config: BotConfig) -> Result<()> {
+    let (_shutdown_tx, shutdown_rx) = watch::channel(false);
+    run_inner(config, shutdown_rx, true, PersistenceSinks::default()).await
+}
+
+pub async fn run_with_shutdown(
+    config: BotConfig,
+    shutdown_rx: watch::Receiver<bool>,
+    sinks: PersistenceSinks,
+) -> Result<()> {
+    run_inner(config, shutdown_rx, false, sinks).await
+}
+
+async fn run_inner(
+    config: BotConfig,
+    mut shutdown_rx: watch::Receiver<bool>,
+    listen_for_ctrl_c: bool,
+    sinks: PersistenceSinks,
+) -> Result<()> {
+    // Shadow / paper mode: real live market data in, simulated fills out, zero
+    // real orders. Enabled per-profile via the dashboard "paper trade" toggle
+    // (`config.paper_trading`) or globally via the `ARB_SHADOW` env override.
+    let shadow_mode = config.paper_trading || shadow_enabled();
+    let exchanges = build_exchanges(&config, shadow_mode)?;
+    let fee_map = build_fee_map(&exchanges);
+    // Query each adapter for live LOT_SIZE/PRICE_FILTER/NOTIONAL values
+    // and merge them into per-symbol caps that override the hardcoded
+    // family defaults in `config::venue_max_*` when stricter. Failures
+    // are warn-logged inside `ExchangeVenueAdapter::get_symbol_filters`
+    // and produce an empty map for that (venue, symbol) — the family
+    // defaults then apply.
+    let effective_filters = fetch_effective_symbol_filters(&exchanges, &config.symbols).await;
+
+    let (market_tx, mut market_rx) = mpsc::channel::<MarketEvent>(2048);
+    let (opp_tx, opp_rx) = mpsc::channel::<ArbOpportunity>(256);
+    let (feedback_tx, mut feedback_rx) = mpsc::channel(512);
+
+    spawn_market_data_tasks(&exchanges, &market_tx);
+    drop(market_tx);
+
+    // Funding-rate poller for the cash-and-carry strategy. Walks every venue
+    // each minute; spot venues answer instantly with no data, perp venues
+    // (Binance/Kraken futures) return live funding/mark/index into the shared
+    // cache. The carry scorer reads this cache; for now it also surfaces the
+    // real funding APR in the logs so the operator can see the edge before any
+    // capital-touching carry machinery is built.
+    let funding_cache = crate::funding::FundingCache::new();
+    let funding_task = crate::funding::spawn_funding_poller(
+        exchanges.clone(),
+        funding_cache.clone(),
+        crate::funding::DEFAULT_FUNDING_POLL,
+    );
+
+    // Per-(route, pair) survival-rate + net-edge tracker. Folds every
+    // execution outcome into a tally and logs a "where does edge survive?"
+    // summary periodically — the validation companion to the wide paper
+    // profile.
+    let survival = crate::survival::SurvivalTracker::new();
+    let survival_task = crate::survival::spawn_survival_reporter(
+        survival.clone(),
+        crate::survival::DEFAULT_REPORT_EVERY,
+    );
+
+    // Cash-and-carry position manager. Detects recommended long-spot/short-perp
+    // carries (funding APR − fees − basis), opens those that clear the
+    // margin/leverage/collateral risk gate, accrues funding on open positions,
+    // and exits on funding flip / APR decay / basis blowout / max hold. Paper/
+    // observe mode books simulated positions (no real orders); the live-
+    // execution seam is marked in `carry_position::CarryManager`.
+    // Carry execution gate: in paper/shadow mode the venues simulate fills, so
+    // it's safe to exercise the real open/close path. In LIVE mode we refuse to
+    // place real perp orders unless the operator explicitly opts in with
+    // ARB_CARRY_LIVE=1 — otherwise the manager only observes and logs.
+    let carry_live_opt_in = std::env::var("ARB_CARRY_LIVE").ok().as_deref() == Some("1");
+    let carry_execute = shadow_mode || carry_live_opt_in;
+    if !shadow_mode && carry_live_opt_in {
+        warn!("ARB_CARRY_LIVE=1 — carry manager will place REAL spot+perp orders");
+    }
+    let carry_persist = match (&sinks.pg, &config.owner) {
+        (Some(pg), Some(owner)) => Some(crate::carry_position::CarryPersistence {
+            pg: pg.clone(),
+            user_id: owner.user_id.clone(),
+            profile_id: owner.profile_id.to_string(),
+        }),
+        _ => None,
+    };
+    let carry_task = crate::carry_position::spawn_carry_manager(
+        exchanges.clone(),
+        funding_cache.clone(),
+        crate::carry_position::CarryManagerConfig::from_env(),
+        crate::carry_position::DEFAULT_CARRY_MANAGE_EVERY,
+        carry_execute,
+        carry_persist,
+    );
+
+    let any_production_leg = config
+        .exchange_venues
+        .iter()
+        .any(|exchange| !exchange.exchange.is_testnet);
+    // In shadow mode no order ever reaches a real venue (ShadowVenue
+    // intercepts place_order), so the live-mode safety gate would otherwise
+    // block execution against production data for nothing. Force the
+    // execute-allowed decision and announce it loudly instead.
+    let live_mode = if shadow_mode {
+        warn!(
+            "shadow-mode: ENABLED \u{2014} real market data + simulated fills against the live L2 book; NO real orders will be placed"
+        );
+        LiveModeDecision::AllTestnet
+    } else {
+        evaluate_live_mode(config.live_mode, any_production_leg)
+    };
+    log_live_mode_decision(&live_mode);
+
+    let risk = Arc::new(RiskController::new(config.risk.clone()));
+    let execution = Arc::new(ExecutionEngine::new(
+        exchanges.clone(),
+        config.execution.max_concurrent_executions,
+        Arc::clone(&risk),
+        live_mode,
+        config.execution.hold_on_failed_sell,
+        config.execution.auto_resell_held_breakeven,
+        config.execution.breakeven_safety_bps,
+        config.execution.prevent_half_fills,
+        config.execution.max_held_positions,
+        config.execution.max_hold_secs,
+        config.execution.hold_stop_loss_bps,
+        config.execution.maker_resting_ttl_ms,
+    ));
+    let execution_task = tokio::spawn(Arc::clone(&execution).run(opp_rx, feedback_tx));
+
+    let mut strategy =
+        Aggregator::with_effective_filters(config.symbols.clone(), effective_filters)
+            .with_maker_config(config.execution.execution_style, build_maker_fee_map(&exchanges))
+            .with_gas_costs(build_gas_cost_map(&config.exchange_venues))
+            .with_triangles(
+                config.execution.execution_style,
+                config.execution.triangles.clone(),
+            );
+    let mut scorer = OpportunityScorer::new(config.scoring.clone());
+
+    snapshot_initial_balances(&sinks, &config.owner, &exchanges).await;
+    if let (Some(redis), Some(owner)) = (&sinks.redis, &config.owner) {
+        let mode_label = if shadow_mode {
+            "paper"
+        } else if config.live_mode {
+            "live"
+        } else {
+            "simulation"
+        };
+        let _ = redis.set_mode(&owner.user_id, mode_label).await;
+        let _ = redis.set_status(&owner.user_id, "running").await;
+        let _ = redis.set_started_at(&owner.user_id).await;
+        let pid = owner.profile_id.to_string();
+        let _ = redis
+            .record_log(
+                &owner.user_id,
+                Some(&pid),
+                "info",
+                &format!(
+                    "bot started in {} mode with {} exchange(s) and {} symbol(s)",
+                    mode_label,
+                    exchanges.len(),
+                    config.symbols.len()
+                ),
+            )
+            .await;
+    }
+
+    // Periodic balance reconciliation. Runs in the same tokio runtime so it
+    // shares the exchange HTTP clients' connection pools and obeys the same
+    // shutdown signal as the rest of the bot.
+    let reconcile_task = spawn_balance_reconciler(
+        exchanges.clone(),
+        sinks.clone(),
+        config.owner.clone(),
+        shutdown_rx.clone(),
+    );
+
+    let held_task = spawn_held_positions_publisher(
+        Arc::clone(&execution),
+        sinks.clone(),
+        config.owner.clone(),
+        shutdown_rx.clone(),
+    );
+
+    loop {
+        tokio::select! {
+            maybe_event = market_rx.recv() => {
+                let Some(event) = maybe_event else {
+                    break;
+                };
+                if let Some(opportunity) = handle_market_event(
+                    event,
+                    &sinks,
+                    &config.owner,
+                    &mut strategy,
+                    &scorer,
+                    &fee_map,
+                    &config,
+                ).await {
+                    if dispatch_opportunity(&opp_tx, opportunity).is_err() {
+                        break;
+                    }
+                }
+            }
+            maybe_feedback = feedback_rx.recv() => {
+                let Some(feedback) = maybe_feedback else {
+                    break;
+                };
+                persist_execution(&sinks, &config.owner, &feedback).await;
+                survival.record(&feedback);
+                scorer.record(feedback);
+            }
+            _ = shutdown_rx.changed() => {
+                info!("shutdown requested");
+                break;
+            }
+            signal = tokio::signal::ctrl_c(), if listen_for_ctrl_c => {
+                signal?;
+                info!("shutdown signal received");
+                break;
+            }
+        }
+    }
+
+    drop(opp_tx);
+    execution_task.await?;
+    reconcile_task.abort();
+    held_task.abort();
+    funding_task.abort();
+    // Final survival snapshot on shutdown so the run's verdict is in the log.
+    survival.log_summary();
+    survival_task.abort();
+    carry_task.abort();
+    if let (Some(redis), Some(owner)) = (&sinks.redis, &config.owner) {
+        let pid = owner.profile_id.to_string();
+        let _ = redis.set_status(&owner.user_id, "stopped").await;
+        let _ = redis.clear_started_at(&owner.user_id).await;
+        let _ = redis
+            .record_log(&owner.user_id, Some(&pid), "info", "bot stopped")
+            .await;
+    }
+    Ok(())
+}
+
+fn log_live_mode_decision(decision: &LiveModeDecision) {
+    match decision {
+        LiveModeDecision::AllTestnet => {
+            info!("live-mode: all exchanges configured against testnet/sandbox");
+        }
+        LiveModeDecision::LiveAllowed => {
+            warn!(
+                "live-mode: real-money execution ENABLED (profile=live, ARB_ALLOW_LIVE_MODE=true)"
+            );
+        }
+        LiveModeDecision::Blocked(reason) => {
+            warn!(reason, "live-mode: BLOCKED \u{2014} no orders will be placed");
+        }
+    }
+}
+
+/// How often the bot rechecks each exchange's balances against its prior
+/// snapshot. Long enough that we don't hammer exchange rate limits, short
+/// enough that operators see fill drift within a working session.
+const RECONCILE_INTERVAL: Duration = Duration::from_secs(60);
+
+/// Spawns a background task that polls every exchange's `balances()`,
+/// writes the snapshot to Redis (if available), and warns on per-asset
+/// deltas that look like silent fills. The handle is aborted from the main
+/// loop on shutdown — we don't need a clean drain since this task only
+/// observes state.
+fn spawn_balance_reconciler(
+    exchanges: Vec<Arc<dyn Venue>>,
+    sinks: PersistenceSinks,
+    owner: Option<BotOwner>,
+    mut shutdown_rx: watch::Receiver<bool>,
+) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        let mut ticker = interval(RECONCILE_INTERVAL);
+        ticker.set_missed_tick_behavior(MissedTickBehavior::Skip);
+        // Skip the immediate tick — `snapshot_initial_balances` already ran.
+        ticker.tick().await;
+
+        let mut last_snapshot: HashMap<(ExchangeId, String), rust_decimal::Decimal> =
+            HashMap::new();
+
+        loop {
+            tokio::select! {
+                _ = ticker.tick() => {
+                    for exchange in &exchanges {
+                        match exchange.balances().await {
+                            Ok(balances) => {
+                                if let (Some(redis), Some(owner)) = (&sinks.redis, &owner) {
+                                    let _ = redis
+                                        .record_balances(
+                                            &owner.user_id,
+                                            exchange.id(),
+                                            balances.clone(),
+                                        )
+                                        .await;
+                                }
+
+                                for balance in &balances {
+                                    let key = (exchange.id().clone(), balance.asset.clone());
+                                    if let Some(prev) = last_snapshot.get(&key) {
+                                        let delta = balance.free - *prev;
+                                        if delta.abs() > rust_decimal::Decimal::ZERO {
+                                            info!(
+                                                exchange = %exchange.id(),
+                                                asset = %balance.asset,
+                                                delta = %delta,
+                                                free = %balance.free,
+                                                "balance delta observed during reconciliation"
+                                            );
+                                        }
+                                    }
+                                    last_snapshot.insert(key, balance.free);
+                                }
+                            }
+                            Err(error) => {
+                                warn!(
+                                    exchange = %exchange.id(),
+                                    ?error,
+                                    "reconciliation: failed to fetch balances"
+                                );
+                            }
+                        }
+                    }
+                }
+                _ = shutdown_rx.changed() => {
+                    return;
+                }
+            }
+        }
+    })
+}
+
+/// True when `ARB_SHADOW` is set to a truthy value (`1`/`true`/`yes`/`on`).
+/// Shadow mode wraps every real exchange venue so fills are simulated
+/// against the live L2 book instead of sent to the exchange.
+fn shadow_enabled() -> bool {
+    std::env::var("ARB_SHADOW")
+        .map(|value| {
+            matches!(
+                value.trim().to_ascii_lowercase().as_str(),
+                "1" | "true" | "yes" | "on"
+            )
+        })
+        .unwrap_or(false)
+}
+
+/// Build the full set of venues for a config (real adapters + mocks),
+/// optionally wrapping the real ones in shadow decorators. Exposed for the
+/// recorder and backtester run-modes, which need the same venue set the live
+/// loop uses. `shadow=false` gives the raw adapters the recorder polls for
+/// real depth.
+pub fn build_exchanges(config: &BotConfig, shadow: bool) -> Result<Vec<Arc<dyn Venue>>> {
+    let mut exchanges: Vec<Arc<dyn Venue>> = config
+        .exchange_venues
+        .iter()
+        .map(ExchangeVenueAdapter::from_config)
+        .collect::<Result<Vec<_>>>()?;
+
+    // In shadow mode, decorate each real venue so place_order is intercepted
+    // and filled against its live order book. Mock venues are left untouched —
+    // they already simulate, and double-wrapping would just add overhead.
+    // `exchanges` is built 1:1 from `config.exchange_venues` (same order), so
+    // we zip to carry each venue's configured shadow latency into its wrapper.
+    if shadow {
+        exchanges = exchanges
+            .into_iter()
+            .zip(config.exchange_venues.iter())
+            .map(|(venue, venue_config)| {
+                crate::shadow::ShadowVenue::wrap(venue, venue_config.shadow_latency())
+            })
+            .collect();
+    }
+
+    exchanges.extend(config.mock_exchanges.iter().map(MockExchange::from_config));
+    Ok(exchanges)
+}
+
+/// Background task that publishes the executor's held-positions
+/// snapshot to Redis every few seconds so the dashboard's snapshot
+/// reflects current state without the executor needing to push on
+/// every change. Light work — just a `held_positions_snapshot()` call
+/// + one Redis SET — so a frequent cadence is fine.
+fn spawn_held_positions_publisher(
+    execution: Arc<crate::execution::ExecutionEngine>,
+    sinks: PersistenceSinks,
+    owner: Option<BotOwner>,
+    mut shutdown_rx: watch::Receiver<bool>,
+) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        let mut ticker = interval(std::time::Duration::from_secs(2));
+        ticker.set_missed_tick_behavior(MissedTickBehavior::Skip);
+        ticker.tick().await;
+        loop {
+            tokio::select! {
+                _ = ticker.tick() => {
+                    let Some(owner) = owner.as_ref() else { continue };
+                    let Some(redis) = sinks.redis.as_ref() else { continue };
+                    let snapshot = execution.held_positions_snapshot();
+                    let entries: Vec<_> = snapshot
+                        .into_iter()
+                        .map(|pos| crate::database::HeldPositionEntry {
+                            symbol: pos.symbol,
+                            venue: pos.venue,
+                            quantity: pos.quantity,
+                            buy_executed_price: pos.buy_executed_price,
+                            breakeven_sell_price: pos.breakeven_sell_price,
+                            current_bid: pos.current_bid,
+                            unrealized_pnl_quote: pos.unrealized_pnl_quote,
+                            profile_id: Some(owner.profile_id.to_string()),
+                        })
+                        .collect();
+                    let _ = redis
+                        .record_held_positions(&owner.user_id, entries)
+                        .await;
+                }
+                _ = shutdown_rx.changed() => break,
+            }
+        }
+    })
+}
+
+/// Query every (venue, symbol) pair for its live trading filters, then
+/// merge per-symbol into the strictest cap that satisfies every
+/// participating venue. Runs at startup in parallel — one task per
+/// (venue, symbol) — so a slow REST round-trip on one venue doesn't
+/// stretch out the whole bootstrap.
+///
+/// Returns `HashMap<Symbol, SymbolFilters>` containing only the symbols
+/// for which at least one venue returned filters. Symbols missing from
+/// the map fall back to the family defaults in [`crate::config`] inside
+/// [`Aggregator::with_effective_filters`].
+async fn fetch_effective_symbol_filters(
+    exchanges: &[Arc<dyn Venue>],
+    symbols: &[SymbolConfig],
+) -> HashMap<Symbol, SymbolFilters> {
+    // Fan-out: one task per (venue, symbol). `Venue::get_symbol_filters`
+    // already converts adapter errors into `None` + a warn log, so this
+    // task body just records the result for the merge step below.
+    let mut handles = Vec::new();
+    for venue in exchanges {
+        let venue_id = venue.id().clone();
+        for symbol in venue.symbols() {
+            let venue = Arc::clone(venue);
+            let venue_id_for_task = venue_id.clone();
+            let symbol_for_task = symbol.clone();
+            handles.push(tokio::spawn(async move {
+                let filters = venue.get_symbol_filters(&symbol_for_task).await;
+                (venue_id_for_task, symbol_for_task, filters)
+            }));
+        }
+    }
+
+    let mut filter_map = VenueFilterMap::new();
+    for handle in handles {
+        match handle.await {
+            Ok((venue_id, symbol, Some(filters))) => {
+                filter_map.insert((venue_id, symbol), filters);
+            }
+            Ok((_, _, None)) => {}
+            Err(error) => {
+                warn!(?error, "filter-fetch task panicked; falling back to defaults");
+            }
+        }
+    }
+
+    // Merge across all venues that actually trade each configured symbol.
+    let mut effective = HashMap::new();
+    let mut hits = 0usize;
+    for sym in symbols {
+        let venues: Vec<ExchangeId> = exchanges
+            .iter()
+            .filter(|v| v.symbols().contains(&sym.symbol))
+            .map(|v| v.id().clone())
+            .collect();
+        if let Some(merged) = effective_filters_for(&sym.symbol, &venues, &filter_map) {
+            effective.insert(sym.symbol.clone(), merged);
+            hits += 1;
+        }
+    }
+    info!(
+        symbols_with_venue_filters = hits,
+        symbols_total = symbols.len(),
+        "resolved per-symbol trading filters from venue metadata"
+    );
+    effective
+}
+
+fn build_fee_map(exchanges: &[Arc<dyn Venue>]) -> HashMap<ExchangeId, i64> {
+    exchanges
+        .iter()
+        .map(|exchange| {
+            (
+                exchange.id().clone(),
+                exchange
+                    .fees()
+                    .taker_bps
+                    .round_dp(0)
+                    .to_i64()
+                    .unwrap_or_default(),
+            )
+        })
+        .collect()
+}
+
+/// Per-venue gas cost (quote currency / fill) for on-chain venues, read from
+/// each venue's `OnChainConfig`. CEX venues are absent (zero gas). Consumed by
+/// the aggregator's edge gate so a CEX↔DEX opportunity is charged the swap's
+/// gas (converted to bps against the trade notional).
+fn build_gas_cost_map(
+    venues: &[crate::config::ExchangeVenueConfig],
+) -> HashMap<ExchangeId, rust_decimal::Decimal> {
+    venues
+        .iter()
+        .filter_map(|venue| {
+            venue
+                .exchange
+                .onchain
+                .as_ref()
+                .map(|onchain| (venue.id.clone(), onchain.gas_cost_usd))
+        })
+        .collect()
+}
+
+/// Per-venue maker fee map (bps), mirroring [`build_fee_map`] but reading
+/// `maker_bps`. Consumed only by the aggregator's maker-then-hedge path;
+/// in taker profiles the aggregator never looks at it.
+fn build_maker_fee_map(exchanges: &[Arc<dyn Venue>]) -> HashMap<ExchangeId, i64> {
+    exchanges
+        .iter()
+        .map(|exchange| {
+            (
+                exchange.id().clone(),
+                exchange
+                    .fees()
+                    .maker_bps
+                    .round_dp(0)
+                    .to_i64()
+                    .unwrap_or_default(),
+            )
+        })
+        .collect()
+}
+
+fn spawn_market_data_tasks(
+    exchanges: &[Arc<dyn Venue>],
+    market_tx: &mpsc::Sender<MarketEvent>,
+) {
+    for exchange in exchanges {
+        let tx = market_tx.clone();
+        let adapter = exchange.clone();
+        tokio::spawn(async move {
+            if let Err(error) = adapter.stream_quotes(tx).await {
+                error!(exchange = %adapter.id(), ?error, "market-data stream stopped");
+            }
+        });
+    }
+}
+
+async fn snapshot_initial_balances(
+    sinks: &PersistenceSinks,
+    owner: &Option<BotOwner>,
+    exchanges: &[Arc<dyn Venue>],
+) {
+    let (Some(redis), Some(owner)) = (&sinks.redis, owner) else {
+        return;
+    };
+    for exchange in exchanges {
+        match exchange.balances().await {
+            Ok(balances) => {
+                let _ = redis
+                    .record_balances(&owner.user_id, exchange.id(), balances)
+                    .await;
+            }
+            Err(error) => {
+                error!(exchange = %exchange.id(), ?error, "failed to snapshot balances");
+            }
+        }
+    }
+}
+
+async fn handle_market_event(
+    event: MarketEvent,
+    sinks: &PersistenceSinks,
+    owner: &Option<BotOwner>,
+    strategy: &mut Aggregator,
+    scorer: &OpportunityScorer,
+    fee_map: &HashMap<ExchangeId, i64>,
+    config: &BotConfig,
+) -> Option<ArbOpportunity> {
+    if let (Some(redis), Some(owner)) = (&sinks.redis, owner) {
+        let _ = redis.record_quote(&owner.user_id, &event.quote).await;
+    }
+
+    let mut opportunity = match strategy.on_market_event(
+        event,
+        fee_map,
+        scorer.stats(),
+        &config.scoring,
+    ) {
+        Some(opportunity) => opportunity,
+        None => {
+            // No trade this tick. If the engine captured a (throttled)
+            // near-miss, push it to the dashboard so the operator can debug
+            // why the pair isn't trading — especially useful for thin
+            // stablecoin spreads that rarely clear the edge bar.
+            if let Some(miss) = strategy.take_near_miss() {
+                if let (Some(redis), Some(owner)) = (&sinks.redis, owner) {
+                    let profile_id = owner.profile_id.to_string();
+                    let _ = redis
+                        .record_near_miss(&owner.user_id, Some(&profile_id), &miss)
+                        .await;
+                }
+            }
+            return None;
+        }
+    };
+
+    if let (Some(redis), Some(owner)) = (&sinks.redis, owner) {
+        let profile_id = owner.profile_id.to_string();
+        let _ = redis
+            .record_opportunity(&owner.user_id, Some(&profile_id), &opportunity)
+            .await;
+        let _ = redis
+            .record_log(
+                &owner.user_id,
+                Some(&profile_id),
+                "info",
+                &format!(
+                    "detected {} {}\u{2192}{} edge {} bps qty {}",
+                    opportunity.symbol,
+                    opportunity.buy_exchange,
+                    opportunity.sell_exchange,
+                    opportunity.net_edge_bps,
+                    opportunity.quantity
+                ),
+            )
+            .await;
+    }
+    if let (Some(pg), Some(owner)) = (&sinks.pg, owner) {
+        let record = OpportunityRecord {
+            user_id: owner.user_id.clone(),
+            profile_id: owner.profile_id,
+            symbol: opportunity.symbol.0.clone(),
+            buy_exchange: opportunity.buy_exchange.0.clone(),
+            sell_exchange: opportunity.sell_exchange.0.clone(),
+            buy_price: opportunity.buy_price,
+            sell_price: opportunity.sell_price,
+            quantity: opportunity.quantity,
+            gross_spread_bps: opportunity.gross_spread_bps,
+            net_edge_bps: opportunity.net_edge_bps,
+            detected_at: Utc::now(),
+        };
+        match pg.record_opportunity(&record).await {
+            Ok(id) => opportunity.db_id = Some(id),
+            Err(error) => error!(?error, "failed to persist opportunity"),
+        }
+    }
+
+    info!(
+        symbol = %opportunity.symbol,
+        buy_exchange = %opportunity.buy_exchange,
+        sell_exchange = %opportunity.sell_exchange,
+        edge_bps = %opportunity.net_edge_bps,
+        quantity = %opportunity.quantity,
+        "detected arbitrage opportunity"
+    );
+
+    Some(opportunity)
+}
+
+async fn persist_execution(
+    sinks: &PersistenceSinks,
+    owner: &Option<BotOwner>,
+    feedback: &ExecutionFeedback,
+) {
+    if let (Some(redis), Some(owner)) = (&sinks.redis, owner) {
+        let profile_id = owner.profile_id.to_string();
+        let _ = redis
+            .record_execution(&owner.user_id, Some(&profile_id), feedback)
+            .await;
+        let status_str = match feedback.status {
+            ExecutionStatus::Success => "success",
+            ExecutionStatus::BuyOnlyHedged => "buy_only_hedged",
+            ExecutionStatus::SellOnlyHedged => "sell_only_hedged",
+            ExecutionStatus::BuyOnlyHeld => "buy_only_held",
+            ExecutionStatus::Skipped => "skipped",
+            ExecutionStatus::Failed => "failed",
+        };
+        let realized = feedback
+            .realized_edge_bps
+            .map(|value| value.to_string())
+            .unwrap_or_else(|| "n/a".to_string());
+        let level = match feedback.status {
+            ExecutionStatus::Success => "info",
+            ExecutionStatus::BuyOnlyHedged
+            | ExecutionStatus::SellOnlyHedged
+            | ExecutionStatus::BuyOnlyHeld => "warn",
+            ExecutionStatus::Skipped => "info",
+            ExecutionStatus::Failed => "error",
+        };
+        let _ = redis
+            .record_log(
+                &owner.user_id,
+                Some(&profile_id),
+                level,
+                &format!(
+                    "execution {} {} {}\u{2192}{} realized {} bps",
+                    status_str,
+                    feedback.path.symbol,
+                    feedback.path.buy_exchange,
+                    feedback.path.sell_exchange,
+                    realized
+                ),
+            )
+            .await;
+    }
+    if let (Some(pg), Some(owner)) = (&sinks.pg, owner) {
+        let status = match feedback.status {
+            ExecutionStatus::Success => "success",
+            ExecutionStatus::BuyOnlyHedged => "buy_only_hedged",
+            ExecutionStatus::SellOnlyHedged => "sell_only_hedged",
+            ExecutionStatus::BuyOnlyHeld => "buy_only_held",
+            ExecutionStatus::Skipped => "skipped",
+            ExecutionStatus::Failed => "failed",
+        };
+        let record = TradeRecord {
+            user_id: owner.user_id.clone(),
+            profile_id: owner.profile_id,
+            opportunity_id: feedback.trade.opportunity_id,
+            symbol: feedback.path.symbol.0.clone(),
+            buy_exchange: feedback.path.buy_exchange.0.clone(),
+            sell_exchange: feedback.path.sell_exchange.0.clone(),
+            buy_price: feedback.trade.buy_price,
+            sell_price: feedback.trade.sell_price,
+            buy_executed_price: feedback.trade.buy_executed_price,
+            sell_executed_price: feedback.trade.sell_executed_price,
+            quantity: feedback.trade.quantity,
+            expected_edge_bps: feedback.trade.expected_edge_bps,
+            realized_edge_bps: feedback.realized_edge_bps,
+            status: status.to_string(),
+            failure_reason: feedback.trade.failure_reason.clone(),
+            // Stash fees here so the dashboard can render the post-fee
+            // realized edge per trade without needing a schema migration.
+            // Both legged through `ArbOpportunity.{buy,sell}_fee_bps`,
+            // sourced from each venue's `taker_fee_bps`.
+            metadata: json!({
+                "buy_fee_bps": feedback.trade.buy_fee_bps.to_string(),
+                "sell_fee_bps": feedback.trade.sell_fee_bps.to_string(),
+            }),
+            detected_at: Utc::now(),
+        };
+        if let Err(error) = pg.record_trade(&record).await {
+            error!(?error, "failed to persist trade");
+        }
+    }
+}
+
+fn dispatch_opportunity(
+    opp_tx: &mpsc::Sender<ArbOpportunity>,
+    opportunity: ArbOpportunity,
+) -> Result<(), tokio::sync::mpsc::error::TrySendError<ArbOpportunity>> {
+    match opp_tx.try_send(opportunity) {
+        Ok(()) => Ok(()),
+        Err(tokio::sync::mpsc::error::TrySendError::Full(_)) => Ok(()),
+        Err(error @ tokio::sync::mpsc::error::TrySendError::Closed(_)) => Err(error),
+    }
+}
