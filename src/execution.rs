@@ -513,7 +513,11 @@ impl ExecutionEngine {
                     sell_price: report.opportunity.sell_price,
                     buy_executed_price: Some(report.buy.executed_price),
                     sell_executed_price: Some(report.sell.executed_price),
-                    quantity: report.opportunity.quantity,
+                    // Record what actually FILLED (the buy ack), not the
+                    // requested size — on a partial fill these differ, and the
+                    // persisted trade row + realized-PnL notional must reflect
+                    // the real traded quantity.
+                    quantity: report.buy.quantity,
                     expected_edge_bps: report.opportunity.net_edge_bps,
                     buy_fee_bps: report.opportunity.buy_fee_bps,
                     sell_fee_bps: report.opportunity.sell_fee_bps,
@@ -859,10 +863,22 @@ impl ExecutionEngine {
             }
         };
 
+        // Size the sell leg from what the buy leg ACTUALLY filled, not the
+        // originally-requested quantity. IOC buys partially fill routinely; if
+        // we sold `opportunity.quantity` after a partial buy we'd be selling
+        // base we never acquired, opening a naked short of the difference.
+        // (The hedge and maker/triangular paths already key off the real fill.)
+        let sell_qty = buy.quantity;
+        if sell_qty <= Decimal::ZERO {
+            return Err(anyhow!(
+                "buy leg reported zero fill on {}; aborting sell leg",
+                opportunity.buy_exchange
+            ));
+        }
         let sell_order = OrderRequest {
             symbol: opportunity.symbol.clone(),
             side: Side::Sell,
-            quantity: opportunity.quantity,
+            quantity: sell_qty,
             limit_price: sell_limit,
         };
 
@@ -1314,7 +1330,7 @@ impl ExecutionEngine {
                     held_asset
                 );
                 return self
-                    .triangular_unwind(&venue, opportunity, &legs, i, &held_asset, held_amount, leg0_ack, reason)
+                    .triangular_unwind(&venue, opportunity, &legs, i, &held_asset, held_amount, leg0_ack, base_in, reason)
                     .await;
             }
             let limit = with_slippage(leg.limit_price, leg.side, slippage, price_scale, &leg.symbol);
@@ -1357,6 +1373,7 @@ impl ExecutionEngine {
                                     &held_asset,
                                     held_amount,
                                     leg0_ack,
+                                    base_in,
                                     reason,
                                 )
                                 .await;
@@ -1407,6 +1424,7 @@ impl ExecutionEngine {
         held_asset: &str,
         held_amount: Decimal,
         leg0_ack: OrderAck,
+        base_in: Decimal,
         reason: String,
     ) -> Result<ExecuteOutcome> {
         let price_scale = opportunity.price_scale;
@@ -1464,11 +1482,22 @@ impl ExecutionEngine {
             }
         }
 
-        // Flattened back to base (or close to it). Report the lost-edge unwind.
+        // Flattened back to base (or close to it). The round-trip of opening
+        // and aggressively reversing the legs ALWAYS loses spread + slippage +
+        // fees, so the realized edge is the actual shortfall of base recovered
+        // vs base committed — a negative number. Booking `ZERO` here let a real
+        // loss escape the daily-loss limit and the dashboard P&L; report the
+        // true edge so `risk::realized_usd` sees the loss.
+        let realized_edge_bps = if base_in > Decimal::ZERO {
+            ((cur_amount / base_in) - Decimal::ONE) * dec!(10000)
+        } else {
+            Decimal::ZERO
+        };
         warn!(
             symbol = %opportunity.symbol,
             venue = %opportunity.buy_exchange,
             failed_leg = failed_leg + 1,
+            realized_edge_bps = %realized_edge_bps.round_dp(2),
             "triangular cycle unwound to base after a mid-cycle miss (edge lost)"
         );
         let leg0_clone = leg0_ack.clone();
@@ -1476,7 +1505,7 @@ impl ExecutionEngine {
             opportunity,
             buy: leg0_ack,
             sell: leg0_clone,
-            realized_edge_bps: Decimal::ZERO,
+            realized_edge_bps,
             status: ExecutionStatus::BuyOnlyHedged,
             failure_reason: Some(reason),
         }))

@@ -59,6 +59,7 @@ pub struct StoredCarryPosition {
     pub entry_funding_apr_pct: Decimal,
     pub accrued_funding_usd: Decimal,
     pub opened_at_ms: i64,
+    pub last_accrual_ms: i64,
 }
 
 impl StoredCarryPosition {
@@ -79,8 +80,11 @@ impl StoredCarryPosition {
             entry_funding_apr_pct: self.entry_funding_apr_pct,
             accrued_funding_usd: self.accrued_funding_usd,
             opened_at_ms: self.opened_at_ms,
-            // Resume accrual from now so the restart gap isn't double-counted.
-            last_accrual_ms: Utc::now().timestamp_millis(),
+            // Resume accrual from the persisted watermark so funding that
+            // accrued during the downtime isn't silently lost. The discrete
+            // settlement-counting accrual then credits only whole funding
+            // intervals that actually settled in the gap (at the current rate).
+            last_accrual_ms: self.last_accrual_ms,
             status: CarryPositionStatus::Open,
             close_reason: None,
             closed_at_ms: None,
@@ -422,6 +426,10 @@ impl PgClient {
             (
                 "0008_query_optimization_indexes.sql",
                 include_str!("../migrations/0008_query_optimization_indexes.sql"),
+            ),
+            (
+                "0009_carry_last_accrual.sql",
+                include_str!("../migrations/0009_carry_last_accrual.sql"),
             ),
         ];
         for (name, sql) in migrations {
@@ -799,15 +807,17 @@ impl PgClient {
     ) -> Result<i64> {
         let opened_at = DateTime::<Utc>::from_timestamp_millis(pos.opened_at_ms)
             .unwrap_or_else(Utc::now);
+        let last_accrual_at = DateTime::<Utc>::from_timestamp_millis(pos.last_accrual_ms)
+            .unwrap_or(opened_at);
         let row = sqlx::query(
             r#"
             INSERT INTO carry_positions (
                 user_id, profile_id, symbol, spot_exchange, perp_exchange,
                 notional_usd, quantity, spot_entry_price, perp_entry_price,
                 leverage, entry_funding_apr_pct, accrued_funding_usd,
-                status, opened_at
+                status, opened_at, last_accrual_at
             ) VALUES (
-                $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, 'open', $13
+                $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, 'open', $13, $14
             )
             RETURNING carry_id
             "#,
@@ -825,6 +835,7 @@ impl PgClient {
         .bind(pos.entry_funding_apr_pct)
         .bind(pos.accrued_funding_usd)
         .bind(opened_at)
+        .bind(last_accrual_at)
         .fetch_one(&self.pool)
         .await
         .context("failed to insert carry position")?;
@@ -835,26 +846,38 @@ impl PgClient {
     /// `"closed"`, stamps `closed_at` and records `close_reason`.
     pub async fn update_carry_position(
         &self,
+        user_id: &str,
+        profile_id: &str,
         carry_id: i64,
         accrued_funding_usd: Decimal,
+        last_accrual_ms: i64,
         status: &str,
         close_reason: Option<&str>,
     ) -> Result<()> {
+        let last_accrual = DateTime::<Utc>::from_timestamp_millis(last_accrual_ms)
+            .unwrap_or_else(Utc::now);
+        // Scope by user_id + profile_id (not just the carry_id PK) so a stale or
+        // crossed id can never mutate another tenant's row — defense-in-depth
+        // matching every other mutation in this file.
         sqlx::query(
             r#"
             UPDATE carry_positions
             SET accrued_funding_usd = $1,
-                status = $2,
-                close_reason = COALESCE($3, close_reason),
-                closed_at = CASE WHEN $2 = 'closed' THEN now() ELSE closed_at END,
+                last_accrual_at = $2,
+                status = $3,
+                close_reason = COALESCE($4, close_reason),
+                closed_at = CASE WHEN $3 = 'closed' THEN now() ELSE closed_at END,
                 updated_at = now()
-            WHERE carry_id = $4
+            WHERE carry_id = $5 AND user_id = $6 AND profile_id = $7
             "#,
         )
         .bind(accrued_funding_usd)
+        .bind(last_accrual)
         .bind(status)
         .bind(close_reason)
         .bind(carry_id)
+        .bind(user_id)
+        .bind(profile_id)
         .execute(&self.pool)
         .await
         .context("failed to update carry position")?;
@@ -943,7 +966,8 @@ impl PgClient {
             r#"
             SELECT carry_id, symbol, spot_exchange, perp_exchange, notional_usd,
                    quantity, spot_entry_price, perp_entry_price, leverage,
-                   entry_funding_apr_pct, accrued_funding_usd, opened_at
+                   entry_funding_apr_pct, accrued_funding_usd, opened_at,
+                   COALESCE(last_accrual_at, opened_at) AS last_accrual_at
             FROM carry_positions
             WHERE user_id = $1 AND profile_id = $2 AND status = 'open'
             "#,
@@ -970,6 +994,9 @@ impl PgClient {
                     accrued_funding_usd: row.try_get("accrued_funding_usd")?,
                     opened_at_ms: row
                         .try_get::<DateTime<Utc>, _>("opened_at")?
+                        .timestamp_millis(),
+                    last_accrual_ms: row
+                        .try_get::<DateTime<Utc>, _>("last_accrual_at")?
                         .timestamp_millis(),
                 })
             })

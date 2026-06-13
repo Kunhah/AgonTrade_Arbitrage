@@ -770,6 +770,14 @@ impl Replay {
             ),
         };
 
+        // The resting maker leg filled `qty`; the taker hedge only filled
+        // `matched`. Map each to the buy/sell leg so the unhedged remainder is
+        // carried as inventory rather than dropped (the leak the old single
+        // `matched` argument caused on a partial hedge).
+        let (buy_qty, sell_qty) = match order.maker_leg {
+            Side::Buy => (qty, matched),
+            Side::Sell => (matched, qty),
+        };
         self.stats.maker_fills += 1;
         record_fill(
             &mut self.stats,
@@ -781,7 +789,8 @@ impl Replay {
             sell_venue,
             sell_avg,
             sell_fee,
-            matched,
+            buy_qty,
+            sell_qty,
             FillClass::Maker,
         );
     }
@@ -916,14 +925,22 @@ fn simulate_trade(
         &opp.sell_exchange,
         sell_fill.avg_price,
         opp.sell_fee_bps,
-        matched,
+        // The buy leg acquired `bought`; the sell leg only moved
+        // `sell_fill.filled_quantity`. Settling each on its real size leaves
+        // the unsold `bought − sell` base as carried inventory on the buy venue.
+        bought,
+        sell_fill.filled_quantity,
         class,
     );
 }
 
-/// Settle a completed two-leg fill: optional inventory bookkeeping plus P&L and
-/// stat counters. `matched` is the base quantity that traded on both legs;
-/// `*_avg` are the per-leg average prices and `*_fee_bps` the per-leg fees.
+/// Settle a two-leg fill: optional inventory bookkeeping plus P&L and stat
+/// counters. `buy_qty` / `sell_qty` are the base quantities each leg actually
+/// filled — they can differ (a partial hedge or under-filled sell). Inventory
+/// is settled on each leg's real quantity so the unmatched remainder is carried
+/// as real inventory (at its cost basis) instead of silently vanishing;
+/// realized P&L is booked only on the matched round-trip. `*_avg` are the
+/// per-leg average prices and `*_fee_bps` the per-leg fees.
 #[allow(clippy::too_many_arguments)]
 fn record_fill(
     stats: &mut Stats,
@@ -935,28 +952,37 @@ fn record_fill(
     sell_venue: &ExchangeId,
     sell_avg: Decimal,
     sell_fee_bps: Decimal,
-    matched: Decimal,
+    buy_qty: Decimal,
+    sell_qty: Decimal,
     class: FillClass,
 ) {
     let buy_fee = buy_fee_bps / dec!(10000);
     let sell_fee = sell_fee_bps / dec!(10000);
-    let cost = matched * buy_avg * (Decimal::ONE + buy_fee);
-    let proceeds = matched * sell_avg * (Decimal::ONE - sell_fee);
-    let pnl = proceeds - cost;
+    // Full cash flow on each leg — the buy paid for everything it bought, the
+    // sell received proceeds for everything it sold, even when the two sizes
+    // differ.
+    let buy_cost = buy_qty * buy_avg * (Decimal::ONE + buy_fee);
+    let sell_proceeds = sell_qty * sell_avg * (Decimal::ONE - sell_fee);
+    // Realized P&L is the matched round-trip only; the unmatched base remains
+    // on its venue as inventory carried at cost (recovered when a later trade
+    // consumes it), not booked as an immediate gain/loss.
+    let matched = buy_qty.min(sell_qty);
+    let pnl = matched * (sell_avg * (Decimal::ONE - sell_fee) - buy_avg * (Decimal::ONE + buy_fee));
     let gross_edge_bps = if buy_avg > Decimal::ZERO {
         (sell_avg - buy_avg) / buy_avg * dec!(10000)
     } else {
         Decimal::ZERO
     };
 
-    // Move inventory: buy venue spends quote and gains base; sell venue the
-    // reverse. Over many trades this is what drains a side and forces a rebalance.
+    // Move inventory on each leg's real quantity: buy venue spends quote and
+    // gains base; sell venue the reverse. When the quantities differ, the
+    // difference correctly persists as base inventory on the over-filled side.
     if let Some(inv) = inventory {
         if let Some((base, quote)) = split_symbol(symbol) {
-            inv.adjust(buy_venue, &quote, false, -cost);
-            inv.adjust(buy_venue, &base, true, matched);
-            inv.adjust(sell_venue, &base, true, -matched);
-            inv.adjust(sell_venue, &quote, false, proceeds);
+            inv.adjust(buy_venue, &quote, false, -buy_cost);
+            inv.adjust(buy_venue, &base, true, buy_qty);
+            inv.adjust(sell_venue, &base, true, -sell_qty);
+            inv.adjust(sell_venue, &quote, false, sell_proceeds);
         }
     }
 

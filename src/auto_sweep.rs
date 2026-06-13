@@ -614,11 +614,20 @@ async fn convert_maker(
     }
 
     if latest.filled_quantity > Decimal::ZERO {
+        // A post-only order can only fill passively AT its resting limit, so
+        // the realized price is `limit_price`. `latest.price` echoes the
+        // exchange's order-price field, which after the cancel/refetch race can
+        // be stale or zero — using it would mis-record the conversion economics.
+        let fill_price = if latest.price > Decimal::ZERO {
+            latest.price
+        } else {
+            limit_price
+        };
         Ok(Some(ConversionResult {
             from_asset: input.from_asset.to_uppercase(),
             to_asset: input.target_stable.to_uppercase(),
             executed_amount: latest.filled_quantity,
-            executed_price: latest.price,
+            executed_price: fill_price,
             exchange_ref: placed.id,
         }))
     } else {

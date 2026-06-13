@@ -60,10 +60,12 @@ impl Default for MarginLimits {
 #[derive(Debug, Clone)]
 pub struct CarryManagerConfig {
     pub carry: CarryConfig,
-    /// Close a held position once its *current* funding APR decays below this.
-    /// Set below `carry.min_net_apr_pct` to add hysteresis (open high, exit
-    /// low) so a position isn't churned on small funding wiggles.
-    pub exit_net_apr_pct: Decimal,
+    /// Close a held position once its *current* gross funding APR decays below
+    /// this. Compared against `FundingRate::apr_pct()` (gross funding), not the
+    /// fee-netted entry APR — entry gates on net, exit on gross, which is the
+    /// intended hysteresis (open high net, exit on low raw funding). Set below
+    /// `carry.min_net_apr_pct` so a position isn't churned on small wiggles.
+    pub exit_funding_apr_pct: Decimal,
     /// Force-close after this many days regardless of funding.
     pub max_hold_days: Decimal,
     /// Slippage cushion (bps) added to each leg's IOC limit so it crosses and
@@ -77,7 +79,7 @@ impl Default for CarryManagerConfig {
     fn default() -> Self {
         Self {
             carry: CarryConfig::default(),
-            exit_net_apr_pct: dec!(2),
+            exit_funding_apr_pct: dec!(2),
             max_hold_days: dec!(30),
             entry_slippage_bps: dec!(10),
             margin: MarginLimits::default(),
@@ -118,9 +120,13 @@ impl CarryManagerConfig {
         cfg.carry.min_funding_rate = dec_env("ARB_CARRY_MIN_FUNDING_RATE");
         cfg.carry.max_symbols = usize_env("ARB_CARRY_MAX_SYMBOLS");
         cfg.carry.total_budget_usd = dec_env("ARB_CARRY_TOTAL_BUDGET_USD");
-        // Lifecycle/exit tuning.
-        if let Some(v) = dec_env("ARB_CARRY_EXIT_NET_APR_PCT") {
-            cfg.exit_net_apr_pct = v;
+        // Lifecycle/exit tuning. `ARB_CARRY_EXIT_FUNDING_APR_PCT` is the
+        // accurate name (it gates on gross funding APR); the old
+        // `ARB_CARRY_EXIT_NET_APR_PCT` is still honored as a fallback.
+        if let Some(v) =
+            dec_env("ARB_CARRY_EXIT_FUNDING_APR_PCT").or_else(|| dec_env("ARB_CARRY_EXIT_NET_APR_PCT"))
+        {
+            cfg.exit_funding_apr_pct = v;
         }
         if let Some(v) = dec_env("ARB_CARRY_MAX_HOLD_DAYS") {
             cfg.max_hold_days = v;
@@ -359,9 +365,14 @@ impl CarryManager {
         self.positions.push(position);
     }
 
-    /// Accrue funding income on every open position for the time elapsed since
-    /// its last accrual, using the *current* funding rate for its symbol+perp.
-    /// income = notional × rate × (elapsed / interval).
+    /// Accrue funding income on every open position. Funding only changes hands
+    /// at the venue's discrete settlement boundaries — NOT continuously — so we
+    /// credit `notional × rate` once per settlement that actually fell inside
+    /// `(last_accrual_ms, now_ms]`, using the current rate as the estimate for
+    /// each. Crediting a continuous fraction (the old model) overstated P&L,
+    /// since a position opened and closed between two settlements collects
+    /// nothing in reality. `last_accrual_ms` always advances to `now_ms` so each
+    /// settlement is counted exactly once across ticks (and across restarts).
     pub fn accrue(&mut self, funding: &FundingCache, now_ms: i64) {
         for pos in self
             .positions
@@ -372,23 +383,37 @@ impl CarryManager {
                 continue;
             };
             let interval_ms = i64::from(reading.interval_hours).max(1) * 3_600_000;
-            let elapsed_ms = (now_ms - pos.last_accrual_ms).max(0);
-            if elapsed_ms == 0 {
+            if now_ms <= pos.last_accrual_ms {
                 continue;
             }
-            let intervals = Decimal::from(elapsed_ms) / Decimal::from(interval_ms);
+            // Anchor settlement times on the venue's reported next-funding clock
+            // when available; otherwise fall back to the position's open time.
+            let anchor = if reading.next_funding_time_ms > 0 {
+                reading.next_funding_time_ms
+            } else {
+                pos.opened_at_ms
+            };
+            let settlements = settlements_in_window(
+                pos.last_accrual_ms,
+                now_ms,
+                interval_ms,
+                anchor,
+            );
+            pos.last_accrual_ms = now_ms;
+            if settlements == 0 {
+                continue;
+            }
             // Short perp collects funding when rate > 0 (longs pay shorts);
             // pays when rate < 0. Either way the sign of `rate` is correct.
-            let income = pos.notional_usd * reading.rate * intervals;
+            let income = pos.notional_usd * reading.rate * Decimal::from(settlements);
             pos.accrued_funding_usd += income;
-            pos.last_accrual_ms = now_ms;
         }
     }
 
     /// Evaluate exit conditions and close any position that trips one. Returns
     /// the ids closed this pass (for persistence / logging).
     pub fn evaluate_exits(&mut self, funding: &FundingCache, now_ms: i64) -> Vec<u64> {
-        let exit_floor = self.cfg.exit_net_apr_pct;
+        let exit_floor = self.cfg.exit_funding_apr_pct;
         let max_basis = self.cfg.carry.max_abs_basis_bps;
         let max_hold = self.cfg.max_hold_days;
         let mut closed = Vec::new();
@@ -732,7 +757,7 @@ pub fn spawn_carry_manager(
             //    abandoned as silent naked exposure.
             for id in manager.unwinding_ids() {
                 // Collect the position's facts before any await.
-                let Some((symbol, spot_id, perp_id, quantity, accrued, reason, db_id)) =
+                let Some((symbol, spot_id, perp_id, quantity, accrued, last_accrual, reason, db_id)) =
                     manager.position_mut(id).map(|p| {
                         (
                             p.symbol.clone(),
@@ -740,6 +765,7 @@ pub fn spawn_carry_manager(
                             p.perp_venue.clone(),
                             p.quantity,
                             p.accrued_funding_usd,
+                            p.last_accrual_ms,
                             p.close_reason.clone().unwrap_or_default(),
                             p.db_id,
                         )
@@ -781,7 +807,15 @@ pub fn spawn_carry_manager(
                 if let (Some(p), Some(db_id)) = (&persist, db_id) {
                     if let Err(error) = p
                         .pg
-                        .update_carry_position(db_id, accrued, "closed", Some(&reason))
+                        .update_carry_position(
+                            &p.user_id,
+                            &p.profile_id,
+                            db_id,
+                            accrued,
+                            last_accrual,
+                            "closed",
+                            Some(&reason),
+                        )
                         .await
                     {
                         warn!(target: "carry_manager", id, ?error, "failed to persist carry close");
@@ -791,19 +825,47 @@ pub fn spawn_carry_manager(
             }
 
             // 5) Persist accrual + log book summary.
-            let open_ids: Vec<(u64, Option<i64>, Decimal)> = manager
+            let open_ids: Vec<(u64, Option<i64>, Decimal, i64)> = manager
                 .open_positions()
-                .map(|p| (p.id, p.db_id, p.accrued_funding_usd))
+                .map(|p| (p.id, p.db_id, p.accrued_funding_usd, p.last_accrual_ms))
                 .collect();
             if let Some(p) = &persist {
-                for (_, db_id, accrued) in &open_ids {
-                    if let Some(db_id) = db_id {
-                        let _ = p.pg.update_carry_position(*db_id, *accrued, "open", None).await;
+                for (id, db_id, accrued, last_accrual) in &open_ids {
+                    match db_id {
+                        Some(db_id) => {
+                            let _ = p
+                                .pg
+                                .update_carry_position(
+                                    &p.user_id,
+                                    &p.profile_id,
+                                    *db_id,
+                                    *accrued,
+                                    *last_accrual,
+                                    "open",
+                                    None,
+                                )
+                                .await;
+                        }
+                        // A position whose initial INSERT failed is still live
+                        // and accruing in memory but invisible to restart
+                        // recovery. Retry the insert here every tick until it
+                        // lands so we never silently lose track of real exposure.
+                        None => {
+                            if let Some(pos) = manager.position_mut(*id) {
+                                match p.pg.insert_carry_position(&p.user_id, &p.profile_id, pos).await {
+                                    Ok(new_db_id) => {
+                                        pos.db_id = Some(new_db_id);
+                                        info!(target: "carry_manager", id = *id, db_id = new_db_id, "persisted previously-unsaved carry position on retry");
+                                    }
+                                    Err(error) => warn!(target: "carry_manager", id = *id, ?error, "carry position still unpersisted; will retry next tick"),
+                                }
+                            }
+                        }
                     }
                 }
             }
             if !open_ids.is_empty() {
-                let total_accrued: Decimal = open_ids.iter().map(|(_, _, a)| *a).sum();
+                let total_accrued: Decimal = open_ids.iter().map(|(_, _, a, _)| *a).sum();
                 info!(
                     target: "carry_manager",
                     open_positions = open_ids.len(),
@@ -819,6 +881,26 @@ pub fn spawn_carry_manager(
 /// Current wall-clock in epoch-ms. Isolated so tests pass fixed timestamps.
 fn now_ms() -> i64 {
     chrono::Utc::now().timestamp_millis()
+}
+
+/// Floor division for possibly-negative numerators (`b` is always positive
+/// here). Rust's `/` truncates toward zero, which would miscount settlements
+/// on either side of the anchor.
+fn floor_div(a: i64, b: i64) -> i64 {
+    let q = a / b;
+    if a % b != 0 && a < 0 { q - 1 } else { q }
+}
+
+/// Number of funding settlements in the half-open window `(last_ms, now_ms]`.
+/// Settlements occur at `anchor + k·interval` for every integer `k`, so the
+/// count is `floor((now-anchor)/interval) − floor((last-anchor)/interval)`.
+fn settlements_in_window(last_ms: i64, now_ms: i64, interval_ms: i64, anchor: i64) -> i64 {
+    if interval_ms <= 0 || now_ms <= last_ms {
+        return 0;
+    }
+    let upper = floor_div(now_ms - anchor, interval_ms);
+    let lower = floor_div(last_ms - anchor, interval_ms);
+    (upper - lower).max(0)
 }
 
 #[cfg(test)]
@@ -867,6 +949,40 @@ mod tests {
         m.accrue(&cache, 8 * 3_600_000);
         let pos = m.open_positions().next().unwrap();
         assert_eq!(pos.accrued_funding_usd.round_dp(4), dec!(0.0300));
+    }
+
+    #[test]
+    fn settlements_in_window_counts_discrete_boundaries() {
+        let interval = 8 * 3_600_000; // 8h
+        // Anchor at 0: settlements at 0, 8h, 16h, ...
+        assert_eq!(settlements_in_window(0, interval, interval, 0), 1);
+        assert_eq!(settlements_in_window(0, interval - 1, interval, 0), 0);
+        assert_eq!(settlements_in_window(0, 3 * interval, interval, 0), 3);
+        // Window strictly after a settlement but before the next one → none.
+        assert_eq!(settlements_in_window(interval, 2 * interval - 1, interval, 0), 0);
+        // Works across a negative offset from a future anchor.
+        assert_eq!(settlements_in_window(-interval, 0, interval, interval), 1);
+    }
+
+    #[test]
+    fn accrue_pays_nothing_between_settlements() {
+        // A position opened and held only PART of an interval collects nothing —
+        // funding settles discretely, not continuously.
+        let mut m = CarryManager::new(CarryManagerConfig::default());
+        let opp = recommended_opp();
+        // Open at t=1000 so the anchor (opened_at) sits off the interval grid.
+        m.open(&opp, dec!(100), dec!(100), 1000);
+        let cache = FundingCache::new();
+        cache.insert(reading(dec!(0.0003), dec!(100), dec!(100)));
+        // Advance 1h — no 8h boundary crossed yet.
+        m.accrue(&cache, 1000 + 3_600_000);
+        assert_eq!(m.open_positions().next().unwrap().accrued_funding_usd, dec!(0));
+        // Advance past the first 8h settlement — now exactly one interval pays.
+        m.accrue(&cache, 1000 + 8 * 3_600_000);
+        assert_eq!(
+            m.open_positions().next().unwrap().accrued_funding_usd.round_dp(4),
+            dec!(0.0300)
+        );
     }
 
     #[test]

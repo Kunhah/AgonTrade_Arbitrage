@@ -38,6 +38,14 @@ pub struct CarryConfig {
     pub min_net_apr_pct: Decimal,
     /// Hold horizon (days) used to amortize the one-time entry+exit costs
     /// into an APR. Shorter holds need fatter funding to clear the bar.
+    ///
+    /// NOTE — this makes the recommend gate *optimistic*: it assumes the carry
+    /// is held the full `assumed_hold_days` and collects funding the whole time.
+    /// If funding flips and the position exits early (see
+    /// `CarryManagerConfig::exit_funding_apr_pct`), the fees were still paid but
+    /// less funding was collected, so realized net APR is below what was scored.
+    /// Keep this conservatively SHORT (the default 7d, not 30d) so the bar a
+    /// signal must clear stays honest about early-exit risk.
     pub assumed_hold_days: Decimal,
     /// Reject if |basis| (perp vs spot, bps) exceeds this — a large gap means
     /// dislocation / illiquidity, not a clean carry.

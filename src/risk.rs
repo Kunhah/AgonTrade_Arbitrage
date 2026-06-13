@@ -172,7 +172,17 @@ fn trade_notional(opportunity: &ArbOpportunity) -> Decimal {
 
 fn realized_usd(feedback: &ExecutionFeedback, notional: Decimal) -> Decimal {
     let edge_bps = feedback.realized_edge_bps.unwrap_or_default();
-    let pnl = (notional * edge_bps) / dec!(10000);
+    // Prefer the actually-filled notional (executed buy price × filled qty) over
+    // the reserved notional: an IOC buy can partially fill, and applying the
+    // per-unit edge to the full reserved size would overstate the P&L. Fall back
+    // to the reservation when the executed price isn't known.
+    let filled_notional = match feedback.trade.buy_executed_price {
+        Some(price) if price > Decimal::ZERO && feedback.trade.quantity > Decimal::ZERO => {
+            price * feedback.trade.quantity
+        }
+        _ => notional,
+    };
+    let pnl = (filled_notional * edge_bps) / dec!(10000);
     match feedback.status {
         ExecutionStatus::Success | ExecutionStatus::BuyOnlyHedged | ExecutionStatus::SellOnlyHedged => pnl,
         // For hard failures the realized edge was None; treat as zero, not
