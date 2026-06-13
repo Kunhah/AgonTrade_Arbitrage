@@ -5,7 +5,7 @@ use serde::Serialize;
 use serde_json::Value;
 use sqlx::Connection;
 use sqlx::Row;
-use sqlx::postgres::{PgConnection, PgPool, PgPoolOptions};
+use sqlx::postgres::{PgConnectOptions, PgConnection, PgPool, PgPoolOptions, PgSslMode};
 use tracing::{debug, info};
 use uuid::Uuid;
 
@@ -221,10 +221,48 @@ fn sanitize_ident(name: &str) -> Result<String> {
     }
 }
 
+/// Apply `DATABASE_SSLMODE` (disable|allow|prefer|require|verify-ca|verify-full)
+/// and `DATABASE_SSL_ROOT_CERT` to the connect options, mirroring the Bot and
+/// Frontend Postgres pools so all three services encrypt transit identically.
+/// When the env is unset, the sslmode parsed from the URL (if any) is kept.
+/// Production should set `DATABASE_SSLMODE=verify-full` + the CA path.
+fn apply_ssl_env(mut options: PgConnectOptions) -> PgConnectOptions {
+    if let Ok(mode) = std::env::var("DATABASE_SSLMODE") {
+        let ssl = match mode.trim().to_ascii_lowercase().as_str() {
+            "disable" => Some(PgSslMode::Disable),
+            "allow" => Some(PgSslMode::Allow),
+            "prefer" => Some(PgSslMode::Prefer),
+            "require" => Some(PgSslMode::Require),
+            "verify-ca" | "verify_ca" => Some(PgSslMode::VerifyCa),
+            "verify-full" | "verify_full" => Some(PgSslMode::VerifyFull),
+            other => {
+                if !other.is_empty() {
+                    tracing::warn!(mode = %other, "DATABASE_SSLMODE unrecognized; keeping sslmode from URL");
+                }
+                None
+            }
+        };
+        if let Some(ssl) = ssl {
+            options = options.ssl_mode(ssl);
+        }
+    }
+    if let Ok(cert) = std::env::var("DATABASE_SSL_ROOT_CERT") {
+        if !cert.trim().is_empty() {
+            options = options.ssl_root_cert(cert.trim());
+        }
+    }
+    options
+}
+
 impl PgClient {
     pub async fn new(database_url: &str, max_connections: u32) -> Result<Self> {
         let schema = sanitize_ident(&arb_schema())?;
         let search_path = format!("SET search_path TO {schema}, public");
+        let connect_options = apply_ssl_env(
+            database_url
+                .parse::<PgConnectOptions>()
+                .with_context(|| format!("invalid Postgres URL: {database_url}"))?,
+        );
         let pool = PgPoolOptions::new()
             .max_connections(max_connections)
             // Keep a couple of connections warm so the trading/sweep hot paths
@@ -242,7 +280,7 @@ impl PgClient {
                     })
                 }
             })
-            .connect(database_url)
+            .connect_with(connect_options)
             .await
             .with_context(|| format!("failed to connect to Postgres at {database_url}"))?;
 

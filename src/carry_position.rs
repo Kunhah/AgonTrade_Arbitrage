@@ -138,6 +138,12 @@ impl CarryManagerConfig {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CarryPositionStatus {
     Open,
+    /// Exit was triggered and we are unwinding both legs, but they are NOT yet
+    /// confirmed flat. The position still carries live exposure and must keep
+    /// being retried — it is only `Closed` once both legs are confirmed unwound.
+    /// This prevents a failed/partial close from being silently abandoned as a
+    /// naked perp (or naked spot).
+    Unwinding,
     Closed,
 }
 
@@ -416,16 +422,35 @@ impl CarryManager {
             };
 
             if let Some(reason) = reason {
-                // LIVE-EXECUTION SEAM: unwind both legs here (spot sell + perp
-                // buy-to-close) before marking closed; in paper mode we just
-                // record the close.
-                pos.status = CarryPositionStatus::Closed;
+                // Flag for unwind — do NOT mark Closed here. The manager loop
+                // unwinds both legs (spot sell + perp buy-to-close) and only
+                // transitions to Closed once they are confirmed flat. Marking
+                // Closed before the unwind succeeded would strand a naked leg.
+                pos.status = CarryPositionStatus::Unwinding;
                 pos.close_reason = Some(reason);
-                pos.closed_at_ms = Some(now_ms);
                 closed.push(pos.id);
             }
         }
         closed
+    }
+
+    /// Ids of every position currently being unwound (newly flagged this tick
+    /// plus any whose previous unwind attempt failed). The manager retries each
+    /// of these until both legs are confirmed flat.
+    pub fn unwinding_ids(&self) -> Vec<u64> {
+        self.positions
+            .iter()
+            .filter(|p| p.status == CarryPositionStatus::Unwinding)
+            .map(|p| p.id)
+            .collect()
+    }
+
+    /// Transition a position to Closed once both legs are confirmed flat.
+    pub fn mark_closed(&mut self, id: u64, now_ms: i64) {
+        if let Some(pos) = self.position_mut(id) {
+            pos.status = CarryPositionStatus::Closed;
+            pos.closed_at_ms = Some(now_ms);
+        }
     }
 }
 
@@ -695,13 +720,20 @@ pub fn spawn_carry_manager(
                 }
             }
 
-            // 2) Accrue funding, then 3) evaluate exits.
+            // 2) Accrue funding, then 3) flag exits (Open -> Unwinding).
             manager.accrue(&funding, now_ms);
-            let closed = manager.evaluate_exits(&funding, now_ms);
-            for id in &closed {
-                // Collect the closed position's facts before any await.
+            manager.evaluate_exits(&funding, now_ms);
+
+            // 4) Unwind every position currently Unwinding — the ones just
+            //    flagged plus any whose previous unwind failed. A position is
+            //    only marked Closed (and persisted as such) once BOTH legs are
+            //    confirmed flat; a failed/partial unwind stays Unwinding (its DB
+            //    row stays 'open') and is retried next tick instead of being
+            //    abandoned as silent naked exposure.
+            for id in manager.unwinding_ids() {
+                // Collect the position's facts before any await.
                 let Some((symbol, spot_id, perp_id, quantity, accrued, reason, db_id)) =
-                    manager.position_mut(*id).map(|p| {
+                    manager.position_mut(id).map(|p| {
                         (
                             p.symbol.clone(),
                             p.spot_venue.clone(),
@@ -715,17 +747,37 @@ pub fn spawn_carry_manager(
                 else {
                     continue;
                 };
-                if execute {
-                    if let (Some(spot), Some(perp)) =
-                        (find_venue(&venues, &spot_id), find_venue(&venues, &perp_id))
-                    {
-                        if let Err(error) =
-                            close_carry_legs(spot, perp, &symbol, quantity, slip_bps).await
-                        {
-                            warn!(target: "carry_manager", id, ?error, "carry unwind incomplete — CHECK FOR RESIDUAL EXPOSURE");
+
+                let unwound = if execute {
+                    match (find_venue(&venues, &spot_id), find_venue(&venues, &perp_id)) {
+                        (Some(spot), Some(perp)) => {
+                            match close_carry_legs(spot, perp, &symbol, quantity, slip_bps).await {
+                                Ok(()) => true,
+                                Err(error) => {
+                                    warn!(target: "carry_manager", id, ?error, "carry unwind incomplete — RESIDUAL EXPOSURE, will retry next tick");
+                                    false
+                                }
+                            }
+                        }
+                        // A venue handle we can't resolve right now: do NOT claim
+                        // the legs are flat — leave Unwinding and retry.
+                        _ => {
+                            warn!(target: "carry_manager", id, "carry unwind: venue handle missing — will retry");
+                            false
                         }
                     }
+                } else {
+                    // Observe-only: no real legs were ever placed, nothing to
+                    // unwind — safe to treat as flat.
+                    true
+                };
+
+                if !unwound {
+                    // Keep it Unwinding (DB stays 'open'); retried next tick.
+                    continue;
                 }
+
+                manager.mark_closed(id, now_ms);
                 if let (Some(p), Some(db_id)) = (&persist, db_id) {
                     if let Err(error) = p
                         .pg
@@ -738,7 +790,7 @@ pub fn spawn_carry_manager(
                 info!(target: "carry_manager", id, symbol = %symbol, accrued_funding_usd = %accrued.round_dp(4), %reason, "carry CLOSED");
             }
 
-            // 4) Persist accrual + log book summary.
+            // 5) Persist accrual + log book summary.
             let open_ids: Vec<(u64, Option<i64>, Decimal)> = manager
                 .open_positions()
                 .map(|p| (p.id, p.db_id, p.accrued_funding_usd))
@@ -870,7 +922,34 @@ mod tests {
         let closed = m.evaluate_exits(&cache, 3_600_000);
         assert_eq!(closed, vec![1]);
         let pos = &m.positions[0];
-        assert_eq!(pos.status, CarryPositionStatus::Closed);
+        // Exit is FLAGGED (Unwinding), not Closed — the legs must be confirmed
+        // flat by the manager loop before it becomes Closed.
+        assert_eq!(pos.status, CarryPositionStatus::Unwinding);
         assert!(pos.close_reason.as_ref().unwrap().contains("non-positive"));
+    }
+
+    #[test]
+    fn unwinding_lifecycle_retries_until_confirmed_flat() {
+        let mut m = CarryManager::new(CarryManagerConfig::default());
+        let opp = recommended_opp();
+        m.open(&opp, dec!(100), dec!(100), 0);
+        let cache = FundingCache::new();
+        cache.insert(reading(dec!(-0.0001), dec!(100), dec!(100))); // flipped
+
+        // First evaluation flags the exit as Unwinding (still live exposure).
+        m.evaluate_exits(&cache, 3_600_000);
+        assert_eq!(m.unwinding_ids(), vec![1]);
+        assert_eq!(m.open_positions().count(), 0); // no longer counted as open
+
+        // A re-evaluation must NOT re-flag or drop it — it stays Unwinding so the
+        // manager keeps retrying the unwind (simulating a failed close).
+        m.evaluate_exits(&cache, 7_200_000);
+        assert_eq!(m.unwinding_ids(), vec![1]);
+
+        // Only once the legs are confirmed flat does it become Closed.
+        m.mark_closed(1, 7_200_000);
+        assert!(m.unwinding_ids().is_empty());
+        assert_eq!(m.positions[0].status, CarryPositionStatus::Closed);
+        assert_eq!(m.positions[0].closed_at_ms, Some(7_200_000));
     }
 }
