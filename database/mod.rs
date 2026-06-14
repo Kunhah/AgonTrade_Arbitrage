@@ -8,6 +8,6 @@ pub use models::{
 };
 pub use postgres::{
     BOT_LEADER_LOCK_KEY, CarryPositionRow, ConversionFilter, ConversionRow, HeldBasis,
-    LeaderHandle, PgClient, TradeFilter, TradeRow,
+    LeaderHandle, MonthlyTradeAgg, PgClient, TradeFilter, TradeRow,
 };
 pub use redis_state::{HeldPositionEntry, RedisStateClient, SnapshotEntry};

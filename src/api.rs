@@ -69,6 +69,7 @@ pub async fn serve(state: ApiState, bind_addr: &str) -> Result<()> {
         )
         .route("/state", get(get_state))
         .route("/entitlement", get(get_entitlement))
+        .route("/metrics", get(get_metrics))
         .route("/trades", get(list_trades))
         .route("/carry-positions", get(list_carry_positions))
         .route(
@@ -651,6 +652,36 @@ async fn list_carry_positions(
         open_count,
         total_accrued_funding_usd: total_accrued.to_string(),
     }))
+}
+
+/// `GET /api/v1/metrics` — account-wide arbitrage performance: realized PnL
+/// (instant spread trades + cash-and-carry funding), win rate, profit factor,
+/// drawdown, monthly/annual returns, and return-on-capital. JSON shape mirrors
+/// the trading-bot service's metrics so the dashboard can combine them.
+async fn get_metrics(
+    State(state): State<ApiState>,
+    Extension(user): Extension<AuthenticatedUser>,
+) -> ApiResponse<Value> {
+    enforce_limit(&state, &user, "get_metrics", 120).await?;
+    let monthly_trades = state
+        .pg
+        .monthly_trade_metrics(&user.user_id)
+        .await
+        .map_err(internal_error)?;
+    // All carry positions (open + closed) for funding PnL + capital base.
+    let carry = state
+        .pg
+        .list_carry_positions(&user.user_id, None, None, 500)
+        .await
+        .map_err(internal_error)?;
+
+    let metrics =
+        crate::analytics::compute_arb_metrics(&monthly_trades, &carry, now_ms());
+    Ok(Json(json!({
+        "user_id": user.user_id,
+        "source": "arbitrage",
+        "metrics": metrics,
+    })))
 }
 
 async fn get_state(

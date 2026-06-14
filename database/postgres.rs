@@ -156,6 +156,23 @@ pub struct TradeRow {
     pub recorded_at: DateTime<Utc>,
 }
 
+/// One month's realized-PnL aggregate of a user's successful instant trades.
+/// Produced by [`PgClient::monthly_trade_metrics`] for the metrics endpoint.
+#[derive(Debug, Clone)]
+pub struct MonthlyTradeAgg {
+    pub month_ms: i64,
+    pub trades: i64,
+    pub wins: i64,
+    pub losses: i64,
+    pub gross_profit: Decimal,
+    pub gross_loss: Decimal,
+    pub net: Decimal,
+    pub volume: Decimal,
+    pub best: Decimal,
+    pub worst: Decimal,
+    pub max_notional: Decimal,
+}
+
 /// Cost basis + recency of a user's still-held lots for one base asset.
 /// Returned by [`PgClient::held_basis_summary`] and consumed by the
 /// auto-sweep break-even guard and min-hold-age gate.
@@ -1057,6 +1074,64 @@ impl PgClient {
             .await
             .context("failed to list trades")?;
         rows.into_iter().map(row_to_trade).collect()
+    }
+
+    /// Per-month realized-PnL aggregates for a user's *successful* instant
+    /// arbitrage trades, used by the performance/metrics endpoint. Realized PnL
+    /// of a filled cash-and-carry-style spread trade is
+    /// `quantity × (sell_executed_price − buy_executed_price)`; rows missing an
+    /// executed price (never filled) are excluded. Returned ascending by month.
+    pub async fn monthly_trade_metrics(&self, user_id: &str) -> Result<Vec<MonthlyTradeAgg>> {
+        let rows = sqlx::query(
+            r#"
+            WITH t AS (
+                SELECT date_trunc('month', recorded_at) AS m,
+                       quantity * (sell_executed_price - buy_executed_price) AS pnl,
+                       quantity * buy_executed_price AS notional
+                FROM trades
+                WHERE user_id = $1
+                  AND status = 'success'
+                  AND buy_executed_price IS NOT NULL
+                  AND sell_executed_price IS NOT NULL
+            )
+            SELECT m,
+                   count(*)                                        AS trades,
+                   count(*) FILTER (WHERE pnl > 0)                 AS wins,
+                   count(*) FILTER (WHERE pnl < 0)                 AS losses,
+                   COALESCE(sum(pnl) FILTER (WHERE pnl > 0), 0)    AS gross_profit,
+                   COALESCE(-sum(pnl) FILTER (WHERE pnl < 0), 0)   AS gross_loss,
+                   COALESCE(sum(pnl), 0)                           AS net,
+                   COALESCE(sum(notional), 0)                      AS volume,
+                   COALESCE(max(pnl), 0)                           AS best,
+                   COALESCE(min(pnl), 0)                           AS worst,
+                   COALESCE(max(notional), 0)                      AS max_notional
+            FROM t
+            GROUP BY m
+            ORDER BY m
+            "#,
+        )
+        .bind(user_id)
+        .fetch_all(&self.pool)
+        .await
+        .context("failed to aggregate monthly trade metrics")?;
+
+        rows.into_iter()
+            .map(|row| {
+                Ok(MonthlyTradeAgg {
+                    month_ms: row.try_get::<DateTime<Utc>, _>("m")?.timestamp_millis(),
+                    trades: row.try_get("trades")?,
+                    wins: row.try_get("wins")?,
+                    losses: row.try_get("losses")?,
+                    gross_profit: row.try_get("gross_profit")?,
+                    gross_loss: row.try_get("gross_loss")?,
+                    net: row.try_get("net")?,
+                    volume: row.try_get("volume")?,
+                    best: row.try_get("best")?,
+                    worst: row.try_get("worst")?,
+                    max_notional: row.try_get("max_notional")?,
+                })
+            })
+            .collect()
     }
 
     /// Append an executed trade.

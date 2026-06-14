@@ -1,4 +1,5 @@
 pub mod aggregator;
+pub mod analytics;
 pub mod api;
 pub mod app;
 pub mod auto_sweep;
