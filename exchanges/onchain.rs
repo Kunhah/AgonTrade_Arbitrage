@@ -40,7 +40,14 @@ pub struct OnChainToken {
 pub struct OnChainConfig {
     pub chain_id: u64,
     pub rpc_url: String,
-    pub wallet_private_key: String,
+    /// Operator wallet key for the *custodial* swap path. `None` makes this a
+    /// **keyless** (non-custodial) venue: it still prices via RPC, but the
+    /// direct custodial swap + balance/nonce lookups fail fast (see
+    /// `require_secret_key` / `require_wallet_address`) and execution runs
+    /// through the env-configured `AtomicArbExecutor` instead — the user keeps
+    /// custody in their own wallet and only pre-approves the executor contract.
+    #[serde(default)]
+    pub wallet_private_key: Option<String>,
     pub router_address: String,
     pub beneficiary: String,
     pub supported_pairs: Vec<String>,
@@ -57,12 +64,25 @@ pub struct OnChainConfig {
     #[serde(default)]
     pub pool_kind: PoolKind,
     /// Operator's estimate of the gas cost of one swap on this venue, in
-    /// quote currency (≈ USD). Converted to bps against the trade notional
-    /// and charged against the edge for the on-chain leg — without this, the
-    /// bot would treat a gas-losing trade as profitable. ~0.03 on Arbitrum,
-    /// dollars on mainnet. Zero for CEX venues (they have no gas).
+    /// quote currency (≈ USD). Used as the *seed / fallback* value: it's what
+    /// the edge gate charges until the gas oracle (see [`crate::gas_oracle`])
+    /// has fetched a live `eth_gasPrice`, and whenever a live fetch fails or
+    /// `native_token_usd` is unknown. Converted to bps against the trade
+    /// notional and charged against the edge for the on-chain leg — without
+    /// this, the bot would treat a gas-losing trade as profitable. ~0.03 on
+    /// Arbitrum, dollars on mainnet. Zero for CEX venues (they have no gas).
     #[serde(default)]
     pub gas_cost_usd: Decimal,
+    /// USD price of this chain's native gas token (ETH on Arbitrum/Optimism/
+    /// Base/mainnet, BNB on BSC, POL on Polygon, AVAX on Avalanche). The gas
+    /// oracle converts a live `eth_gasPrice × gas_limit` (wei → native units)
+    /// into USD with this, replacing the static [`Self::gas_cost_usd`] estimate
+    /// on the edge gate. `0` (the default) means "unknown" → the oracle falls
+    /// back to a per-chain default (see `crate::gas_oracle::default_native_token_usd`),
+    /// and if that's also unknown it leaves the static estimate in place. Set
+    /// via `ARB_NATIVE_TOKEN_USD` for an accurate live conversion.
+    #[serde(default)]
+    pub native_token_usd: Decimal,
 }
 
 /// The AMM pricing model a DEX venue uses. The variants carry the
@@ -109,8 +129,10 @@ pub struct OnChainDexExchange {
     client: Client,
     config: OnChainConfig,
     token_map: HashMap<String, OnChainToken>,
-    wallet_address: [u8; 20],
-    wallet_secret_key: SecretKey,
+    /// `None` for a keyless (non-custodial) venue — see [`OnChainConfig::wallet_private_key`].
+    wallet_address: Option<[u8; 20]>,
+    /// `None` for a keyless (non-custodial) venue.
+    wallet_secret_key: Option<SecretKey>,
     mev_signer_key: Option<SecretKey>,
     mev_signer_address: Option<[u8; 20]>,
 }
@@ -121,8 +143,14 @@ impl OnChainDexExchange {
         exchange_type: ExchangeType,
         config: OnChainConfig,
     ) -> ExchangeResult<Self> {
-        let wallet_secret_key = parse_secret_key(&config.wallet_private_key)?;
-        let wallet_address = secret_key_to_address(&wallet_secret_key);
+        // Keyless venues carry no wallet key: they price via RPC but never run
+        // the custodial swap path (execution goes through the AtomicArbExecutor).
+        let wallet_secret_key = config
+            .wallet_private_key
+            .as_deref()
+            .map(parse_secret_key)
+            .transpose()?;
+        let wallet_address = wallet_secret_key.as_ref().map(secret_key_to_address);
         let (mev_signer_key, mev_signer_address) = mev_signer_from_config(&config)?;
         let token_map = config
             .tokens
@@ -141,6 +169,31 @@ impl OnChainDexExchange {
             wallet_secret_key,
             mev_signer_key,
             mev_signer_address,
+        })
+    }
+
+    /// The wallet key for the custodial swap path, or a clear error for a
+    /// keyless (non-custodial) venue. Keyless accounts execute through the
+    /// `AtomicArbExecutor`, never the direct router swap below.
+    fn require_secret_key(&self) -> ExchangeResult<&SecretKey> {
+        self.wallet_secret_key.as_ref().ok_or_else(|| {
+            format!(
+                "{} is a keyless (non-custodial) on-chain account: it has no wallet private key, so the custodial swap path is unavailable — execute via the atomic ArbitrageExecutor instead",
+                self.dex_name
+            )
+            .into()
+        })
+    }
+
+    /// The wallet address for balance/nonce lookups, or a clear error for a
+    /// keyless venue (which has no operator-held wallet).
+    fn require_wallet_address(&self) -> ExchangeResult<[u8; 20]> {
+        self.wallet_address.ok_or_else(|| {
+            format!(
+                "{} is a keyless (non-custodial) on-chain account: it has no operator wallet address",
+                self.dex_name
+            )
+            .into()
         })
     }
 
@@ -361,7 +414,7 @@ impl OnChainDexExchange {
     async fn erc20_balance_of(&self, token: &OnChainToken) -> ExchangeResult<u128> {
         let mut data = Vec::with_capacity(36);
         data.extend_from_slice(&ERC20_BALANCE_OF_SELECTOR);
-        data.extend_from_slice(&encode_address_word(self.wallet_address));
+        data.extend_from_slice(&encode_address_word(self.require_wallet_address()?));
         let result = self.eth_call(hex_address(&token.address)?, data).await?;
         decode_uint256(&result)
     }
@@ -369,7 +422,7 @@ impl OnChainDexExchange {
     async fn erc20_allowance(&self, token: &OnChainToken, spender: [u8; 20]) -> ExchangeResult<u128> {
         let mut data = Vec::with_capacity(68);
         data.extend_from_slice(&ERC20_ALLOWANCE_SELECTOR);
-        data.extend_from_slice(&encode_address_word(self.wallet_address));
+        data.extend_from_slice(&encode_address_word(self.require_wallet_address()?));
         data.extend_from_slice(&encode_address_word(spender));
         let result = self.eth_call(hex_address(&token.address)?, data).await?;
         decode_uint256(&result)
@@ -379,7 +432,7 @@ impl OnChainDexExchange {
         let response = self
             .rpc(
                 "eth_getTransactionCount",
-                json!([to_prefixed_hex(&self.wallet_address), "pending"]),
+                json!([to_prefixed_hex(&self.require_wallet_address()?), "pending"]),
             )
             .await?;
         parse_hex_u128(
@@ -407,10 +460,26 @@ impl OnChainDexExchange {
         )
     }
 
+    /// RPC URL for *read* calls (`eth_call` quotes, gas, receipt polling). When
+    /// auto-routing is enabled (`ARB_AUTO_RPC`) and the latency optimizer has a
+    /// healthy faster node for this chain, reads go there; otherwise we use the
+    /// operator-configured node. Transaction *submission* never calls this — it
+    /// always uses the configured node / MEV relay, so a private or paid
+    /// broadcast endpoint is never silently swapped out.
+    fn read_rpc_url(&self) -> String {
+        if crate::latency::auto_rpc_enabled() {
+            if let Some(url) = crate::latency::best_rpc_for_chain(self.config.chain_id) {
+                return url;
+            }
+        }
+        self.config.rpc_url.clone()
+    }
+
     async fn rpc(&self, method: &str, params: Value) -> ExchangeResult<Value> {
+        let rpc_url = self.read_rpc_url();
         let response: Value = self
             .client
-            .post(&self.config.rpc_url)
+            .post(&rpc_url)
             .json(&json!({
                 "jsonrpc": "2.0",
                 "id": 1,
@@ -500,6 +569,10 @@ impl OnChainDexExchange {
         quantity: Decimal,
         limit_price: Decimal,
     ) -> ExchangeResult<OrderResponse> {
+        // Custodial swap requires a wallet key. Keyless venues reach this only
+        // by misconfiguration (they should route through the AtomicArbExecutor),
+        // so fail fast with a clear message instead of a confusing nonce error.
+        let wallet_secret_key = self.require_secret_key()?;
         let (base_token, quote_token) = self.parse_pair(symbol)?;
         let deadline = (chrono::Utc::now().timestamp() + 30) as u128;
         let slip_down = 10_000u32.saturating_sub(self.config.slippage_bps);
@@ -625,7 +698,7 @@ impl OnChainDexExchange {
         let mut swap_nonce = nonce;
         if allowance < allowance_needed {
             let approval_tx = sign_legacy_transaction(
-                &self.wallet_secret_key,
+                wallet_secret_key,
                 LegacyTransaction {
                     chain_id: self.config.chain_id,
                     nonce,
@@ -640,7 +713,7 @@ impl OnChainDexExchange {
             swap_nonce += 1;
         }
         let raw_tx = sign_legacy_transaction(
-            &self.wallet_secret_key,
+            wallet_secret_key,
             LegacyTransaction {
                 chain_id: self.config.chain_id,
                 nonce: swap_nonce,
@@ -844,8 +917,14 @@ impl Exchange for OnChainDexExchange {
     }
 
     async fn get_balances(&self) -> ExchangeResult<Vec<AccountBalance>> {
+        // Keyless (non-custodial) venue: there's no operator wallet to report
+        // balances for — the user's funds live in their own wallet. Return empty
+        // rather than erroring so balance snapshots across mixed venues still run.
+        let Some(wallet_address) = self.wallet_address else {
+            return Ok(Vec::new());
+        };
         let mut balances = Vec::with_capacity(self.config.tokens.len() + 1);
-        let native_balance = self.eth_get_balance(self.wallet_address).await?;
+        let native_balance = self.eth_get_balance(wallet_address).await?;
         balances.push(AccountBalance {
             asset: "NATIVE".to_string(),
             free: units_to_decimal(native_balance, 18)?,
@@ -911,12 +990,22 @@ fn mev_signer_from_config(
         MevProtection::FlashbotsBundle {
             signer_private_key, ..
         } => {
-            let signer_private_key = signer_private_key
+            // Prefer an explicit bundle signer; fall back to the wallet key when
+            // present. A keyless venue with no explicit signer simply has no
+            // signer here — the error is deferred to `send_signed_bundle`, which
+            // only ever runs on the custodial path (keyless venues execute
+            // through the AtomicArbExecutor and never submit a bundle).
+            match signer_private_key
                 .as_deref()
-                .unwrap_or(&config.wallet_private_key);
-            let secret_key = parse_secret_key(signer_private_key)?;
-            let address = secret_key_to_address(&secret_key);
-            Ok((Some(secret_key), Some(address)))
+                .or(config.wallet_private_key.as_deref())
+            {
+                Some(key) => {
+                    let secret_key = parse_secret_key(key)?;
+                    let address = secret_key_to_address(&secret_key);
+                    Ok((Some(secret_key), Some(address)))
+                }
+                None => Ok((None, None)),
+            }
         }
         MevProtection::SignedBundleRelay {
             signer_private_key, ..
@@ -930,17 +1019,17 @@ fn mev_signer_from_config(
 }
 
 #[derive(Debug, Clone)]
-struct LegacyTransaction {
-    chain_id: u64,
-    nonce: u128,
-    gas_price: u128,
-    gas_limit: u128,
-    to: [u8; 20],
-    value: u128,
-    data: Vec<u8>,
+pub(crate) struct LegacyTransaction {
+    pub(crate) chain_id: u64,
+    pub(crate) nonce: u128,
+    pub(crate) gas_price: u128,
+    pub(crate) gas_limit: u128,
+    pub(crate) to: [u8; 20],
+    pub(crate) value: u128,
+    pub(crate) data: Vec<u8>,
 }
 
-fn sign_legacy_transaction(secret_key: &SecretKey, tx: LegacyTransaction) -> ExchangeResult<Vec<u8>> {
+pub(crate) fn sign_legacy_transaction(secret_key: &SecretKey, tx: LegacyTransaction) -> ExchangeResult<Vec<u8>> {
     let mut signing_stream = RlpStream::new_list(9);
     append_u128(&mut signing_stream, tx.nonce);
     append_u128(&mut signing_stream, tx.gas_price);
@@ -972,7 +1061,7 @@ fn sign_legacy_transaction(secret_key: &SecretKey, tx: LegacyTransaction) -> Exc
     Ok(signed_stream.out().to_vec())
 }
 
-fn flashbots_header_signature(
+pub(crate) fn flashbots_header_signature(
     secret_key: &SecretKey,
     signer_address: [u8; 20],
     body: &[u8],
@@ -1002,7 +1091,7 @@ fn sign_hash(secret_key: &SecretKey, hash: &[u8; 32]) -> ExchangeResult<(u8, [u8
     Ok((recovery_id as u8, bytes))
 }
 
-fn secret_key_to_address(secret_key: &SecretKey) -> [u8; 20] {
+pub(crate) fn secret_key_to_address(secret_key: &SecretKey) -> [u8; 20] {
     let secp = Secp256k1::new();
     let public_key = PublicKey::from_secret_key(&secp, secret_key);
     let serialized = public_key.serialize_uncompressed();
@@ -1012,7 +1101,7 @@ fn secret_key_to_address(secret_key: &SecretKey) -> [u8; 20] {
     address
 }
 
-fn parse_secret_key(value: &str) -> ExchangeResult<SecretKey> {
+pub(crate) fn parse_secret_key(value: &str) -> ExchangeResult<SecretKey> {
     let bytes = hex_to_bytes(value)?;
     let bytes: [u8; 32] = bytes
         .try_into()
@@ -1098,7 +1187,7 @@ fn encode_approve(spender: [u8; 20], amount: u128) -> Vec<u8> {
 /// The 4-byte function selector = first 4 bytes of keccak256(signature).
 /// Computed rather than hardcoded so a new method can't ship with a wrong
 /// selector.
-fn selector(signature: &str) -> [u8; 4] {
+pub(crate) fn selector(signature: &str) -> [u8; 4] {
     let hash = keccak(signature.as_bytes());
     [hash[0], hash[1], hash[2], hash[3]]
 }
@@ -1204,7 +1293,7 @@ fn decode_u128_word(word: &[u8]) -> ExchangeResult<u128> {
     Ok(u128::from_be_bytes(out))
 }
 
-fn decimal_to_units(value: Decimal, decimals: u8) -> ExchangeResult<u128> {
+pub(crate) fn decimal_to_units(value: Decimal, decimals: u8) -> ExchangeResult<u128> {
     let factor = Decimal::from_u128(10u128.pow(decimals as u32)).ok_or("invalid decimals")?;
     (value * factor)
         .round_dp(0)
@@ -1222,17 +1311,17 @@ fn apply_bps(value: u128, bps: u32) -> u128 {
     value.saturating_mul(bps as u128) / 10_000
 }
 
-fn parse_hex_u128(value: &str) -> ExchangeResult<u128> {
+pub(crate) fn parse_hex_u128(value: &str) -> ExchangeResult<u128> {
     u128::from_str_radix(value.trim_start_matches("0x"), 16).map_err(|error| error.into())
 }
 
-fn encode_uint256_word(value: u128) -> [u8; 32] {
+pub(crate) fn encode_uint256_word(value: u128) -> [u8; 32] {
     let mut word = [0u8; 32];
     word[16..].copy_from_slice(&value.to_be_bytes());
     word
 }
 
-fn encode_address_word(address: [u8; 20]) -> [u8; 32] {
+pub(crate) fn encode_address_word(address: [u8; 20]) -> [u8; 32] {
     let mut word = [0u8; 32];
     word[12..].copy_from_slice(&address);
     word
@@ -1253,7 +1342,7 @@ fn trim_numeric_bytes(bytes: &[u8]) -> Vec<u8> {
     }
 }
 
-fn hex_address(value: &str) -> ExchangeResult<[u8; 20]> {
+pub(crate) fn hex_address(value: &str) -> ExchangeResult<[u8; 20]> {
     let bytes = hex_to_bytes(value)?;
     if bytes.len() != 20 {
         return Err(format!("expected 20-byte address, got {}", bytes.len()).into());
@@ -1273,7 +1362,7 @@ fn normalize_token_symbol(value: &str) -> String {
     value.trim().to_ascii_uppercase()
 }
 
-fn to_prefixed_hex(address: &[u8; 20]) -> String {
+pub(crate) fn to_prefixed_hex(address: &[u8; 20]) -> String {
     format!("0x{}", hex::encode(address))
 }
 
@@ -1283,7 +1372,7 @@ fn keccak(bytes: &[u8]) -> [u8; 32] {
     hasher.finalize().into()
 }
 
-fn keccak_hex(bytes: &[u8]) -> String {
+pub(crate) fn keccak_hex(bytes: &[u8]) -> String {
     format!("0x{}", hex::encode(keccak(bytes)))
 }
 

@@ -543,6 +543,89 @@ impl Exchange for CoinWExchange {
         Ok(())
     }
 
+    /// CoinW has no public spot quote websocket, so quotes come from polling
+    /// `returnTicker`. That response carries EVERY market in one payload, so
+    /// spawning a poller per symbol means N full fetches per cycle for N
+    /// symbols. This batch override collapses that to ONE fetch per cycle: a
+    /// single task pulls `returnTicker` once, parses it once, then fans the
+    /// single response out to every requested symbol. The per-symbol lookup
+    /// and bid/ask parsing are kept identical to `start_quote_websocket` so
+    /// symbols resolve and quotes price the same way.
+    async fn start_quote_websocket_batch(
+        &self,
+        exchange_symbols: &[String],
+        signal_sender: broadcast::Sender<QuoteSignal>,
+    ) -> ExchangeResult<bool> {
+        if exchange_symbols.is_empty() {
+            return Ok(false);
+        }
+        let symbols: Vec<String> = exchange_symbols.to_vec();
+        let base_url = self.base_url.clone();
+        let client = self.client.clone();
+
+        tokio::spawn(async move {
+            loop {
+                // Stop polling once nobody is listening anymore.
+                if signal_sender.receiver_count() == 0 {
+                    return;
+                }
+                let url = format!("{}/api/v1/public?command=returnTicker", base_url);
+                match client.get(&url).send().await {
+                    Ok(resp) => match resp.json::<Value>().await {
+                        Ok(json) => {
+                            if let Err(e) = coinw_check_error(&json) {
+                                crate::exchanges::websocket_manager::record_ws_connection_failure(
+                                    &e.to_string(),
+                                );
+                            } else {
+                                let now = chrono::Utc::now();
+                                // ONE parsed payload feeds every requested symbol.
+                                for symbol in &symbols {
+                                    let ticker = &json["data"][symbol];
+                                    let bid = ticker["highestBid"]
+                                        .as_str()
+                                        .and_then(|v| Decimal::from_str(v).ok());
+                                    let ask = ticker["lowestAsk"]
+                                        .as_str()
+                                        .and_then(|v| Decimal::from_str(v).ok());
+                                    if let (Some(bid_price), Some(ask_price)) = (bid, ask) {
+                                        let signal = QuoteSignal {
+                                            symbol: symbol.clone(),
+                                            bid_price,
+                                            ask_price,
+                                            bid_size: Decimal::ONE,
+                                            ask_size: Decimal::ONE,
+                                            timestamp: now,
+                                            exchange_type: ExchangeType::CoinW,
+                                        };
+                                        if signal_sender.send(signal).is_err() {
+                                            return;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        Err(e) => {
+                            crate::exchanges::websocket_manager::record_ws_connection_failure(
+                                &e.to_string(),
+                            );
+                        }
+                    },
+                    Err(e) => {
+                        crate::exchanges::websocket_manager::record_ws_connection_failure(
+                            &e.to_string(),
+                        );
+                    }
+                }
+                // Same cadence as the single-symbol poller: well under the bot's
+                // default `max_quote_age` (800ms) so quotes aren't born stale.
+                tokio::time::sleep(Duration::from_millis(500)).await;
+            }
+        });
+
+        Ok(true)
+    }
+
     async fn stop_kline_websocket(&self, _bot_id: Uuid) -> ExchangeResult<()> {
         Ok(())
     }

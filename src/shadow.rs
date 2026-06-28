@@ -32,7 +32,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tokio::sync::mpsc;
 use tracing::info;
 
@@ -46,12 +46,46 @@ const SHADOW_BOOK_DEPTH: u32 = 50;
 /// measure edge, not to model capital constraints (yet).
 const SHADOW_SEED_BALANCE: Decimal = dec!(1_000_000);
 
+/// Minimum time a resting maker order must sit before it's eligible to fill.
+/// Models the time it takes for flow to reach a post-only order sitting at the
+/// back of the venue's FIFO queue — without it, the simulator would fill a
+/// resting order the instant the book ticked through it (no queue position,
+/// zero dwell), letting any standing cross-venue gap be scooped in full every
+/// few seconds. Well under the ~3s resting TTL so genuine fills still happen.
+const MAKER_FILL_DWELL: Duration = Duration::from_millis(500);
+
 #[derive(Debug, Clone)]
 struct RestingSim {
     symbol: Symbol,
     side: Side,
     price: Decimal,
     quantity: Decimal,
+    /// When the order started resting (post-latency). Drives the
+    /// [`MAKER_FILL_DWELL`] gate — no fill until it has rested at least that long.
+    placed_at: Instant,
+    /// Top-of-book touch (best bid / best ask) snapshotted at placement. The
+    /// adverse-move fill test in [`Self::poll_order`] compares the *live* touch
+    /// to this, not to the resting limit price. That matters once queue-priority
+    /// posts the order *inside* the spread (a buy above the bid, a sell below the
+    /// ask): the old `best_bid < limit` test was true the instant such an order
+    /// rested, so every improved/repriced order filled for free after the dwell
+    /// with no real adverse move. Anchoring on the placement touch requires the
+    /// market to actually trade past where it was when the order posted. For an
+    /// at-touch order these equal the limit, so at-touch behaviour is unchanged;
+    /// they fall back to the limit price when no touch was available at placement
+    /// (reproducing the pre-snapshot behaviour exactly).
+    bid_at_placement: Decimal,
+    ask_at_placement: Decimal,
+}
+
+/// Top-of-book snapshot for the maker fill check: prices and the displayed
+/// size on each side (used to depth-cap a simulated maker fill).
+#[derive(Debug, Clone, Copy)]
+struct Touch {
+    bid: Decimal,
+    ask: Decimal,
+    bid_size: Decimal,
+    ask_size: Decimal,
 }
 
 /// A [`Venue`] decorator that simulates fills against the wrapped venue's real
@@ -119,14 +153,28 @@ impl ShadowVenue {
         })
     }
 
-    /// Current touch (best_bid, best_ask) for the maker fill check, from the
-    /// cached quote first, then the live book.
-    async fn touch(&self, symbol: &Symbol) -> Option<(Decimal, Decimal)> {
+    /// Current touch for the maker fill check, from the cached quote first then
+    /// the live book. Carries the *displayed size* on each side so the fill can
+    /// be capped to available liquidity rather than filling an order's whole
+    /// size whatever the level holds. A non-positive size means the source
+    /// didn't report depth — the caller then declines to cap (keeps old
+    /// whole-fill behaviour) rather than over-reducing to zero.
+    async fn touch(&self, symbol: &Symbol) -> Option<Touch> {
         if let Some(quote) = self.inner.latest_quote(symbol) {
-            return Some((quote.best_bid, quote.best_ask));
+            return Some(Touch {
+                bid: quote.best_bid,
+                ask: quote.best_ask,
+                bid_size: quote.bid_size,
+                ask_size: quote.ask_size,
+            });
         }
         let book = self.inner.order_book(symbol, 1).await?;
-        Some((book.best_bid()?, book.best_ask()?))
+        Some(Touch {
+            bid: book.best_bid()?,
+            ask: book.best_ask()?,
+            bid_size: book.bids.first().map(|l| l.quantity).unwrap_or_default(),
+            ask_size: book.asks.first().map(|l| l.quantity).unwrap_or_default(),
+        })
     }
 }
 
@@ -269,6 +317,15 @@ impl Venue for ShadowVenue {
         // Same round-trip delay as taker orders: the maker order isn't actually
         // resting on the book until it reaches the exchange.
         self.simulate_latency().await;
+        // Snapshot the touch at the moment the order starts resting (post-latency)
+        // so the adverse-move fill test anchors on where the market actually was
+        // when the order posted — not on a limit that queue-priority may have set
+        // inside the spread. Fall back to the limit price when no touch is
+        // available, which reproduces the pre-snapshot fill behaviour.
+        let (bid_at_placement, ask_at_placement) = match self.touch(&order.symbol).await {
+            Some(touch) => (touch.bid, touch.ask),
+            None => (order.limit_price, order.limit_price),
+        };
         let id = format!("SHADOW-{}", self.next_id.fetch_add(1, Ordering::Relaxed));
         self.resting
             .lock()
@@ -280,6 +337,9 @@ impl Venue for ShadowVenue {
                     side: order.side,
                     price: order.limit_price,
                     quantity: order.quantity,
+                    placed_at: Instant::now(),
+                    bid_at_placement,
+                    ask_at_placement,
                 },
             );
         Ok(RestingOrderAck {
@@ -305,45 +365,81 @@ impl Venue for ShadowVenue {
             });
         };
 
-        // A resting maker order fills once the real market trades *through* its
-        // limit. The order rests at the touch (a BUY at the best bid, a SELL at
-        // the best ask), so we model a fill two ways:
-        //   - a hard cross (best_ask ≤ our bid / best_bid ≥ our ask), or
-        //   - the price trading *through* our level: for a BUY, the best bid
-        //     falling below our price means our bid level was consumed (a
-        //     seller hit it) — i.e. we got filled on the way down. Symmetric
-        //     for a SELL on the way up.
-        // The second case is what actually fills resting orders on a normal
-        // book; without it an at-touch maker order can essentially never fill
-        // (the ask is always above the bid), which is why every maker order
-        // used to expire. This deliberately fills on the *adverse* move (buys
-        // fill when price drops, sells when it rises), which is the honest
-        // model of maker adverse selection. Whole size at the limit, ignoring
-        // queue position — still far more honest than a testnet's instant fill.
-        let Some((best_bid, best_ask)) = self.touch(&resting.symbol).await else {
-            return Ok(OrderState {
-                lifecycle: OrderLifecycle::Open,
-                filled_quantity: Decimal::ZERO,
-                avg_price: Decimal::ZERO,
-            });
+        let unfilled = OrderState {
+            lifecycle: OrderLifecycle::Open,
+            filled_quantity: Decimal::ZERO,
+            avg_price: Decimal::ZERO,
         };
-        let filled = match resting.side {
-            Side::Buy => best_ask <= resting.price || best_bid < resting.price,
-            Side::Sell => best_bid >= resting.price || best_ask > resting.price,
-        };
-        if filled {
-            Ok(OrderState {
-                lifecycle: OrderLifecycle::Filled,
-                filled_quantity: resting.quantity,
-                avg_price: resting.price,
-            })
-        } else {
-            Ok(OrderState {
-                lifecycle: OrderLifecycle::Open,
-                filled_quantity: Decimal::ZERO,
-                avg_price: Decimal::ZERO,
-            })
+
+        // Queue dwell: a post-only order sitting at the back of the FIFO queue
+        // can't fill until flow has had time to reach it. Without this the
+        // simulator filled on the very first poll the instant the book ticked
+        // through the level, letting any standing cross-venue gap be scooped in
+        // full size every few seconds.
+        if resting.placed_at.elapsed() < MAKER_FILL_DWELL {
+            return Ok(unfilled);
         }
+
+        // A resting maker order fills once the real market trades *through* it.
+        // We model a fill two ways:
+        //   - a hard cross against our limit (best_ask ≤ our bid / best_bid ≥ our
+        //     ask), or
+        //   - the price trading *through the touch where we posted*: for a BUY,
+        //     the best bid falling below the bid at placement means the level we
+        //     joined was consumed (a seller hit it) — i.e. we got filled on the
+        //     way down. Symmetric for a SELL on the way up.
+        // The second case is what actually fills resting orders on a normal book;
+        // without it an at-touch maker order can essentially never fill (the ask
+        // is always above the bid), which is why every maker order used to expire.
+        // Crucially the adverse-move test anchors on the touch *at placement*, not
+        // on the resting limit: once queue-priority posts inside the spread (a buy
+        // above the bid), `best_bid < limit` was true the instant the order rested
+        // and it filled for free — anchoring on `bid_at_placement` requires a real
+        // move past where the market was. For an at-touch order the two are equal,
+        // so at-touch behaviour is unchanged. This deliberately fills on the
+        // *adverse* move (buys fill when price drops, sells when it rises) — the
+        // honest model of maker adverse selection. Pegged stablecoin pairs
+        // therefore mostly skip: a flat peg never makes the adverse price-through,
+        // the truthful signal that maker-then-hedge barely works on pegs.
+        let Some(touch) = self.touch(&resting.symbol).await else {
+            return Ok(unfilled);
+        };
+        let (filled, our_side_size) = match resting.side {
+            Side::Buy => (
+                touch.ask <= resting.price || touch.bid < resting.bid_at_placement,
+                touch.bid_size,
+            ),
+            Side::Sell => (
+                touch.bid >= resting.price || touch.ask > resting.ask_at_placement,
+                touch.ask_size,
+            ),
+        };
+        if !filled {
+            return Ok(unfilled);
+        }
+
+        // Depth cap: an order larger than the liquidity displayed on its side of
+        // the touch fills only that much and comes back as a *partial* (stays
+        // open; the executor hedges whatever filled at TTL) instead of magically
+        // filling whole. When the source didn't report a size (non-positive) we
+        // decline to cap and fill whole — identical to the old behaviour, never
+        // an inflation over it.
+        let fill_qty = if our_side_size > Decimal::ZERO {
+            our_side_size.min(resting.quantity)
+        } else {
+            resting.quantity
+        };
+        let lifecycle = if fill_qty >= resting.quantity {
+            OrderLifecycle::Filled
+        } else {
+            // Partial — the remainder keeps resting until TTL/cancel.
+            OrderLifecycle::Open
+        };
+        Ok(OrderState {
+            lifecycle,
+            filled_quantity: fill_qty,
+            avg_price: resting.price,
+        })
     }
 
     async fn cancel_resting_order(&self, _symbol: &Symbol, order_id: &str) -> Result<()> {
@@ -465,7 +561,8 @@ mod tests {
     #[tokio::test]
     async fn resting_buy_fills_only_when_market_trades_through() {
         let shadow = ShadowVenue::wrap(stub("BTC/USDT"), Duration::ZERO);
-        // Rest a buy at 100; best ask is 100 → market is at our price → fills.
+        // Rest a buy at 100; best ask is 100 → market is at our price → fills,
+        // but only after the queue dwell has elapsed.
         let ack = shadow
             .place_resting_order(OrderRequest {
                 symbol: Symbol::new("BTC/USDT"),
@@ -475,14 +572,25 @@ mod tests {
             })
             .await
             .expect("rest");
+        // Dwell gate: an immediate poll must NOT fill — flow hasn't reached the
+        // back-of-queue order yet.
+        let pre = shadow
+            .poll_order(&Symbol::new("BTC/USDT"), &ack.order_id)
+            .await
+            .expect("poll pre-dwell");
+        assert_eq!(pre.lifecycle, OrderLifecycle::Open);
+        assert_eq!(pre.filled_quantity, dec!(0));
+
+        tokio::time::sleep(MAKER_FILL_DWELL + Duration::from_millis(50)).await;
         let state = shadow
             .poll_order(&Symbol::new("BTC/USDT"), &ack.order_id)
             .await
             .expect("poll");
+        // qty 2 ≤ displayed bid size 4 → fills whole.
         assert_eq!(state.lifecycle, OrderLifecycle::Filled);
         assert_eq!(state.filled_quantity, dec!(2));
 
-        // Rest a buy far below the market → should stay open.
+        // Rest a buy far below the market → should stay open (even post-dwell).
         let ack2 = shadow
             .place_resting_order(OrderRequest {
                 symbol: Symbol::new("BTC/USDT"),
@@ -492,11 +600,61 @@ mod tests {
             })
             .await
             .expect("rest2");
+        tokio::time::sleep(MAKER_FILL_DWELL + Duration::from_millis(50)).await;
         let state2 = shadow
             .poll_order(&Symbol::new("BTC/USDT"), &ack2.order_id)
             .await
             .expect("poll2");
         assert_eq!(state2.lifecycle, OrderLifecycle::Open);
         assert_eq!(state2.filled_quantity, dec!(0));
+    }
+
+    #[tokio::test]
+    async fn improved_resting_buy_inside_spread_does_not_fill_for_free() {
+        // Queue-priority posts the buy *above* the best bid (99) at 99.5, inside
+        // the spread. The market hasn't moved, so it must NOT fill: the old test
+        // (`best_bid < limit` → 99 < 99.5) filled it for free the instant it
+        // rested; anchoring on the touch at placement (bid 99) requires a real
+        // move below 99 before the order can fill.
+        let shadow = ShadowVenue::wrap(stub("BTC/USDT"), Duration::ZERO);
+        let ack = shadow
+            .place_resting_order(OrderRequest {
+                symbol: Symbol::new("BTC/USDT"),
+                side: Side::Buy,
+                quantity: dec!(2),
+                limit_price: dec!(99.5),
+            })
+            .await
+            .expect("rest");
+        tokio::time::sleep(MAKER_FILL_DWELL + Duration::from_millis(50)).await;
+        let state = shadow
+            .poll_order(&Symbol::new("BTC/USDT"), &ack.order_id)
+            .await
+            .expect("poll");
+        assert_eq!(state.lifecycle, OrderLifecycle::Open);
+        assert_eq!(state.filled_quantity, dec!(0));
+    }
+
+    #[tokio::test]
+    async fn resting_fill_is_capped_to_displayed_depth() {
+        let shadow = ShadowVenue::wrap(stub("BTC/USDT"), Duration::ZERO);
+        // Buy 10 at 100; ask is at our price so it fills, but the displayed bid
+        // size is only 4 → a partial that stays open for the remainder.
+        let ack = shadow
+            .place_resting_order(OrderRequest {
+                symbol: Symbol::new("BTC/USDT"),
+                side: Side::Buy,
+                quantity: dec!(10),
+                limit_price: dec!(100),
+            })
+            .await
+            .expect("rest");
+        tokio::time::sleep(MAKER_FILL_DWELL + Duration::from_millis(50)).await;
+        let state = shadow
+            .poll_order(&Symbol::new("BTC/USDT"), &ack.order_id)
+            .await
+            .expect("poll");
+        assert_eq!(state.lifecycle, OrderLifecycle::Open); // partial → still resting
+        assert_eq!(state.filled_quantity, dec!(4)); // capped to displayed size
     }
 }

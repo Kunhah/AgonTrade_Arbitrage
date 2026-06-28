@@ -469,7 +469,8 @@ impl Replay {
         // maker-then-hedge — matches production. Zero the wall-clock cooldown;
         // `process` enforces a recorded-time cooldown instead (see module docs).
         let mut detector = Aggregator::new(config.symbols.clone())
-            .with_maker_config(config.execution.execution_style, maker_fees_bps.clone());
+            .with_maker_config(config.execution.execution_style, maker_fees_bps.clone())
+            .with_maker_improve_ticks(config.execution.maker_improve_ticks);
         detector.set_cooldown(Duration::ZERO);
 
         Self {

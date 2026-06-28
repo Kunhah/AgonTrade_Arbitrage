@@ -18,6 +18,7 @@ use crate::database::{
     CarryPositionRow, ConversionFilter, ConversionRow, PgClient, RedisStateClient, TradeFilter,
     TradeRow, now_ms,
 };
+use crate::latency::LatencyMonitor;
 use crate::runtime::UserBotManager;
 use crate::security::{
     AuthService, AuthenticatedUser, RateLimit, RateLimiter, UserEntitlement, UserTier,
@@ -36,6 +37,7 @@ pub struct ApiState {
     pub auth: Arc<AuthService>,
     pub rate_limiter: RateLimiter,
     pub manager: UserBotManager,
+    pub latency: LatencyMonitor,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -53,14 +55,11 @@ pub struct ActivationRequest {
 
 pub async fn serve(state: ApiState, bind_addr: &str) -> Result<()> {
     let protected = Router::new()
-        .route("/accounts", get(list_accounts).post(create_account))
-        .route(
-            "/accounts/:account_id",
-            get(get_account)
-                .delete(delete_account)
-                .patch(rotate_account_credentials),
-        )
-        .route("/accounts/:account_id/edit", post(update_account))
+        // Exchange accounts are the user's EpochalQuant Vault credentials —
+        // managed in the main platform and shared with the trading bot — so the
+        // arbitrage service only LISTS them (read-only). Create / edit / delete /
+        // rotate / reveal all live in the EpochalQuant Vault, not here.
+        .route("/accounts", get(list_accounts))
         .route("/profiles", get(list_profiles).post(upsert_profile))
         .route("/profiles/:profile_id", delete(delete_profile))
         .route(
@@ -68,10 +67,10 @@ pub async fn serve(state: ApiState, bind_addr: &str) -> Result<()> {
             post(set_profile_activation),
         )
         .route("/state", get(get_state))
+        .route("/latency", get(get_latency))
         .route("/entitlement", get(get_entitlement))
         .route("/metrics", get(get_metrics))
         .route("/trades", get(list_trades))
-        .route("/carry-positions", get(list_carry_positions))
         .route(
             "/auto-sweep/:account_id",
             get(get_auto_sweep).put(upsert_auto_sweep),
@@ -184,6 +183,9 @@ async fn list_accounts(
     Ok(Json(accounts))
 }
 
+// Account mutation/reveal is no longer routed — exchange keys are managed in the
+// EpochalQuant Vault and only listed here. Kept for reference / future re-use.
+#[allow(dead_code)]
 async fn create_account(
     State(state): State<ApiState>,
     Extension(user): Extension<AuthenticatedUser>,
@@ -216,6 +218,7 @@ async fn create_account(
     Ok(Json(stored.to_response().map_err(internal_error)?))
 }
 
+#[allow(dead_code)]
 async fn get_account(
     State(state): State<ApiState>,
     Extension(user): Extension<AuthenticatedUser>,
@@ -234,6 +237,7 @@ async fn get_account(
     Ok(Json(decrypted.to_response()))
 }
 
+#[allow(dead_code)]
 async fn delete_account(
     State(state): State<ApiState>,
     Extension(user): Extension<AuthenticatedUser>,
@@ -264,6 +268,7 @@ async fn delete_account(
     Ok(Json(json!({ "deleted": true })))
 }
 
+#[allow(dead_code)]
 async fn rotate_account_credentials(
     State(state): State<ApiState>,
     Extension(user): Extension<AuthenticatedUser>,
@@ -304,6 +309,7 @@ async fn rotate_account_credentials(
     Ok(Json(stored.to_response().map_err(internal_error)?))
 }
 
+#[allow(dead_code)]
 async fn update_account(
     State(state): State<ApiState>,
     Extension(user): Extension<AuthenticatedUser>,
@@ -626,6 +632,9 @@ struct CarryPositionsPage {
     total_accrued_funding_usd: String,
 }
 
+// Cash-and-carry has been removed from the arbitrage product; the endpoint is
+// unrouted. Handler retained (unrouted) to avoid churning the carry modules now.
+#[allow(dead_code)]
 async fn list_carry_positions(
     State(state): State<ApiState>,
     Extension(user): Extension<AuthenticatedUser>,
@@ -700,6 +709,63 @@ async fn get_state(
         })?)),
         None => Ok(Json(Value::Null)),
     }
+}
+
+#[derive(Debug, Deserialize)]
+pub struct LatencyQuery {
+    /// When `true`, run a fresh probe sweep inline before responding instead of
+    /// returning the last cached sweep. Heavier — guarded by a tighter rate cap.
+    #[serde(default)]
+    pub refresh: bool,
+}
+
+/// `GET /api/v1/latency` — round-trip latency from the arbitrage service to each
+/// supported exchange REST endpoint and blockchain RPC. The service races
+/// several candidate endpoints (regional mirrors / alternate RPC providers) per
+/// venue and **auto-selects the fastest healthy one**; the response carries the
+/// selected endpoint plus every candidate's rolling stats (last / min / avg /
+/// p50 / p95 / max, success rate), grouped by `category` (`exchange` vs
+/// `blockchain`). Pass `?refresh=true` to force a fresh measurement first.
+async fn get_latency(
+    State(state): State<ApiState>,
+    Extension(user): Extension<AuthenticatedUser>,
+    Query(query): Query<LatencyQuery>,
+) -> ApiResponse<Value> {
+    // A forced refresh fans out to every venue, so cap it harder than the plain
+    // cached read.
+    let action = if query.refresh {
+        "latency_refresh"
+    } else {
+        "latency"
+    };
+    let cap = if query.refresh { 12 } else { 120 };
+    enforce_limit(&state, &user, action, cap).await?;
+
+    if query.refresh {
+        state.latency.measure_once().await;
+    }
+
+    let venues = state.latency.snapshot().await;
+    let exchanges: Vec<&_> = venues.iter().filter(|v| v.category == "exchange").collect();
+    let blockchains: Vec<&_> = venues.iter().filter(|v| v.category == "blockchain").collect();
+    let (total_venues, total_endpoints) = state.latency.catalog_summary();
+    let optimized = venues.iter().filter(|v| v.selected_url.is_some()).count();
+
+    Ok(Json(json!({
+        "generated_at_ms": now_ms(),
+        "summary": {
+            "venues": total_venues,
+            "endpoints": total_endpoints,
+            "optimized": optimized,
+            "exchanges": exchanges.len(),
+            "blockchains": blockchains.len(),
+            // When true, on-chain read calls are actively routed through the
+            // optimizer's fastest healthy RPC per chain (ARB_AUTO_RPC).
+            "auto_rpc": crate::latency::auto_rpc_enabled(),
+        },
+        "exchanges": exchanges,
+        "blockchains": blockchains,
+    })))
 }
 
 #[derive(Debug, Serialize)]

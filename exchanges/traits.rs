@@ -284,6 +284,31 @@ pub trait Exchange: Send + Sync {
         symbol: &str,
     ) -> Result<MarketData, Box<dyn std::error::Error + Send + Sync>>;
 
+    /// True when the venue can return many symbols' top-of-book in a single
+    /// REST call (see [`Exchange::get_market_data_batch`]). The polling loop
+    /// uses this to issue one batched request per tick instead of one call
+    /// per symbol — the root-cause fix for Binance Futures `-1003` ("too many
+    /// requests / IP banned") when polling a wide universe. Default `false`
+    /// so the ~15 non-batch adapters fall back to per-symbol polling.
+    fn supports_batch_quotes(&self) -> bool {
+        false
+    }
+
+    /// Batched form of [`Exchange::get_market_data`]: fetch top-of-book for
+    /// `symbols` in as few requests as possible and return a `symbol → MarketData`
+    /// map. The returned keys are the venue's own symbol strings (same form as
+    /// passed in). Symbols the venue doesn't answer for are simply absent from
+    /// the map; the caller treats a missing symbol as a per-symbol failure.
+    ///
+    /// Default impl errors so only venues that override
+    /// [`Exchange::supports_batch_quotes`] use this path.
+    async fn get_market_data_batch(
+        &self,
+        _symbols: &[String],
+    ) -> Result<HashMap<String, MarketData>, Box<dyn std::error::Error + Send + Sync>> {
+        Err("batched market data not implemented for this exchange".into())
+    }
+
     /// Fetch the top `depth` levels of the venue's L2 order book for
     /// `symbol`. Used by the shadow / backtest fill simulator to walk the
     /// book and model realistic slippage and partial fills. Default impl
@@ -378,6 +403,21 @@ pub trait Exchange: Send + Sync {
         _signal_sender: broadcast::Sender<QuoteSignal>,
     ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         Err("quote websocket not implemented for this exchange".into())
+    }
+
+    /// Start quote streaming for the WHOLE symbol list at once, if the venue
+    /// supports a combined/multiplexed stream (Binance). Returns `Ok(true)` when
+    /// it handled the batch — the caller then skips the one-connection-per-symbol
+    /// path; `Ok(false)` (the default) means unsupported and the caller falls
+    /// back to per-symbol `start_quote_websocket`. Collapsing a wide universe
+    /// onto a few combined sockets keeps the connection-rate footprint flat and
+    /// avoids the N-way handshake storm that re-trips Binance's limits.
+    async fn start_quote_websocket_batch(
+        &self,
+        _exchange_symbols: &[String],
+        _signal_sender: broadcast::Sender<QuoteSignal>,
+    ) -> Result<bool, Box<dyn std::error::Error + Send + Sync>> {
+        Ok(false)
     }
 
     /// Stop WebSocket stream for a bot

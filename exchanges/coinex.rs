@@ -4,7 +4,7 @@ use crate::exchanges::traits::{
     OrderResponse, OrderSide, OrderStatus, OrderType, Position, QuoteSignal, TimeInForce,
     WebSocketSignal,
 };
-use crate::exchanges::websocket_manager::connect_with_retry;
+use crate::exchanges::websocket_manager::{connect_with_retry, jittered_backoff};
 use async_trait::async_trait;
 use flate2::read::DeflateDecoder;
 use futures_util::{SinkExt, StreamExt};
@@ -588,6 +588,107 @@ impl Exchange for CoinExExchange {
         });
 
         Ok(())
+    }
+
+    /// Combined CoinEx V2 BBO stream: ONE WebSocket subscribing the WHOLE
+    /// `market_list` instead of a socket per symbol. CoinEx push frames are
+    /// raw-deflate Binary, so this is a direct implementation (not the shared
+    /// plain-JSON combined driver). Each `bbo.update` carries its own `market`
+    /// field (already venue-native → matches `reverse_symbol_map`), so we route
+    /// per-frame by `market` and emit one `QuoteSignal` per update. Same
+    /// `server.ping` heartbeat (25 s) and self-reconnecting select! loop as the
+    /// single-symbol path, modeled on `start_binance_combined_book_ticker`.
+    async fn start_quote_websocket_batch(
+        &self,
+        exchange_symbols: &[String],
+        signal_sender: broadcast::Sender<QuoteSignal>,
+    ) -> ExchangeResult<bool> {
+        if exchange_symbols.is_empty() {
+            return Ok(false);
+        }
+        let markets: Vec<String> = exchange_symbols.to_vec();
+        let ws_url = "wss://socket.coinex.com/v2/spot".to_string();
+
+        tokio::spawn(async move {
+            let mut retry = 0u32;
+            loop {
+                if signal_sender.receiver_count() == 0 {
+                    return;
+                }
+                match connect_with_retry(&ws_url).await {
+                    Ok((ws_stream, _)) => {
+                        retry = 0;
+                        let (mut write, mut read) = ws_stream.split();
+                        let sub = json!({
+                            "method": "bbo.subscribe",
+                            "params": {"market_list": markets},
+                            "id": 1
+                        });
+                        if write
+                            .send(Message::Text(sub.to_string().into()))
+                            .await
+                            .is_err()
+                        {
+                            tokio::time::sleep(jittered_backoff(retry)).await;
+                            retry = retry.saturating_add(1);
+                            continue;
+                        }
+
+                        let mut ping_timer = tokio::time::interval(Duration::from_secs(25));
+                        ping_timer.tick().await; // skip first immediate tick
+
+                        loop {
+                            tokio::select! {
+                                _ = ping_timer.tick() => {
+                                    let ping = json!({"method": "server.ping", "params": {}, "id": 0});
+                                    if write.send(Message::Text(ping.to_string().into())).await.is_err() {
+                                        break;
+                                    }
+                                }
+                                msg = read.next() => {
+                                    let Some(Ok(frame)) = msg else { break };
+                                    if matches!(frame, Message::Close(_)) { break; }
+                                    let Some(text) = coinex_decode_frame(&frame) else { continue };
+                                    let Ok(value) = serde_json::from_str::<Value>(&text) else { continue };
+                                    if value.get("method").and_then(Value::as_str) != Some("bbo.update") {
+                                        continue;
+                                    }
+                                    let Some(data) = value.get("data") else { continue };
+                                    // Combined stream multiplexes every market on one
+                                    // socket, so route by the per-frame `market` field
+                                    // (venue-native → matches reverse_symbol_map).
+                                    let Some(market) = data.get("market").and_then(Value::as_str) else { continue };
+                                    let bid = data.get("best_bid_price").and_then(Value::as_str).and_then(|s| s.parse().ok());
+                                    let ask = data.get("best_ask_price").and_then(Value::as_str).and_then(|s| s.parse().ok());
+                                    let bid_size = data.get("best_bid_size").and_then(Value::as_str).and_then(|s| s.parse().ok()).unwrap_or(Decimal::ONE);
+                                    let ask_size = data.get("best_ask_size").and_then(Value::as_str).and_then(|s| s.parse().ok()).unwrap_or(Decimal::ONE);
+                                    if let (Some(bid_price), Some(ask_price)) = (bid, ask) {
+                                        let signal = QuoteSignal {
+                                            symbol: market.to_string(),
+                                            bid_price,
+                                            ask_price,
+                                            bid_size,
+                                            ask_size,
+                                            timestamp: chrono::Utc::now(),
+                                            exchange_type: ExchangeType::CoinEx,
+                                        };
+                                        if signal_sender.send(signal).is_err() {
+                                            return;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    Err(_) => {
+                        tokio::time::sleep(jittered_backoff(retry)).await;
+                        retry = retry.saturating_add(1);
+                    }
+                }
+            }
+        });
+
+        Ok(true)
     }
 
     async fn stop_kline_websocket(&self, _bot_id: Uuid) -> ExchangeResult<()> {

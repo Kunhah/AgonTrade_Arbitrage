@@ -710,6 +710,92 @@ impl Exchange for KrakenExchange {
         Ok(())
     }
 
+    /// Collapse the whole symbol universe onto ONE Kraken WS v2 connection
+    /// instead of a socket per symbol. Kraken v2 accepts an array of symbols in
+    /// a single `ticker` subscribe and pushes one `data` array per frame whose
+    /// entries carry their own `symbol`, so the parse closure routes by that
+    /// field. Returns `true` (handled) so the orchestrator skips the per-symbol
+    /// path; `false` when there's nothing to subscribe.
+    async fn start_quote_websocket_batch(
+        &self,
+        exchange_symbols: &[String],
+        signal_sender: broadcast::Sender<QuoteSignal>,
+    ) -> ExchangeResult<bool> {
+        if exchange_symbols.is_empty() {
+            return Ok(false);
+        }
+
+        // One subscribe message carrying the whole symbol array (Kraken WS v2).
+        let subscribe_msg = json!({
+            "method": "subscribe",
+            "params": {
+                "channel": "ticker",
+                "symbol": exchange_symbols.to_vec()
+            }
+        })
+        .to_string();
+
+        // Route by the `symbol` field in each ticker entry; emit one
+        // ParsedQuote per entry. Heartbeat / status / ack frames carry no
+        // usable `data` array (or no bid/ask), so they yield an empty Vec.
+        let parse = std::sync::Arc::new(|text: &str| -> Vec<ParsedQuote> {
+            let Ok(json_msg) = serde_json::from_str::<Value>(text) else {
+                return Vec::new();
+            };
+            let Some(data) = json_msg.get("data").and_then(|value| value.as_array()) else {
+                return Vec::new();
+            };
+
+            let mut quotes = Vec::with_capacity(data.len());
+            for entry in data {
+                let Some(symbol) = entry.get("symbol").and_then(|value| value.as_str()) else {
+                    continue;
+                };
+                let bid_price = entry
+                    .get("bid")
+                    .and_then(|value| value.as_f64())
+                    .and_then(Decimal::from_f64);
+                let ask_price = entry
+                    .get("ask")
+                    .and_then(|value| value.as_f64())
+                    .and_then(Decimal::from_f64);
+                let bid_size = entry
+                    .get("bid_qty")
+                    .and_then(|value| value.as_f64())
+                    .and_then(Decimal::from_f64)
+                    .unwrap_or(Decimal::ONE);
+                let ask_size = entry
+                    .get("ask_qty")
+                    .and_then(|value| value.as_f64())
+                    .and_then(Decimal::from_f64)
+                    .unwrap_or(Decimal::ONE);
+
+                if let (Some(bid_price), Some(ask_price)) = (bid_price, ask_price) {
+                    quotes.push(ParsedQuote {
+                        symbol: symbol.to_string(),
+                        bid_price,
+                        ask_price,
+                        bid_size,
+                        ask_size,
+                    });
+                }
+            }
+            quotes
+        });
+
+        start_combined_json_quotes(
+            "wss://ws.kraken.com/v2".to_string(),
+            vec![subscribe_msg],
+            WsKeepAlive::Frame,
+            std::time::Duration::from_secs(20),
+            parse,
+            signal_sender,
+            ExchangeType::Kraken,
+        );
+
+        Ok(true)
+    }
+
     async fn stop_kline_websocket(
         &self,
         bot_id: Uuid,

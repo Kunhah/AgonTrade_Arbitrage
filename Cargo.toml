@@ -18,6 +18,7 @@ argon2 = "0.5"
 async-trait = "0.1"
 axum = "0.7"
 base64 = "0.22"
+hkdf = "0.12"
 chrono = { version = "0.4", features = ["serde"] }
 flate2 = "1.0"
 futures-util = "0.3"

@@ -30,6 +30,42 @@ const WS_FIRST_QUOTE_TIMEOUT: Duration = Duration::from_secs(10);
 /// silence before declaring the stream stale and re-driving from polling.
 const WS_STALE_QUOTE_TIMEOUT: Duration = Duration::from_secs(30);
 
+/// Per-symbol freshness window: while the websocket has delivered a quote for a
+/// symbol within this window, the REST polling loop stands that symbol down (no
+/// REST request weight spent on it). On a healthy WS stream REST goes
+/// essentially silent — the fix that stops a healthy stream from re-triggering
+/// Binance's `-1003` IP ban. A symbol whose WS goes quiet (or never starts)
+/// falls past the window and REST picks it back up.
+const WS_FRESH_WINDOW: Duration = Duration::from_secs(10);
+
+/// Per-symbol consecutive-fail count that retires a symbol from polling —
+/// but only while the venue as a whole is answering (see
+/// `stream_quotes_polling`). 10 consecutive fails on a venue that's serving
+/// other symbols is the signature of a pair the venue doesn't list
+/// (Kraken "ticker missing entry", CoinEx "Missing ticker", Binance Futures
+/// "Invalid symbol") rather than a transient blip.
+const SYMBOL_RETIRE_THRESHOLD: u32 = 10;
+
+/// During a full-venue outage (every tracked symbol failing on the same
+/// tick) we collapse the N per-symbol warnings into a single summary line,
+/// emitted on the first failing tick and then every Nth tick thereafter so
+/// the logs note the venue is still down without flooding.
+const OUTAGE_LOG_EVERY_N_TICKS: u32 = 20;
+
+/// Per-symbol REST polling health. Drives both per-symbol retirement and the
+/// edge-triggered (healthy→failing / recovery / retirement) logging that
+/// replaces the previous WARN-every-tick flood. Process-lifetime only —
+/// retirement resets on restart, which is intended.
+#[derive(Default)]
+struct SymbolHealth {
+    consecutive_fails: u32,
+    /// True once we've logged the healthy→failing edge for the current streak,
+    /// so we don't repeat the warning every tick while it stays broken.
+    failing_logged: bool,
+    /// Permanently dropped from polling this process (unlisted pair).
+    retired: bool,
+}
+
 pub struct ExchangeVenueAdapter {
     id: ExchangeId,
     fees: TradingFees,
@@ -45,6 +81,11 @@ pub struct ExchangeVenueAdapter {
     /// `std::sync::RwLock` (not tokio's) — held only for microsecond
     /// reads/writes around a HashMap.
     latest_quotes: Arc<std::sync::RwLock<HashMap<Symbol, Quote>>>,
+    /// When the *websocket* (not REST) last delivered a quote per symbol. The
+    /// REST polling loop reads this to stand a symbol down while its WS quote is
+    /// fresh (see `WS_FRESH_WINDOW`). Separate from `latest_quotes` because that
+    /// is written by both WS and REST, so it can't tell whether WS is healthy.
+    ws_last_quote: Arc<std::sync::RwLock<HashMap<Symbol, Instant>>>,
 }
 
 impl ExchangeVenueAdapter {
@@ -87,6 +128,7 @@ impl ExchangeVenueAdapter {
             exchange,
             poll_every: config.poll_every,
             latest_quotes: Arc::new(std::sync::RwLock::new(HashMap::new())),
+            ws_last_quote: Arc::new(std::sync::RwLock::new(HashMap::new())),
         }))
     }
 
@@ -97,6 +139,16 @@ impl ExchangeVenueAdapter {
         if let Ok(mut guard) = self.latest_quotes.write() {
             guard.insert(quote.symbol.clone(), quote.clone());
         }
+    }
+
+    /// True when the websocket delivered a quote for this symbol within
+    /// `WS_FRESH_WINDOW` — the REST polling loop then skips it entirely.
+    fn ws_is_fresh(&self, symbol: &Symbol) -> bool {
+        self.ws_last_quote
+            .read()
+            .ok()
+            .and_then(|guard| guard.get(symbol).map(|t| t.elapsed() < WS_FRESH_WINDOW))
+            .unwrap_or(false)
     }
 
     fn exchange_symbol(&self, symbol: &Symbol) -> Result<&str> {
@@ -118,24 +170,41 @@ impl ExchangeVenueAdapter {
         stalled: &AtomicBool,
     ) -> Result<()> {
         let (quote_tx, mut quote_rx) = broadcast::channel::<QuoteSignal>(2048);
-        let mut started = 0usize;
 
-        for symbol in &self.symbols {
-            let exchange_symbol = self.exchange_symbol(symbol)?;
-            if self
-                .exchange
-                .start_quote_websocket(exchange_symbol, quote_tx.clone())
-                .await
-                .is_ok()
-            {
-                started += 1;
+        // Prefer a single COMBINED stream for the whole universe (Binance) over
+        // one connection per symbol — a flat connection-rate footprint and no
+        // N-way reconnect handshake storm. Venues that don't implement the batch
+        // entry point return `false` and we fall back to per-symbol below.
+        let exchange_symbols: Vec<String> = self
+            .symbols
+            .iter()
+            .map(|symbol| self.exchange_symbol(symbol).map(String::from))
+            .collect::<Result<_>>()?;
+        let handled_batch = self
+            .exchange
+            .start_quote_websocket_batch(&exchange_symbols, quote_tx.clone())
+            .await
+            .unwrap_or(false);
+
+        if !handled_batch {
+            let mut started = 0usize;
+            for symbol in &self.symbols {
+                let exchange_symbol = self.exchange_symbol(symbol)?;
+                if self
+                    .exchange
+                    .start_quote_websocket(exchange_symbol, quote_tx.clone())
+                    .await
+                    .is_ok()
+                {
+                    started += 1;
+                }
             }
-        }
 
-        if started != self.symbols.len() {
-            return Err(anyhow!(
-                "quote websocket unavailable for one or more symbols"
-            ));
+            if started != self.symbols.len() {
+                return Err(anyhow!(
+                    "quote websocket unavailable for one or more symbols"
+                ));
+            }
         }
 
         // Watchdog: a successful start_quote_websocket only means the spawn
@@ -161,6 +230,11 @@ impl ExchangeVenueAdapter {
                     };
 
                     self.cache_quote(&quote);
+                    // Mark this symbol WS-fresh so the REST polling loop stands
+                    // it down (no request weight) until the WS goes quiet.
+                    if let Ok(mut guard) = self.ws_last_quote.write() {
+                        guard.insert(quote.symbol.clone(), Instant::now());
+                    }
                     // Edge-triggered: announce recovery exactly once when WS
                     // resumes after a prior stall. No-op on the steady-state path.
                     if stalled.swap(false, Ordering::Relaxed) {
@@ -213,27 +287,125 @@ impl ExchangeVenueAdapter {
         const FAILED_TICK_BACKOFF_THRESHOLD: u32 = 3;
         const MAX_FAILED_TICK_BACKOFF: Duration = Duration::from_secs(30);
 
+        // Per-symbol health (consecutive fails, edge-log state, retirement).
+        let mut health: HashMap<Symbol, SymbolHealth> = HashMap::new();
+        // Batch-capable venues (Binance spot / USD-M futures) fetch the whole
+        // bookTicker array in ONE request per tick instead of one REST call
+        // per symbol — the root-cause fix for the Binance Futures `-1003`
+        // ban under a wide universe.
+        let batch_mode = self.exchange.supports_batch_quotes();
+
         loop {
             ticker.tick().await;
 
-            let mut tick_had_success = false;
-            for symbol in &self.symbols {
+            // Symbols that still need REST this tick: not retired, and not
+            // currently covered by a fresh websocket quote. On a healthy WS
+            // stream this is empty and REST stands down entirely (zero request
+            // weight) — the fix that stops a healthy stream from re-triggering
+            // Binance's `-1003` IP ban. Per-symbol granularity matters: a symbol
+            // the venue's public stream silently skips still falls through to
+            // REST. Applies to both the batch and per-symbol paths.
+            let pending: Vec<Symbol> = self
+                .symbols
+                .iter()
+                .filter(|symbol| !health.get(*symbol).map(|h| h.retired).unwrap_or(false))
+                .filter(|symbol| !self.ws_is_fresh(symbol))
+                .cloned()
+                .collect();
+
+            if pending.is_empty() {
+                // Everything is retired or WS-fresh — no REST request needed.
+                consecutive_failed_ticks = 0;
+                continue;
+            }
+
+            // For batch venues, one request returns the whole book; we issue it
+            // only because at least one symbol needs REST. An empty/failed parse
+            // (error envelope) leaves every pending symbol failing → handled as
+            // a full-venue outage.
+            let batch: Option<HashMap<String, crate::exchanges::traits::MarketData>> = if batch_mode {
+                match self.exchange.get_market_data_batch(&[]).await {
+                    Ok(map) => Some(map),
+                    Err(_) => Some(HashMap::new()),
+                }
+            } else {
+                None
+            };
+
+            // First pass: resolve each pending symbol to Ok(market)/Err so we
+            // can tell a full-venue outage (every symbol failing) from a
+            // per-symbol failure (some succeeded) before deciding to retire or
+            // how to log.
+            let mut outcomes: Vec<(Symbol, Result<crate::exchanges::traits::MarketData, ()>)> =
+                Vec::with_capacity(pending.len());
+            for symbol in &pending {
                 let exchange_symbol = self.exchange_symbol(symbol)?;
-                let market = match self.exchange.get_market_data(exchange_symbol).await {
+                let result = if let Some(batch) = &batch {
+                    batch.get(exchange_symbol).cloned().ok_or(())
+                } else {
+                    self.exchange
+                        .get_market_data(exchange_symbol)
+                        .await
+                        .map_err(|_| ())
+                };
+                outcomes.push((symbol.clone(), result));
+            }
+
+            let polled = outcomes.len();
+            let any_success = outcomes.iter().any(|(_, r)| r.is_ok());
+            let venue_outage = polled > 0 && !any_success;
+            let mut tick_had_success = false;
+
+            for (symbol, result) in outcomes {
+                let market = match result {
                     Ok(market) => market,
-                    Err(error) => {
-                        // A transient REST blip (rate limit, network flap,
-                        // exchange 5xx) shouldn't take down the whole stream.
-                        // Log it and keep polling; the next tick will retry.
-                        warn!(
-                            exchange = %self.id,
-                            symbol = %symbol,
-                            ?error,
-                            "REST quote poll failed; retrying on next tick"
-                        );
+                    Err(()) => {
+                        let entry = health.entry(symbol.clone()).or_default();
+                        entry.consecutive_fails = entry.consecutive_fails.saturating_add(1);
+
+                        if !venue_outage {
+                            // The venue answered for other symbols, so this is a
+                            // per-symbol problem (likely an unlisted pair).
+                            // Edge-log once on the healthy→failing transition.
+                            if !entry.failing_logged {
+                                entry.failing_logged = true;
+                                warn!(
+                                    exchange = %self.id,
+                                    symbol = %symbol,
+                                    fails = entry.consecutive_fails,
+                                    "REST quote poll failing for this symbol while the venue is answering others"
+                                );
+                            }
+                            // Retire only while the venue as a whole is healthy —
+                            // never during a full-venue outage (a transient
+                            // partition must not permanently blind a live venue).
+                            if entry.consecutive_fails >= SYMBOL_RETIRE_THRESHOLD && !entry.retired {
+                                entry.retired = true;
+                                warn!(
+                                    exchange = %self.id,
+                                    symbol = %symbol,
+                                    fails = entry.consecutive_fails,
+                                    "retiring symbol from REST polling: failed {SYMBOL_RETIRE_THRESHOLD} consecutive ticks while the venue served others (likely an unlisted pair)"
+                                );
+                            }
+                        }
                         continue;
                     }
                 };
+
+                // Recovery: announce once on the failing→healthy edge.
+                {
+                    let entry = health.entry(symbol.clone()).or_default();
+                    if entry.failing_logged {
+                        info!(
+                            exchange = %self.id,
+                            symbol = %symbol,
+                            "REST quote poll recovered for this symbol"
+                        );
+                    }
+                    entry.consecutive_fails = 0;
+                    entry.failing_logged = false;
+                }
 
                 tick_had_success = true;
 
@@ -258,6 +430,21 @@ impl ExchangeVenueAdapter {
             if tick_had_success {
                 consecutive_failed_ticks = 0;
             } else {
+                // Full-venue outage: collapse the N per-symbol warnings into a
+                // single throttled summary (first failing tick, then every
+                // OUTAGE_LOG_EVERY_N_TICKS) so an unreachable venue can't flood
+                // the logs.
+                if polled > 0
+                    && (consecutive_failed_ticks == 0
+                        || consecutive_failed_ticks % OUTAGE_LOG_EVERY_N_TICKS == 0)
+                {
+                    warn!(
+                        exchange = %self.id,
+                        symbols = polled,
+                        consecutive_failed_ticks = consecutive_failed_ticks + 1,
+                        "REST quote poll: full-venue outage (all symbols failing); backing off"
+                    );
+                }
                 consecutive_failed_ticks = consecutive_failed_ticks.saturating_add(1);
                 if consecutive_failed_ticks >= FAILED_TICK_BACKOFF_THRESHOLD {
                     // 2^(n - threshold) × poll_every, capped. With a 250 ms

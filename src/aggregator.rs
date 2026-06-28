@@ -7,9 +7,11 @@ use crate::domain::{
 };
 use crate::scoring::{PathStats, ScoringConfig};
 use crate::venue_filters::SymbolFilters;
+use crate::gas_oracle::GasCostMap;
 use rust_decimal::Decimal;
 use rust_decimal::prelude::ToPrimitive;
 use std::collections::{BTreeSet, HashMap};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 /// How often the maker near-miss diagnostic may log when no opportunity
@@ -21,13 +23,93 @@ const NEARMISS_LOG_EVERY: Duration = Duration::from_secs(15);
 /// scroll through, while still keeping the per-tick hot path bounded.
 const NEARMISS_RECORD_EVERY: Duration = Duration::from_secs(5);
 
-/// A leg whose top-of-book price hasn't moved in this long is treated as a
-/// thin / heartbeating feed, not a live market, and excluded from
-/// opportunities. A genuine cross-venue gap on a liquid pair is constantly
-/// re-priced; a price frozen for seconds is the classic source of phantom,
-/// persistent stablecoin "edges" (one venue's stale quote vs another's live
-/// one). Tune against the freshness numbers in the emit log.
-const STALE_QUOTE_AFTER: Duration = Duration::from_secs(5);
+/// Floor / ceiling for the per-symbol price-frozen threshold derived by
+/// [`frozen_after`]. A fast liquid book is held to the tighter floor; a slow
+/// feed never gets more than the ceiling of grace.
+const FROZEN_AFTER_FLOOR: Duration = Duration::from_millis(1_500);
+const FROZEN_AFTER_CEILING: Duration = Duration::from_secs(3);
+
+/// How long a leg's top-of-book *price* may sit unchanged before it's treated
+/// as a thin / heartbeating feed (not a live market) and excluded from
+/// opportunities. Derived from the symbol's own freshness window
+/// (`max_quote_age`): roughly 3× that window, clamped to
+/// [`FROZEN_AFTER_FLOOR`, `FROZEN_AFTER_CEILING`].
+///
+/// The old flat 5s was far too loose: a venue (e.g. CoinEx) re-pricing a liquid
+/// alt every 1-4s sailed through it while still feeding a persistent,
+/// one-directional gap against every other venue — the classic phantom edge the
+/// paper trader then "harvested" repeatedly. Scaling off `max_quote_age` holds a
+/// fast liquid book to a tighter standard than a slow one and rejects a
+/// genuinely frozen leg within a couple of seconds. A genuine cross-venue gap on
+/// a liquid pair is constantly re-priced, so this never bites a real market.
+fn frozen_after(max_quote_age: Duration) -> Duration {
+    (max_quote_age * 3).clamp(FROZEN_AFTER_FLOOR, FROZEN_AFTER_CEILING)
+}
+
+/// Minimum combined top-of-book move (in bps, summed across the buy and sell
+/// legs) required before a path may re-fire once its wall-clock cooldown has
+/// lapsed. A byte-identical book used to be the only thing that suppressed a
+/// re-fire, so a feed that jittered either touch by a single tick defeated the
+/// gate and the same phantom edge re-fired every cooldown — the dominant cause
+/// of implausible per-minute paper P&L. A move below this bar is treated as the
+/// same opportunity re-quoted, not a new one. ~2 bps.
+const REFIRE_MIN_MOVE_BPS: f64 = 2.0;
+
+/// Combined absolute top-of-book move, in bps, between two fires of a path: the
+/// buy leg's ask move plus the sell leg's bid move. Drives the re-fire gate. A
+/// leg absent from either fire (defensive `None`) or a non-positive prior price
+/// contributes nothing.
+fn move_bps(
+    prev: (Option<Decimal>, Option<Decimal>),
+    curr: (Option<Decimal>, Option<Decimal>),
+) -> f64 {
+    fn leg_move(prev: Option<Decimal>, curr: Option<Decimal>) -> f64 {
+        match (prev, curr) {
+            (Some(p), Some(c)) if p > Decimal::ZERO => {
+                let p = p.to_f64().unwrap_or(0.0);
+                let c = c.to_f64().unwrap_or(0.0);
+                if p > 0.0 {
+                    ((c - p).abs() / p) * 10_000.0
+                } else {
+                    0.0
+                }
+            }
+            _ => 0.0,
+        }
+    }
+    leg_move(prev.0, curr.0) + leg_move(prev.1, curr.1)
+}
+
+/// How far a single venue's mid may sit off the cross-venue consensus before it
+/// is treated as a bad-data outlier and excluded from opportunity construction.
+/// The price-frozen gate only catches an *unchanged* feed; a venue (e.g. CoinEx)
+/// that re-prices every tick but sits persistently ~50 bps off every peer on a
+/// liquid alt sails through it and manufactures a flood of phantom cross-venue
+/// "edges". 30 bps is wider than a genuine transient cross-venue dislocation on
+/// a liquid pair but tight enough to fence off a structurally mispriced feed.
+const MAX_VENUE_DEVIATION_BPS: f64 = 30.0;
+
+/// Minimum number of fresh venues quoting both sides before the outlier gate
+/// can run at all. With fewer than this there is no consensus to judge a venue
+/// against, so the gate stands down (flags nothing) — prefer ≥3 venues per
+/// symbol for the gate to bite.
+const MIN_CONSENSUS_VENUES: usize = 3;
+
+/// Median of a set of integer tick mids. `None` for an empty set. For an even
+/// count it averages the two middle values (floor), which is fine for the
+/// coarse bps comparison the outlier gate makes.
+fn median(mut values: Vec<i64>) -> Option<i64> {
+    if values.is_empty() {
+        return None;
+    }
+    values.sort_unstable();
+    let n = values.len();
+    Some(if n % 2 == 1 {
+        values[n / 2]
+    } else {
+        (values[n / 2 - 1] + values[n / 2]) / 2
+    })
+}
 
 /// How often the stale/off-peg rejection diagnostic may log. Throttled like
 /// the near-miss log since the check runs per quote tick.
@@ -60,8 +142,12 @@ fn gas_cost_bps(
 /// feed) or, for a stable/stable pair, it's quoting off-peg (bad/garbage
 /// data — e.g. a testnet feed pricing a stablecoin at 9.49). Reason string
 /// is for the throttled diagnostic log.
-fn leg_untradeable_reason(level: &QuoteLevel, symbol: &Symbol) -> Option<&'static str> {
-    if level.price_changed_at.elapsed() > STALE_QUOTE_AFTER {
+fn leg_untradeable_reason(
+    level: &QuoteLevel,
+    symbol: &Symbol,
+    frozen_after: Duration,
+) -> Option<&'static str> {
+    if level.price_changed_at.elapsed() > frozen_after {
         return Some("price frozen (stale/thin feed)");
     }
     if crate::config::is_stable_pair(&symbol.0)
@@ -87,6 +173,12 @@ pub struct Aggregator {
     /// maker mode. Built alongside the taker fee map in `app.rs`; empty in
     /// taker mode and in tests that don't opt in.
     maker_fees_bps: HashMap<ExchangeId, i64>,
+    /// Ticks a resting maker order is posted *inside* the touch for queue
+    /// priority (see [`ExecutionConfig::maker_improve_ticks`]). The maker
+    /// candidate's resting price and the net-edge math both account for this so
+    /// an improvement that eats the edge is dropped by the normal gates. Only
+    /// consulted in maker mode; 0 = rest at the touch.
+    maker_improve_ticks: u32,
     /// Throttle for the maker near-miss diagnostic. In maker mode, when no
     /// opportunity clears the gate, we periodically log the *best* gap we
     /// did see vs. the bar it missed — so the operator can tell whether the
@@ -114,7 +206,13 @@ pub struct Aggregator {
     /// on-chain (DEX) venues are non-zero. Converted to bps against the
     /// trade notional and charged against the edge, so a CEX↔DEX opportunity
     /// reflects the swap's gas. Empty for pure-CEX profiles.
-    gas_costs_usd: HashMap<ExchangeId, Decimal>,
+    ///
+    /// Shared with [`crate::gas_oracle`], which overwrites each entry with a
+    /// live `eth_gasPrice × gas_limit` USD cost on a background cadence. Seeded
+    /// with the static `gas_cost_usd` estimates via [`Aggregator::with_gas_costs`]
+    /// so the gate is correct before (and if) the oracle ever runs. The hot path
+    /// takes a cheap read-lock snapshot once per tick.
+    gas_costs_usd: GasCostMap,
 }
 
 #[derive(Debug, Default)]
@@ -122,6 +220,14 @@ struct AggregatedBook {
     quotes: HashMap<ExchangeId, QuoteLevel>,
     bids: BTreeSet<(i64, ExchangeId)>,
     asks: BTreeSet<(i64, ExchangeId)>,
+    /// Per-tick memo for [`AggregatedBook::consensus_mid`]. Rebuilding+sorting
+    /// the cross-venue mid vec is invariant within a single scan but was
+    /// recomputed O(n²) times per tick (`is_outlier_venue` is called per venue
+    /// in both the maker nested loop and the taker `best_*_excluding` finds).
+    /// Cached keyed by `max_quote_age` and invalidated on every `upsert`, so
+    /// it's computed at most once per tick. Cell is sound because the book is
+    /// single-threaded (owned by the aggregator, touched only on the main loop).
+    consensus_cache: std::cell::Cell<Option<(Duration, Option<i64>)>>,
 }
 
 #[derive(Debug, Clone)]
@@ -173,17 +279,18 @@ struct QuoteLevel {
 
 /// Record of the last time a given arb path fired, for the per-path
 /// re-fire gate. Couples the wall-clock instant with the exact top-of-book
-/// ticks (buy leg's ask, sell leg's bid) traded at that fire so the engine
+/// *prices* (buy leg's ask, sell leg's bid) traded at that fire so the engine
 /// can tell a genuinely new edge from the same one re-detected on a
 /// thin/heartbeating feed.
 #[derive(Debug, Clone, Copy)]
 struct LastFire {
     at: Instant,
-    /// `(buy ask ticks, sell bid ticks)` at the last fire. Compared by the
-    /// price-movement gate: if neither has moved, the "opportunity" is the
-    /// same one re-quoted, not a fresh one. Each leg is `Option` purely for
-    /// defensiveness — both are always present when a fire is recorded.
-    fire_ticks: (Option<i64>, Option<i64>),
+    /// `(buy ask price, sell bid price)` at the last fire. The re-fire gate
+    /// requires the combined bps move of these two touches to exceed
+    /// [`REFIRE_MIN_MOVE_BPS`] before the path may fire again; a smaller move is
+    /// the same opportunity re-quoted, not a fresh one. Each leg is `Option`
+    /// purely for defensiveness — both are always present when a fire is recorded.
+    fire_prices: (Option<Decimal>, Option<Decimal>),
 }
 
 impl Aggregator {
@@ -260,12 +367,13 @@ impl Aggregator {
             cooldown: Duration::from_millis(500),
             execution_style: ExecutionStyle::Taker,
             maker_fees_bps: HashMap::new(),
+            maker_improve_ticks: 0,
             nearmiss_last_log: None,
             stale_last_log: None,
             nearmiss_last_record: HashMap::new(),
             pending_near_miss: None,
             triangles: Vec::new(),
-            gas_costs_usd: HashMap::new(),
+            gas_costs_usd: Arc::new(std::sync::RwLock::new(HashMap::new())),
         }
     }
 
@@ -285,11 +393,22 @@ impl Aggregator {
         self.pending_near_miss.take()
     }
 
-    /// Set per-venue gas costs (quote currency / fill) for the CEX↔DEX path.
-    /// A no-op for pure-CEX profiles (empty map). Builder-chained from app.rs.
-    pub fn with_gas_costs(mut self, gas_costs_usd: HashMap<ExchangeId, Decimal>) -> Self {
-        self.gas_costs_usd = gas_costs_usd;
+    /// Seed the per-venue gas costs (quote currency / fill) for the CEX↔DEX
+    /// path with the static `gas_cost_usd` estimates. A no-op for pure-CEX
+    /// profiles (empty map). Builder-chained from app.rs. The gas oracle later
+    /// overwrites these entries in place with live values via the shared handle
+    /// from [`Self::gas_costs_handle`].
+    pub fn with_gas_costs(self, gas_costs_usd: HashMap<ExchangeId, Decimal>) -> Self {
+        if let Ok(mut guard) = self.gas_costs_usd.write() {
+            *guard = gas_costs_usd;
+        }
         self
+    }
+
+    /// A clonable handle to the shared live gas-cost map, for
+    /// [`crate::gas_oracle::spawn_gas_oracle`] to update from a background task.
+    pub fn gas_costs_handle(&self) -> GasCostMap {
+        Arc::clone(&self.gas_costs_usd)
     }
 
     /// Opt this aggregator into maker-then-hedge detection. `style` comes
@@ -304,6 +423,15 @@ impl Aggregator {
     ) -> Self {
         self.execution_style = style;
         self.maker_fees_bps = maker_fees_bps;
+        self
+    }
+
+    /// Set how many ticks a resting maker order is posted inside the touch for
+    /// queue priority (see [`ExecutionConfig::maker_improve_ticks`]). Mirrors
+    /// `with_maker_config` for builder-style wiring from `app.rs` / the
+    /// backtester. 0 (the default) rests at the touch.
+    pub fn with_maker_improve_ticks(mut self, ticks: u32) -> Self {
+        self.maker_improve_ticks = ticks;
         self
     }
 
@@ -402,7 +530,8 @@ impl Aggregator {
                 .iter()
                 .filter(|(_, level)| level.quote.observed_at.elapsed() <= config.max_quote_age)
                 .filter_map(|(venue, level)| {
-                    leg_untradeable_reason(level, &config.symbol).map(|reason| {
+                    leg_untradeable_reason(level, &config.symbol, frozen_after(config.max_quote_age))
+                        .map(|reason| {
                         (
                             venue.0.clone(),
                             reason,
@@ -425,6 +554,16 @@ impl Aggregator {
             }
         }
 
+        // Snapshot the live gas-cost map once for this tick — the gas oracle
+        // updates it from a background task, so we take a cheap read-lock clone
+        // (a handful of venue entries) rather than holding the lock across the
+        // opportunity-construction calls below.
+        let gas_costs_usd = self
+            .gas_costs_usd
+            .read()
+            .map(|guard| guard.clone())
+            .unwrap_or_default();
+
         let opportunity = match self.execution_style {
             // Triangular is fully handled by the early return above; this 2-leg
             // dispatch is only reached for Taker/Maker. Defensive arm in case
@@ -434,6 +573,14 @@ impl Aggregator {
             // + the position manager, not the instant two-leg pair dispatch.
             ExecutionStyle::Carry => return None,
             ExecutionStyle::Taker => {
+                // Cross-venue outlier gate: if the just-updated venue itself sits
+                // well off the fresh-venue consensus it's a bad-data feed (still
+                // re-pricing, but structurally skewed), so any edge measured
+                // against it is phantom. Drop the tick entirely. Stands down with
+                // fewer than 3 fresh venues — see `consensus_mid`.
+                if book.is_outlier_venue(&exchange, config.max_quote_age) {
+                    return None;
+                }
                 match best_candidate(
                     [
                         book.best_bid_excluding(&exchange, config.max_quote_age)
@@ -443,7 +590,7 @@ impl Aggregator {
                                     best_bid,
                                     config,
                                     fees_bps,
-                                    &self.gas_costs_usd,
+                                    &gas_costs_usd,
                                     now,
                                     path_stats,
                                     scoring,
@@ -456,7 +603,7 @@ impl Aggregator {
                                     latest,
                                     config,
                                     fees_bps,
-                                    &self.gas_costs_usd,
+                                    &gas_costs_usd,
                                     now,
                                     path_stats,
                                     scoring,
@@ -493,7 +640,7 @@ impl Aggregator {
                                 book,
                                 config,
                                 fees_bps,
-                                &self.gas_costs_usd,
+                                &gas_costs_usd,
                                 config.min_edge_bps_i64,
                                 slippage_bps,
                                 breakeven_bps,
@@ -512,10 +659,11 @@ impl Aggregator {
                     config,
                     fees_bps,
                     &self.maker_fees_bps,
-                    &self.gas_costs_usd,
+                    &gas_costs_usd,
                     now,
                     path_stats,
                     scoring,
+                    self.maker_improve_ticks,
                 ) {
                     Some(opportunity) => opportunity,
                     None => {
@@ -583,17 +731,17 @@ impl Aggregator {
             opportunity.sell_exchange.clone(),
         );
 
-        // The exact top-of-book ticks this fire would trade against: buy at the
+        // The exact top-of-book prices this fire would trade against: buy at the
         // buy leg's ask, sell at the sell leg's bid. The price-movement gate
         // below compares these against the previous fire to distinguish a fresh
-        // edge from the same one re-detected on an unchanged book.
-        let fire_ticks = (
+        // edge from the same one re-detected on a barely-changed book.
+        let fire_prices = (
             book.quotes
                 .get(&opportunity.buy_exchange)
-                .map(|level| level.ask_ticks),
+                .map(|level| level.quote.best_ask),
             book.quotes
                 .get(&opportunity.sell_exchange)
-                .map(|level| level.bid_ticks),
+                .map(|level| level.quote.best_bid),
         );
 
         if let Some(last) = self.cooldowns.get(&cooldown_key) {
@@ -602,15 +750,18 @@ impl Aggregator {
                 return None;
             }
             // Price-movement gate. Even once the timer lapses, refuse to
-            // re-fire an *identical* edge: if neither leg's top-of-book has
-            // moved since the last fire, this is the same opportunity re-quoted
-            // by a thin/heartbeating feed, not a new one. Re-trading it churns
-            // paper fills endlessly and, live, books losses on a phantom edge
-            // after the real book has already moved away from the cached quote.
-            // Scoped to live mode (`cooldown > 0`): the backtester runs with a
-            // ZERO wall-clock cooldown and enforces its own recorded-time
+            // re-fire unless the two executing touches have moved at least a
+            // small combined threshold since the last fire. A sub-threshold
+            // move (e.g. a single-tick jitter on a thin/heartbeating feed) is
+            // the same opportunity re-quoted, not a new one. Re-trading it
+            // churns paper fills endlessly and, live, books losses on a phantom
+            // edge after the real book has already moved away from the cached
+            // quote. Scoped to live mode (`cooldown > 0`): the backtester runs
+            // with a ZERO wall-clock cooldown and enforces its own recorded-time
             // gating, so its replay path is left byte-for-byte unchanged.
-            if self.cooldown > Duration::ZERO && last.fire_ticks == fire_ticks {
+            if self.cooldown > Duration::ZERO
+                && move_bps(last.fire_prices, fire_prices) < REFIRE_MIN_MOVE_BPS
+            {
                 return None;
             }
         }
@@ -619,7 +770,7 @@ impl Aggregator {
             cooldown_key,
             LastFire {
                 at: now,
-                fire_ticks,
+                fire_prices,
             },
         );
 
@@ -664,14 +815,12 @@ fn build_opportunity(
     if buy_quote.ask_ticks <= 0 || sell_quote.bid_ticks <= 0 {
         return None;
     }
-    // Reject stale (price-frozen) or off-peg legs — the same guard the maker
-    // path uses, so a garbage/testnet quote can't manufacture a taker "edge".
-    if leg_untradeable_reason(buy_quote, &config.symbol).is_some()
-        || leg_untradeable_reason(sell_quote, &config.symbol).is_some()
-    {
-        return None;
-    }
 
+    // Cheapest, most-rejecting gate first. The vast majority of ticks don't
+    // cross at all, so bail on the bare price comparison before paying for the
+    // `leg_untradeable_reason` checks (elapsed() + stable-pair scan) below —
+    // both rejections return None, so the order is behavior-neutral.
+    //
     // Gross spread from the real Decimal touches, NOT the quantized `*_ticks`.
     // Tick counts lose resolution for low-priced / coarse-scale assets — a
     // ~$0.10 symbol at price_scale 2 is only ~10 ticks, so a 1-tick gap
@@ -681,6 +830,15 @@ fn build_opportunity(
     let buy_price = buy_quote.quote.best_ask;
     let sell_price = sell_quote.quote.best_bid;
     if buy_price <= Decimal::ZERO || sell_price <= buy_price {
+        return None;
+    }
+
+    // Reject stale (price-frozen) or off-peg legs — the same guard the maker
+    // path uses, so a garbage/testnet quote can't manufacture a taker "edge".
+    let frozen = frozen_after(config.max_quote_age);
+    if leg_untradeable_reason(buy_quote, &config.symbol, frozen).is_some()
+        || leg_untradeable_reason(sell_quote, &config.symbol, frozen).is_some()
+    {
         return None;
     }
     let gross_spread_bps_i64 = match (((sell_price - buy_price) / buy_price)
@@ -828,14 +986,20 @@ fn best_maker_opportunity(
     now: Instant,
     path_stats: &HashMap<PathKey, PathStats>,
     scoring: &ScoringConfig,
+    maker_improve_ticks: u32,
 ) -> Option<ArbOpportunity> {
     // Collect only quotes still inside the freshness window — a stale book
     // on either leg makes the maker price we'd post (and the hedge we'd
-    // chase) fiction.
+    // chase) fiction. Also drop cross-venue outliers (a venue sitting well off
+    // the consensus mid): posting or hedging against a structurally mispriced
+    // feed is the same phantom edge the taker path screens out. Gate stands
+    // down with fewer than 3 fresh venues — see `consensus_mid`.
+    let consensus = book.consensus_mid(config.max_quote_age);
     let fresh: Vec<&QuoteLevel> = book
         .quotes
         .values()
         .filter(|level| level.quote.observed_at.elapsed() <= config.max_quote_age)
+        .filter(|level| !AggregatedBook::outlier_against(consensus, level))
         .collect();
 
     let mut best: Option<ArbOpportunity> = None;
@@ -856,6 +1020,7 @@ fn best_maker_opportunity(
                     now,
                     path_stats,
                     scoring,
+                    maker_improve_ticks,
                 ) {
                     let better = best
                         .as_ref()
@@ -982,7 +1147,8 @@ fn best_maker_nearmiss(
         .values()
         .filter(|level| {
             level.quote.observed_at.elapsed() <= config.max_quote_age
-                && leg_untradeable_reason(level, &config.symbol).is_none()
+                && leg_untradeable_reason(level, &config.symbol, frozen_after(config.max_quote_age))
+                    .is_none()
         })
         .collect();
 
@@ -1087,7 +1253,8 @@ fn best_taker_nearmiss(
         .values()
         .filter(|level| {
             level.quote.observed_at.elapsed() <= config.max_quote_age
-                && leg_untradeable_reason(level, &config.symbol).is_none()
+                && leg_untradeable_reason(level, &config.symbol, frozen_after(config.max_quote_age))
+                    .is_none()
         })
         .collect();
 
@@ -1162,11 +1329,13 @@ fn build_maker_candidate(
     now: Instant,
     path_stats: &HashMap<PathKey, PathStats>,
     scoring: &ScoringConfig,
+    maker_improve_ticks: u32,
 ) -> Option<ArbOpportunity> {
     // Reject stale (price-frozen) or off-peg legs before anything else — these
     // are the source of phantom persistent stablecoin "edges".
-    if leg_untradeable_reason(maker, &config.symbol).is_some()
-        || leg_untradeable_reason(hedge, &config.symbol).is_some()
+    let frozen = frozen_after(config.max_quote_age);
+    if leg_untradeable_reason(maker, &config.symbol, frozen).is_some()
+        || leg_untradeable_reason(hedge, &config.symbol, frozen).is_some()
     {
         return None;
     }
@@ -1179,11 +1348,33 @@ fn build_maker_candidate(
         .copied()
         .unwrap_or_default();
 
+    // Queue-priority improvement: post the resting order `maker_improve_ticks`
+    // *inside* the maker venue's own touch instead of at it (back of the FIFO
+    // queue). Clamped so it never crosses that venue's spread (post-only would
+    // reject). The improved price is then used as the maker leg's fill price
+    // below, so the net edge is re-accounted against it — an improvement that
+    // eats the edge is dropped by the normal gates.
+    let tick = tick_size(config.price_scale);
+    let improved_maker_bid = maker_improved_price(
+        maker.quote.best_bid,
+        maker.quote.best_ask,
+        Side::Buy,
+        maker_improve_ticks,
+        tick,
+    );
+    let improved_maker_ask = maker_improved_price(
+        maker.quote.best_bid,
+        maker.quote.best_ask,
+        Side::Sell,
+        maker_improve_ticks,
+        tick,
+    );
+
     // Resolve the canonical (buy_exchange, sell_exchange) framing the rest
     // of the system uses, plus the maker resting price, the per-leg fill
     // prices, the reference price for the gross-spread %, and the depth we
-    // can lean on. `maker_price` is where our post-only order rests; the
-    // hedge fills at the opposite venue's near touch.
+    // can lean on. `maker_price` is where our post-only order rests (the
+    // improved price); the hedge fills at the opposite venue's near touch.
     let (
         buy_exchange,
         sell_exchange,
@@ -1197,33 +1388,33 @@ fn build_maker_candidate(
         spread_low,
         depth,
     ) = match maker_leg {
-        // Rest a BUY on `maker` (fill ≈ maker.bid), taker-SELL on `hedge`
-        // (fill ≈ hedge.bid). We profit when hedge.bid > maker.bid.
+        // Rest a BUY on `maker` (fill ≈ improved bid), taker-SELL on `hedge`
+        // (fill ≈ hedge.bid). We profit when hedge.bid > improved bid.
         Side::Buy => (
             maker.quote.exchange.clone(),
             hedge.quote.exchange.clone(),
-            maker.quote.best_bid,
+            improved_maker_bid,
             hedge.quote.best_bid,
             maker_fee_bps,
             hedge_taker_fee_bps,
-            maker.quote.best_bid,
-            maker.quote.best_bid,
+            improved_maker_bid,
+            improved_maker_bid,
             hedge.quote.best_bid,
-            maker.quote.best_bid,
+            improved_maker_bid,
             hedge.quote.bid_size.min(maker.quote.bid_size),
         ),
-        // Rest a SELL on `maker` (fill ≈ maker.ask), taker-BUY on `hedge`
-        // (fill ≈ hedge.ask). We profit when maker.ask > hedge.ask.
+        // Rest a SELL on `maker` (fill ≈ improved ask), taker-BUY on `hedge`
+        // (fill ≈ hedge.ask). We profit when improved ask > hedge.ask.
         Side::Sell => (
             hedge.quote.exchange.clone(),
             maker.quote.exchange.clone(),
             hedge.quote.best_ask,
-            maker.quote.best_ask,
+            improved_maker_ask,
             hedge_taker_fee_bps,
             maker_fee_bps,
-            maker.quote.best_ask,
-            hedge.quote.best_ask,
-            maker.quote.best_ask,
+            improved_maker_ask,
+            improved_maker_ask,
+            improved_maker_ask,
             hedge.quote.best_ask,
             hedge.quote.ask_size.min(maker.quote.ask_size),
         ),
@@ -1330,6 +1521,44 @@ fn build_maker_candidate(
 
 fn decimal_to_i64(value: Decimal) -> i64 {
     value.round_dp(0).to_i64().unwrap_or_default()
+}
+
+/// One price tick at the given scale: `10^-scale`.
+pub(crate) fn tick_size(price_scale: u32) -> Decimal {
+    Decimal::new(1, price_scale)
+}
+
+/// Resting maker price improved `ticks` *inside* the touch for queue priority,
+/// clamped so it never crosses the venue's own spread (post-only would reject):
+/// `Buy` posts above the bid but ≤ `ask − tick`; `Sell` below the ask but ≥
+/// `bid + tick`. `ticks == 0`, a non-positive tick, or no room → the untouched
+/// touch (bid for `Buy`, ask for `Sell`).
+pub(crate) fn maker_improved_price(
+    bid: Decimal,
+    ask: Decimal,
+    leg: Side,
+    ticks: u32,
+    tick: Decimal,
+) -> Decimal {
+    if ticks == 0 || tick <= Decimal::ZERO || ask <= bid {
+        return match leg {
+            Side::Buy => bid,
+            Side::Sell => ask,
+        };
+    }
+    let delta = tick * Decimal::from(ticks);
+    match leg {
+        Side::Buy => {
+            // Stay strictly below the ask; never worse than the bid.
+            let cap = ask - tick;
+            (bid + delta).min(cap).max(bid)
+        }
+        Side::Sell => {
+            // Stay strictly above the bid; never worse than the ask.
+            let floor = bid + tick;
+            (ask - delta).max(floor).min(ask)
+        }
+    }
 }
 
 /// Split a pair symbol like `"ETH/BTC"` into `(base, quote)` = `("ETH","BTC")`.
@@ -1496,7 +1725,8 @@ fn best_triangular_nearmiss(
                 break;
             };
             if level.quote.observed_at.elapsed() > triangle.max_quote_age
-                || leg_untradeable_reason(level, &leg.symbol).is_some()
+                || leg_untradeable_reason(level, &leg.symbol, frozen_after(triangle.max_quote_age))
+                    .is_some()
             {
                 break;
             }
@@ -1572,7 +1802,8 @@ fn detect_triangular(
                 break;
             };
             if level.quote.observed_at.elapsed() > triangle.max_quote_age
-                || leg_untradeable_reason(level, &leg.symbol).is_some()
+                || leg_untradeable_reason(level, &leg.symbol, frozen_after(triangle.max_quote_age))
+                    .is_some()
             {
                 break;
             }
@@ -1621,7 +1852,9 @@ fn detect_triangular(
             key,
             LastFire {
                 at: now,
-                fire_ticks: (None, None),
+                // Triangular paths gate on the wall-clock cooldown only (above);
+                // the per-leg price-move gate is for 2-leg cross-venue paths.
+                fire_prices: (None, None),
             },
         );
         return Some(opp);
@@ -1648,6 +1881,8 @@ fn decimal_price_to_ticks(value: Decimal, price_scale: u32) -> Option<i64> {
 
 impl AggregatedBook {
     fn upsert(&mut self, exchange: ExchangeId, mut level: QuoteLevel) {
+        // The book is changing, so any cached cross-venue consensus is stale.
+        self.consensus_cache.set(None);
         // Pull out the ticks before moving `level` into the quotes map so we
         // don't have to clone the QuoteLevel just to keep the BTreeSet
         // indexes in sync — this runs on every quote tick.
@@ -1671,16 +1906,84 @@ impl AggregatedBook {
         self.asks.insert((ask_ticks, exchange));
     }
 
+    /// Top-of-book mid (in ticks) of a venue, if it quotes both sides. Used by
+    /// the cross-venue consensus / outlier checks; all venues for a symbol share
+    /// the same tick scale, so comparing mids in tick space is exact.
+    fn venue_mid(level: &QuoteLevel) -> Option<i64> {
+        if level.bid_ticks > 0 && level.ask_ticks > 0 {
+            Some((level.bid_ticks + level.ask_ticks) / 2)
+        } else {
+            None
+        }
+    }
+
+    /// Median mid (in ticks) across every fresh venue quoting both sides.
+    /// `None` when fewer than [`MIN_CONSENSUS_VENUES`] qualify — too few to
+    /// establish a consensus, so callers treat the outlier gate as disabled.
+    fn consensus_mid(&self, max_quote_age: Duration) -> Option<i64> {
+        // Memoized per tick: invalidated on every `upsert`, so the rebuild+sort
+        // below runs at most once per scan even though outlier checks call this
+        // O(n²) times. Keyed by `max_quote_age` so a different freshness window
+        // (never happens within one tick today) can't read a stale memo.
+        if let Some((age, cached)) = self.consensus_cache.get() {
+            if age == max_quote_age {
+                return cached;
+            }
+        }
+        let mids: Vec<i64> = self
+            .quotes
+            .values()
+            .filter(|level| level.quote.observed_at.elapsed() <= max_quote_age)
+            .filter_map(Self::venue_mid)
+            .collect();
+        let result = if mids.len() < MIN_CONSENSUS_VENUES {
+            None
+        } else {
+            median(mids)
+        };
+        self.consensus_cache.set(Some((max_quote_age, result)));
+        result
+    }
+
+    /// Whether `level`'s mid sits more than [`MAX_VENUE_DEVIATION_BPS`] off a
+    /// pre-computed `consensus`. `consensus = None` (too few venues) or a venue
+    /// with no usable mid is never flagged — we don't judge what we can't.
+    fn outlier_against(consensus: Option<i64>, level: &QuoteLevel) -> bool {
+        let Some(consensus) = consensus else {
+            return false;
+        };
+        if consensus <= 0 {
+            return false;
+        }
+        let Some(mid) = Self::venue_mid(level) else {
+            return false;
+        };
+        let deviation_bps = ((mid - consensus).abs() as f64 / consensus as f64) * 10_000.0;
+        deviation_bps > MAX_VENUE_DEVIATION_BPS
+    }
+
+    /// Whether `exchange`'s mid is a cross-venue outlier right now. Convenience
+    /// wrapper that computes the consensus first; callers iterating many venues
+    /// should compute the consensus once and use [`Self::outlier_against`].
+    fn is_outlier_venue(&self, exchange: &ExchangeId, max_quote_age: Duration) -> bool {
+        let consensus = self.consensus_mid(max_quote_age);
+        self.quotes
+            .get(exchange)
+            .map_or(false, |level| Self::outlier_against(consensus, level))
+    }
+
     fn best_bid_excluding(
         &self,
         exchange: &ExchangeId,
         max_quote_age: Duration,
     ) -> Option<&QuoteLevel> {
+        let consensus = self.consensus_mid(max_quote_age);
         self.bids
             .iter()
             .rev()
             .filter(|(_, candidate_exchange)| candidate_exchange != exchange)
             .filter_map(|(_, candidate_exchange)| self.quotes.get(candidate_exchange))
+            .filter(|level| !Self::outlier_against(consensus, level))
             .find(|level| level.quote.observed_at.elapsed() <= max_quote_age && level.bid_ticks > 0)
     }
 
@@ -1689,10 +1992,12 @@ impl AggregatedBook {
         exchange: &ExchangeId,
         max_quote_age: Duration,
     ) -> Option<&QuoteLevel> {
+        let consensus = self.consensus_mid(max_quote_age);
         self.asks
             .iter()
             .filter(|(_, candidate_exchange)| candidate_exchange != exchange)
             .filter_map(|(_, candidate_exchange)| self.quotes.get(candidate_exchange))
+            .filter(|level| !Self::outlier_against(consensus, level))
             .find(|level| level.quote.observed_at.elapsed() <= max_quote_age && level.ask_ticks > 0)
     }
 }
@@ -1717,6 +2022,30 @@ mod tests {
     use rust_decimal_macros::dec;
     use std::collections::HashMap;
     use std::time::{Duration, Instant};
+
+    #[test]
+    fn frozen_after_scales_and_clamps_to_window() {
+        use super::{FROZEN_AFTER_CEILING, FROZEN_AFTER_FLOOR, frozen_after};
+        // ~3× the window in the normal range...
+        assert_eq!(frozen_after(Duration::from_millis(800)), Duration::from_millis(2_400));
+        // ...clamped up to the floor for a very fast book...
+        assert_eq!(frozen_after(Duration::from_millis(100)), FROZEN_AFTER_FLOOR);
+        // ...and down to the ceiling for a slow one.
+        assert_eq!(frozen_after(Duration::from_secs(5)), FROZEN_AFTER_CEILING);
+    }
+
+    #[test]
+    fn move_bps_sums_both_legs_and_ignores_missing() {
+        use super::move_bps;
+        // 1% on the buy leg = 100 bps, 0 on the sell leg → 100.
+        let m = move_bps((Some(dec!(100)), Some(dec!(200))), (Some(dec!(101)), Some(dec!(200))));
+        assert!((m - 100.0).abs() < 1e-6, "got {m}");
+        // A missing/None leg contributes nothing (no panic, no div-by-zero).
+        assert_eq!(move_bps((None, None), (Some(dec!(100)), Some(dec!(200)))), 0.0);
+        // A sub-threshold single-tick jitter stays under the 2 bps re-fire bar.
+        let jitter = move_bps((Some(dec!(10000)), Some(dec!(9999))), (Some(dec!(10000.5)), Some(dec!(9999))));
+        assert!(jitter < super::REFIRE_MIN_MOVE_BPS, "got {jitter}");
+    }
 
     #[test]
     fn triangular_cycle_computes_gross_edge_bps() {
@@ -1846,6 +2175,107 @@ mod tests {
         assert_eq!(opportunity.buy_exchange, ExchangeId::new("sushi"));
         assert_eq!(opportunity.sell_exchange, ExchangeId::new("pancake"));
         assert!(opportunity.net_edge_bps > dec!(5));
+    }
+
+    #[test]
+    fn median_handles_odd_even_and_empty() {
+        use super::median;
+        assert_eq!(median(vec![]), None);
+        assert_eq!(median(vec![5]), Some(5));
+        assert_eq!(median(vec![3, 1, 2]), Some(2));
+        // even count averages the two middle values (floor).
+        assert_eq!(median(vec![1, 2, 3, 4]), Some(2));
+    }
+
+    fn outlier_scoring() -> ScoringConfig {
+        ScoringConfig {
+            min_success_rate: dec!(0.3),
+            min_expected_edge_bps: dec!(1),
+            miss_penalty_bps: dec!(1),
+            warmup_attempts: 3,
+            require_breakeven_edge: false,
+        }
+    }
+
+    fn outlier_aggregator(symbol: &Symbol) -> Aggregator {
+        let mut aggregator = Aggregator::new(vec![SymbolConfig {
+            symbol: symbol.clone(),
+            min_edge_bps: dec!(1),
+            max_quote_age: Duration::from_secs(1),
+            price_scale: 2,
+            trade_size: dec!(1),
+            slippage_tolerance_bps: dec!(0),
+            trade_notional_usd: None,
+            quantity_scale: 4,
+        }]);
+        aggregator.cooldown = Duration::ZERO;
+        aggregator
+    }
+
+    #[test]
+    fn outlier_venue_phantom_edge_suppressed() {
+        // Three venues. Two agree (~3499.5 mid); the third (coinex) sits ~80 bps
+        // below consensus while still re-pricing, so the price-frozen gate would
+        // never catch it. Buying its cheap ask and selling a peer's bid is a fat
+        // phantom edge — the outlier gate must suppress it.
+        let symbol = Symbol::new("WETH/USDC");
+        let mut aggregator = outlier_aggregator(&symbol);
+        let scoring = outlier_scoring();
+        let fees = HashMap::new();
+
+        for venue in ["binance", "kraken"] {
+            let _ = aggregator.on_market_event(
+                make_event(venue, &symbol, dec!(3499), dec!(3500), dec!(5)),
+                &fees,
+                &HashMap::new(),
+                &scoring,
+            );
+        }
+        // The structurally-low outlier ticks last; its phantom edge is dropped.
+        let suppressed = aggregator.on_market_event(
+            make_event("coinex", &symbol, dec!(3470), dec!(3471), dec!(5)),
+            &fees,
+            &HashMap::new(),
+            &scoring,
+        );
+        assert!(
+            suppressed.is_none(),
+            "phantom edge against an outlier venue should be suppressed, got {suppressed:?}"
+        );
+    }
+
+    #[test]
+    fn real_sub_30bps_edge_still_trades_with_three_venues() {
+        // Three venues, none an outlier (all within ~9 bps of consensus). A real
+        // ~8.6 bps edge between two of them must still trade — the gate only
+        // fences off structurally mispriced feeds, not genuine cross-venue gaps.
+        let symbol = Symbol::new("WETH/USDC");
+        let mut aggregator = outlier_aggregator(&symbol);
+        let scoring = outlier_scoring();
+        let fees = HashMap::new();
+
+        for (venue, bid, ask) in [
+            ("binance", dec!(3499), dec!(3500)),
+            ("kraken", dec!(3500), dec!(3501)),
+        ] {
+            let _ = aggregator.on_market_event(
+                make_event(venue, &symbol, bid, ask, dec!(5)),
+                &fees,
+                &HashMap::new(),
+                &scoring,
+            );
+        }
+        // pancake bids 3503 — buy binance ask 3500, sell pancake bid 3503 ≈ 8.6 bps.
+        let opportunity = aggregator
+            .on_market_event(
+                make_event("pancake", &symbol, dec!(3503), dec!(3504), dec!(5)),
+                &fees,
+                &HashMap::new(),
+                &scoring,
+            )
+            .expect("a genuine sub-30bps cross-venue edge should still trade");
+        assert_eq!(opportunity.buy_exchange, ExchangeId::new("binance"));
+        assert_eq!(opportunity.sell_exchange, ExchangeId::new("pancake"));
     }
 
     #[test]
@@ -2275,10 +2705,14 @@ mod tests {
         fees.insert(ExchangeId::new("beta"), 0);
         fees.insert(ExchangeId::new("gamma"), 0);
 
+        // Realistic spreads: every venue's mid stays within ~10 bps of the
+        // consensus so the cross-venue outlier gate (>30 bps) never bites — the
+        // point under test is purely next-best-venue selection, not bad-data
+        // exclusion. (The original 8%+ gaps now correctly read as an outlier.)
         assert!(
             aggregator
                 .on_market_event(
-                    make_event("alpha", &symbol, dec!(101), dec!(102), dec!(1)),
+                    make_event("alpha", &symbol, dec!(99.98), dec!(100.00), dec!(1)),
                     &fees,
                     &HashMap::new(),
                     &scoring,
@@ -2288,7 +2722,7 @@ mod tests {
         assert!(
             aggregator
                 .on_market_event(
-                    make_event("beta", &symbol, dec!(102), dec!(103), dec!(1)),
+                    make_event("beta", &symbol, dec!(100.00), dec!(100.02), dec!(1)),
                     &fees,
                     &HashMap::new(),
                     &scoring,
@@ -2296,9 +2730,10 @@ mod tests {
                 .is_none()
         );
 
+        // beta jumps its bid to 100.08 → buy alpha (ask 100.00), sell beta ≈ 8 bps.
         let opportunity = aggregator
             .on_market_event(
-                make_event("beta", &symbol, dec!(110), dec!(111), dec!(1)),
+                make_event("beta", &symbol, dec!(100.08), dec!(100.10), dec!(1)),
                 &fees,
                 &HashMap::new(),
                 &scoring,
@@ -2308,9 +2743,11 @@ mod tests {
         assert_eq!(opportunity.buy_exchange, ExchangeId::new("alpha"));
         assert_eq!(opportunity.sell_exchange, ExchangeId::new("beta"));
 
+        // gamma ticks with a slightly higher bid → its tick pairs against the
+        // cheapest external ask (alpha), selling on gamma.
         let opportunity = aggregator
             .on_market_event(
-                make_event("gamma", &symbol, dec!(109), dec!(110), dec!(1)),
+                make_event("gamma", &symbol, dec!(100.09), dec!(100.11), dec!(1)),
                 &fees,
                 &HashMap::new(),
                 &scoring,

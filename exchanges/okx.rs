@@ -1,6 +1,8 @@
 use crate::exchanges::http_client::{build_low_latency_client, fmt_decimal_wire, parse_level_pairs};
 use crate::exchanges::traits::*;
-use crate::exchanges::websocket_manager::connect_with_retry;
+use crate::exchanges::websocket_manager::{
+    ParsedQuote, WsKeepAlive, connect_with_retry, start_combined_json_quotes,
+};
 use async_trait::async_trait;
 use futures_util::{SinkExt, StreamExt};
 use reqwest::Client;
@@ -910,6 +912,83 @@ impl Exchange for OkxExchange {
             }
         });
         Ok(())
+    }
+
+    /// Collapse the whole symbol universe onto ONE combined socket instead of
+    /// one connection per symbol. OKX multiplexes any number of `tickers`
+    /// subscriptions on a single public WS, so we subscribe to every instId in
+    /// a single `subscribe` message. Returns `true` (handled) so the
+    /// orchestrator skips the per-symbol path; `false` only when there is
+    /// nothing to subscribe.
+    async fn start_quote_websocket_batch(
+        &self,
+        exchange_symbols: &[String],
+        signal_sender: broadcast::Sender<QuoteSignal>,
+    ) -> ExchangeResult<bool> {
+        if exchange_symbols.is_empty() {
+            return Ok(false);
+        }
+
+        // One subscribe frame carrying the whole universe:
+        // {"op":"subscribe","args":[{"channel":"tickers","instId":S}, ...]}
+        let args: Vec<Value> = exchange_symbols
+            .iter()
+            .map(|s| json!({"channel": "tickers", "instId": s}))
+            .collect();
+        let subscribe_msg = json!({"op": "subscribe", "args": args}).to_string();
+
+        let parse: Arc<dyn Fn(&str) -> Vec<ParsedQuote> + Send + Sync> = Arc::new(|text: &str| {
+            // Acks/pong carry no "data" array — return empty so the driver
+            // skips them.
+            if text == "pong" {
+                return Vec::new();
+            }
+            let Ok(json_msg) = serde_json::from_str::<Value>(text) else {
+                return Vec::new();
+            };
+            let Some(data) = json_msg.get("data").and_then(|v| v.as_array()) else {
+                return Vec::new();
+            };
+            let mut quotes = Vec::with_capacity(data.len());
+            for entry in data {
+                let Some(symbol) = entry.get("instId").and_then(|v| v.as_str()) else {
+                    continue;
+                };
+                let bid = entry["bidPx"].as_str().and_then(|v| v.parse().ok());
+                let ask = entry["askPx"].as_str().and_then(|v| v.parse().ok());
+                let bid_size = entry["bidSz"]
+                    .as_str()
+                    .and_then(|v| v.parse().ok())
+                    .unwrap_or(Decimal::ONE);
+                let ask_size = entry["askSz"]
+                    .as_str()
+                    .and_then(|v| v.parse().ok())
+                    .unwrap_or(Decimal::ONE);
+                if let (Some(bid_price), Some(ask_price)) = (bid, ask) {
+                    quotes.push(ParsedQuote {
+                        symbol: symbol.to_string(),
+                        bid_price,
+                        ask_price,
+                        bid_size,
+                        ask_size,
+                    });
+                }
+            }
+            quotes
+        });
+
+        start_combined_json_quotes(
+            self.ws_public_url().to_string(),
+            vec![subscribe_msg],
+            // OKX expects a verbatim "ping" text frame; closes idle conns at
+            // 30s, so drive a 20s ping (mirrors the single-symbol path).
+            WsKeepAlive::Text("ping".to_string()),
+            Duration::from_secs(20),
+            parse,
+            signal_sender,
+            ExchangeType::OKX,
+        );
+        Ok(true)
     }
 
     async fn stop_kline_websocket(&self, _bot_id: Uuid) -> ExchangeResult<()> {

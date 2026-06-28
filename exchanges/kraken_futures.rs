@@ -1,6 +1,8 @@
 use crate::exchanges::http_client::{build_low_latency_client, fmt_decimal_wire};
 use crate::exchanges::traits::*;
-use crate::exchanges::websocket_manager::{connect_with_retry, send_ping};
+use crate::exchanges::websocket_manager::{
+    ParsedQuote, WsKeepAlive, connect_with_retry, send_ping, start_combined_json_quotes,
+};
 use async_trait::async_trait;
 use futures_util::{SinkExt, StreamExt};
 use reqwest::Client;
@@ -654,6 +656,76 @@ impl Exchange for KrakenFuturesExchange {
         });
 
         Ok(())
+    }
+
+    /// Collapse the whole symbol universe onto ONE combined socket instead of
+    /// one connection per symbol. Returns `true` (handled) so the orchestrator
+    /// skips the per-symbol path. Kraken Futures keys everything by product id
+    /// (e.g. "PI_XBTUSD"); the symbols handed to us already *are* the venue
+    /// product ids and every ticker frame echoes `product_id`, so we route by
+    /// it directly with no translation table.
+    async fn start_quote_websocket_batch(
+        &self,
+        exchange_symbols: &[String],
+        signal_sender: broadcast::Sender<QuoteSignal>,
+    ) -> ExchangeResult<bool> {
+        if exchange_symbols.is_empty() {
+            return Ok(false);
+        }
+        let ws_url = "wss://futures.kraken.com/ws/v1".to_string();
+        // One subscribe carrying the whole universe.
+        let subscribe = json!({
+            "event": "subscribe",
+            "feed": "ticker",
+            "product_ids": exchange_symbols,
+        })
+        .to_string();
+
+        let parse = std::sync::Arc::new(|text: &str| -> Vec<ParsedQuote> {
+            let json: Value = match serde_json::from_str(text) {
+                Ok(value) => value,
+                Err(_) => return Vec::new(),
+            };
+            // Ignore subscription acks / heartbeats / the info banner and any
+            // feed we didn't ask for (e.g. an unsolicited "ticker_lite").
+            if json.get("feed").and_then(Value::as_str) != Some("ticker") {
+                return Vec::new();
+            }
+            // Snapshot/info frames without a product_id are skipped.
+            let symbol = match json.get("product_id").and_then(Value::as_str) {
+                Some(p) => p.to_string(),
+                None => return Vec::new(),
+            };
+            // Kraken Futures sends these as JSON numbers, not strings.
+            let to_dec = |key: &str| -> Option<Decimal> {
+                json.get(key)
+                    .and_then(Value::as_f64)
+                    .and_then(Decimal::from_f64_retain)
+            };
+            // Require a usable book top; sizes default to ZERO when absent.
+            let (bid_price, ask_price) = match (to_dec("bid"), to_dec("ask")) {
+                (Some(bid), Some(ask)) => (bid, ask),
+                _ => return Vec::new(),
+            };
+            vec![ParsedQuote {
+                symbol,
+                bid_price,
+                ask_price,
+                bid_size: to_dec("bid_size").unwrap_or(Decimal::ZERO),
+                ask_size: to_dec("ask_size").unwrap_or(Decimal::ZERO),
+            }]
+        });
+
+        start_combined_json_quotes(
+            ws_url,
+            vec![subscribe],
+            WsKeepAlive::Frame,
+            std::time::Duration::from_secs(20),
+            parse,
+            signal_sender,
+            ExchangeType::KrakenFutures,
+        );
+        Ok(true)
     }
 
     async fn stop_kline_websocket(&self, _bot_id: Uuid) -> ExchangeResult<()> {

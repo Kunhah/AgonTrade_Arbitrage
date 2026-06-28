@@ -642,6 +642,78 @@ impl Exchange for CoinbaseExchange {
         Ok(())
     }
 
+    /// Collapse the whole symbol universe onto ONE combined Coinbase socket
+    /// instead of a connection per symbol. The Coinbase `ticker` channel
+    /// accepts every product id in a single subscribe message and tags each
+    /// update with its `product_id` (the venue-native symbol passed in), so we
+    /// route purely on that field — no translation. Returns `true` (handled)
+    /// so the orchestrator skips the per-symbol path.
+    async fn start_quote_websocket_batch(
+        &self,
+        exchange_symbols: &[String],
+        signal_sender: broadcast::Sender<QuoteSignal>,
+    ) -> ExchangeResult<bool> {
+        if exchange_symbols.is_empty() {
+            return Ok(false);
+        }
+
+        // One subscribe message carrying the entire universe on the `ticker`
+        // channel — identical shape to the single-symbol path, just a wider
+        // `product_ids` array.
+        let subscribe_msg = json!({
+            "type": "subscribe",
+            "product_ids": exchange_symbols,
+            "channels": ["ticker"],
+        })
+        .to_string();
+
+        // Parse each text frame: keep only `ticker` events, route by
+        // `product_id`, and emit best bid/ask. Coinbase's `ticker` feed does
+        // not carry per-side top-of-book sizes, only `last_size` (the trade
+        // size). Report ZERO sizes so the downstream depth-cap treats them as
+        // "unknown" rather than trusting a misleading last-trade quantity.
+        let parse = std::sync::Arc::new(|text: &str| -> Vec<ParsedQuote> {
+            let json: Value = match serde_json::from_str(text) {
+                Ok(value) => value,
+                Err(_) => return Vec::new(),
+            };
+            if json["type"].as_str() != Some("ticker") {
+                return Vec::new();
+            }
+            let symbol = match json["product_id"].as_str() {
+                Some(value) => value.to_string(),
+                None => return Vec::new(),
+            };
+            let bid_price = json["best_bid"]
+                .as_str()
+                .and_then(|value| value.parse().ok());
+            let ask_price = json["best_ask"]
+                .as_str()
+                .and_then(|value| value.parse().ok());
+            match (bid_price, ask_price) {
+                (Some(bid_price), Some(ask_price)) => vec![ParsedQuote {
+                    symbol,
+                    bid_price,
+                    ask_price,
+                    bid_size: Decimal::ZERO,
+                    ask_size: Decimal::ZERO,
+                }],
+                _ => Vec::new(),
+            }
+        });
+
+        start_combined_json_quotes(
+            "wss://ws-feed.exchange.coinbase.com".to_string(),
+            vec![subscribe_msg],
+            WsKeepAlive::Frame,
+            std::time::Duration::from_secs(30),
+            parse,
+            signal_sender,
+            ExchangeType::Coinbase,
+        );
+        Ok(true)
+    }
+
     async fn stop_kline_websocket(
         &self,
         bot_id: Uuid,

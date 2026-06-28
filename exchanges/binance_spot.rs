@@ -1,5 +1,6 @@
 use crate::exchanges::http_client::{
-    build_low_latency_client, fmt_decimal_wire, parse_binance_filters, parse_level_pairs,
+    build_low_latency_client, fmt_decimal_wire, parse_binance_filters, parse_book_ticker_array,
+    parse_level_pairs,
 };
 use crate::exchanges::traits::*;
 use crate::exchanges::websocket_manager::*;
@@ -377,6 +378,23 @@ impl Exchange for BinanceSpotExchange {
             volume: Decimal::ZERO,
             timestamp: chrono::Utc::now(),
         })
+    }
+
+    fn supports_batch_quotes(&self) -> bool {
+        true
+    }
+
+    async fn get_market_data_batch(
+        &self,
+        _symbols: &[String],
+    ) -> ExchangeResult<HashMap<String, MarketData>> {
+        // Called with no `symbol` param, bookTicker returns the *entire* book
+        // for every spot symbol in one request — one REST call replaces N
+        // per-symbol calls. We ignore `_symbols` and let the caller pick out
+        // the ones it tracks from the returned map.
+        let url = format!("{}/api/v3/ticker/bookTicker", self.base_url);
+        let response: Value = self.client.get(&url).send().await?.json().await?;
+        Ok(parse_book_ticker_array(&response))
     }
 
     async fn get_order_book(&self, symbol: &str, depth: u32) -> ExchangeResult<OrderBookData> {
@@ -814,6 +832,26 @@ impl Exchange for BinanceSpotExchange {
         });
 
         Ok(())
+    }
+
+    /// Collapse the whole symbol universe onto a few combined sockets instead of
+    /// one connection per symbol. Returns `true` (handled) so the orchestrator
+    /// skips the per-symbol path.
+    async fn start_quote_websocket_batch(
+        &self,
+        exchange_symbols: &[String],
+        signal_sender: broadcast::Sender<QuoteSignal>,
+    ) -> ExchangeResult<bool> {
+        if exchange_symbols.is_empty() {
+            return Ok(false);
+        }
+        start_binance_combined_book_ticker(
+            "wss://stream.binance.com:9443",
+            exchange_symbols,
+            ExchangeType::BinanceSpot,
+            signal_sender,
+        );
+        Ok(true)
     }
 
     async fn stop_kline_websocket(

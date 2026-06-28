@@ -160,6 +160,22 @@ pub struct ProfileExecutionRequest {
     /// edge it was posted against is only valid while both books hold.
     #[serde(default = "default_maker_ttl_ms")]
     pub maker_resting_ttl_ms: u64,
+    /// Ticks to post a resting maker order inside the touch for queue priority.
+    /// Default 1; 0 rests at the touch.
+    #[serde(default = "default_maker_improve_ticks")]
+    pub maker_improve_ticks: u32,
+    /// Bps the resting-order edge re-check tolerates going negative before
+    /// counting the edge as gone. Default 0.5.
+    #[serde(default = "default_maker_edge_exit_buffer_bps")]
+    pub maker_edge_exit_buffer_bps: Decimal,
+    /// Consecutive "edge gone" polls required before cancelling a resting
+    /// order. Default 2; 1 cancels on the first gone poll.
+    #[serde(default = "default_maker_edge_exit_grace_polls")]
+    pub maker_edge_exit_grace_polls: u32,
+    /// Ticks the maker touch must move past our resting price before the order
+    /// is repriced (order-chasing). Default 2; 0 posts once.
+    #[serde(default = "default_maker_reprice_ticks")]
+    pub maker_reprice_ticks: u32,
     /// Hold-on-failed-sell strategy. Default **true** — a missed sell parks
     /// the bought inventory for the resell loop to exit later (bounded by
     /// `max_hold_secs` / `hold_stop_loss_bps` / `max_held_positions`) instead
@@ -251,6 +267,22 @@ fn default_hold_stop_loss_bps() -> Decimal {
 
 fn default_maker_ttl_ms() -> u64 {
     1500
+}
+
+fn default_maker_improve_ticks() -> u32 {
+    1
+}
+
+fn default_maker_edge_exit_buffer_bps() -> Decimal {
+    rust_decimal_macros::dec!(0.5)
+}
+
+fn default_maker_edge_exit_grace_polls() -> u32 {
+    2
+}
+
+fn default_maker_reprice_ticks() -> u32 {
+    2
 }
 
 fn default_true() -> bool {
@@ -556,6 +588,10 @@ impl StoredArbitrageProfile {
                 max_concurrent_executions: execution.max_concurrent_executions,
                 execution_style: execution.execution_style,
                 maker_resting_ttl_ms: execution.maker_resting_ttl_ms,
+                maker_improve_ticks: execution.maker_improve_ticks,
+                maker_edge_exit_buffer_bps: execution.maker_edge_exit_buffer_bps,
+                maker_edge_exit_grace_polls: execution.maker_edge_exit_grace_polls,
+                maker_reprice_ticks: execution.maker_reprice_ticks,
                 hold_on_failed_sell: execution.hold_on_failed_sell,
                 auto_resell_held_breakeven: execution.auto_resell_held_breakeven,
                 breakeven_safety_bps: execution.breakeven_safety_bps,
@@ -623,8 +659,43 @@ pub fn exchange_type_name(exchange_type: &ExchangeType) -> &'static str {
     }
 }
 
+/// Normalize a broker/exchange identifier to the canonical `ExchangeType`
+/// variant name.
+///
+/// Exchange accounts are read from the shared EpochalQuant Vault
+/// (`public.credential_vault`), where the trading bot stores its broker as a
+/// **snake_case slug** (`binance_spot`, `okx`, `gmx_v2`, …). The arbitrage
+/// engine, however, keys off the canonical **PascalCase** `ExchangeType` names
+/// (`BinanceSpot`, `OKX`, `GmxV2`). Without normalization, a credential the user
+/// connects through the standard Vault flow would list here but fail to parse —
+/// so this maps every known Vault slug (and the canonical name itself) onto the
+/// `ExchangeType` variant, falling back to the input unchanged when unknown
+/// (e.g. Bitget, which the arbitrage engine doesn't support).
+pub fn canonical_exchange_type(raw: &str) -> String {
+    let key = raw.trim().to_ascii_lowercase().replace(['-', ' '], "_");
+    let canonical = match key.as_str() {
+        "binancespot" | "binance_spot" | "binance" => "BinanceSpot",
+        "binancefutures" | "binance_futures" => "BinanceFutures",
+        "bybit" => "Bybit",
+        "coinbase" | "coinbase_pro" | "coinbase_advanced" => "Coinbase",
+        "mexc" => "MEXC",
+        "okx" => "OKX",
+        "kraken" | "kraken_spot" => "Kraken",
+        "krakenfutures" | "kraken_futures" => "KrakenFutures",
+        "kucoin" => "KuCoin",
+        "coinex" => "CoinEx",
+        "coinw" => "CoinW",
+        "pancakeswap" => "PancakeSwap",
+        "sushiswap" => "SushiSwap",
+        "onchain" | "on_chain" => "OnChain",
+        "gmxv2" | "gmx_v2" | "gmx" => "GmxV2",
+        _ => return raw.to_string(),
+    };
+    canonical.to_string()
+}
+
 pub fn parse_exchange_type(value: &str) -> Result<ExchangeType> {
-    match value {
+    match canonical_exchange_type(value).as_str() {
         "BinanceSpot" => Ok(ExchangeType::BinanceSpot),
         "BinanceFutures" => Ok(ExchangeType::BinanceFutures),
         "Bybit" => Ok(ExchangeType::Bybit),

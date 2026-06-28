@@ -1,7 +1,9 @@
+use crate::exchanges::traits::MarketData;
 use crate::venue_filters::{SymbolFilters, step_to_scale};
 use reqwest::Client;
 use rust_decimal::Decimal;
 use serde_json::Value;
+use std::collections::HashMap;
 use std::sync::OnceLock;
 use std::time::Duration;
 
@@ -103,6 +105,54 @@ pub fn parse_level_pairs(node: &Value) -> Vec<(Decimal, Decimal)> {
         .unwrap_or_default()
 }
 
+/// Parse a Binance bookTicker *array* (the response to
+/// `/api/v3/ticker/bookTicker` or `/fapi/v1/ticker/bookTicker` with no
+/// `symbol` param) into a `symbol → MarketData` map. Each entry is shaped
+/// `{"symbol":"BTCUSDT","bidPrice":"…","askPrice":"…","bidQty":"…","askQty":"…"}`;
+/// bookTicker has no `price` field so we synthesize one from the bid/ask
+/// midpoint, matching the per-symbol `get_market_data` path.
+///
+/// Entries with a missing/unparseable/non-positive bid or ask are skipped
+/// (one bad row can't blind the whole batch). If `node` is *not* an array —
+/// e.g. Binance returned an error envelope `{"code":-1003,"msg":"…"}` — this
+/// returns an empty map, which the caller treats as a failed tick and backs
+/// off.
+pub fn parse_book_ticker_array(node: &Value) -> HashMap<String, MarketData> {
+    let read = |entry: &Value, key: &str| -> Option<Decimal> {
+        entry
+            .get(key)
+            .and_then(Value::as_str)
+            .and_then(|s| s.parse::<Decimal>().ok())
+    };
+    let now = chrono::Utc::now();
+    node.as_array()
+        .map(|entries| {
+            entries
+                .iter()
+                .filter_map(|entry| {
+                    let symbol = entry.get("symbol").and_then(Value::as_str)?.to_string();
+                    let bid_price = read(entry, "bidPrice")?;
+                    let ask_price = read(entry, "askPrice")?;
+                    if bid_price <= Decimal::ZERO || ask_price <= Decimal::ZERO {
+                        return None;
+                    }
+                    Some((
+                        symbol.clone(),
+                        MarketData {
+                            symbol,
+                            price: (bid_price + ask_price) / Decimal::from(2u32),
+                            bid_price,
+                            ask_price,
+                            volume: Decimal::ZERO,
+                            timestamp: now,
+                        },
+                    ))
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
 /// Process-wide shared HTTP client. Returning a clone (cheap — `Client`
 /// holds an `Arc` internally) lets every exchange + every profile share a
 /// single connection pool keyed by host. Previously each call built its
@@ -116,9 +166,20 @@ pub fn build_low_latency_client() -> Client {
             // Timeouts are tuned for arbitrage: a stalled exchange should fail the
             // call quickly so the scheduler can move on instead of holding the cycle.
             // 500 ms / 2 s is comfortably above p99 for healthy CEX REST endpoints.
+            //
+            // Latency-reduction knobs (all shave round-trips off the hot path):
+            //   * `tcp_nodelay` — no Nagle buffering; small order payloads ship
+            //     immediately.
+            //   * `tcp_keepalive` — keep idle sockets alive at the TCP layer so a
+            //     warm connection survives quiet spells between ticks instead of
+            //     being torn down and re-handshaked.
+            //   * `pool_idle_timeout` > the latency monitor's sweep cadence, so
+            //     the periodic probe keeps a hot TLS socket pooled to every host
+            //     the trading path dials (probe and trade share this pool).
             Client::builder()
                 .tcp_nodelay(true)
-                .pool_max_idle_per_host(8)
+                .tcp_keepalive(Duration::from_secs(30))
+                .pool_max_idle_per_host(12)
                 .pool_idle_timeout(Duration::from_secs(90))
                 .connect_timeout(Duration::from_millis(500))
                 .timeout(Duration::from_secs(2))
@@ -126,4 +187,38 @@ pub fn build_low_latency_client() -> Client {
                 .expect("failed to build reqwest client")
         })
         .clone()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn book_ticker_array_parses_and_skips_bad_rows() {
+        let payload = json!([
+            {"symbol": "BTCUSDT", "bidPrice": "60000.0", "askPrice": "60001.0", "bidQty": "1", "askQty": "2"},
+            // non-positive bid → skipped
+            {"symbol": "BADUSDT", "bidPrice": "0", "askPrice": "10"},
+            // unparseable ask → skipped
+            {"symbol": "JUNKUSDT", "bidPrice": "1", "askPrice": "n/a"},
+            // missing symbol → skipped
+            {"bidPrice": "1", "askPrice": "2"},
+        ]);
+        let map = parse_book_ticker_array(&payload);
+        assert_eq!(map.len(), 1);
+        let btc = map.get("BTCUSDT").expect("BTCUSDT present");
+        assert_eq!(btc.bid_price, "60000.0".parse::<Decimal>().unwrap());
+        assert_eq!(btc.ask_price, "60001.0".parse::<Decimal>().unwrap());
+        // price synthesized from the midpoint
+        assert_eq!(btc.price, "60000.5".parse::<Decimal>().unwrap());
+    }
+
+    #[test]
+    fn book_ticker_error_envelope_yields_empty_map() {
+        // Binance returns a JSON *object* (not an array) on an error such as
+        // -1003 "too many requests" — the caller treats empty as a failed tick.
+        let envelope = json!({"code": -1003, "msg": "Way too many requests"});
+        assert!(parse_book_ticker_array(&envelope).is_empty());
+    }
 }

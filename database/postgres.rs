@@ -533,27 +533,100 @@ impl PgClient {
         Ok(())
     }
 
+    /// List the caller's exchange accounts. These are the user's EpochalQuant
+    /// **Vault** credentials (`public.credential_vault`) — the SAME accounts the
+    /// trading bot uses — so a key added once in the platform works for both the
+    /// bot and arbitrage. Each Vault secret is decrypted under the shared tenant
+    /// KMS and re-wrapped under the arbitrage's local key (see
+    /// [`Self::vault_row_to_account`]), keeping every downstream consumer's
+    /// `StoredExchangeAccount` + `.decrypt()` contract unchanged. A credential
+    /// that fails to decrypt is skipped (logged) rather than blanking the list.
     pub async fn list_exchange_accounts(
         &self,
         user_id: &str,
     ) -> Result<Vec<StoredExchangeAccount>> {
+        let user_uuid = Uuid::parse_str(user_id).context("user id is not a valid UUID")?;
         let rows = sqlx::query(
             r#"
-            SELECT account_id, user_id, label, exchange_type,
+            SELECT credential_id, broker, label,
                    api_key_encrypted, secret_key_encrypted, passphrase_encrypted,
-                   is_testnet, onchain, metadata,
-                   created_at, updated_at
-            FROM exchange_accounts
-            WHERE user_id = $1
+                   (EXTRACT(EPOCH FROM created_at) * 1000)::bigint AS created_at_ms,
+                   (EXTRACT(EPOCH FROM updated_at) * 1000)::bigint AS updated_at_ms
+            FROM public.credential_vault
+            WHERE user_id = $1 AND is_active = TRUE
             ORDER BY created_at DESC
             "#,
         )
-        .bind(user_id)
+        .bind(user_uuid)
         .fetch_all(&self.pool)
         .await
-        .context("failed to list exchange_accounts")?;
+        .context("failed to list EpochalQuant Vault accounts")?;
 
-        rows.into_iter().map(row_to_exchange_account).collect()
+        let mut out = Vec::with_capacity(rows.len());
+        for row in &rows {
+            match self.vault_row_to_account(user_uuid, user_id, row).await {
+                Ok(account) => out.push(account),
+                Err(error) => {
+                    debug!(%user_id, ?error, "skipping undecryptable Vault credential");
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    /// Build a `StoredExchangeAccount` view over one `public.credential_vault`
+    /// row. The Vault secret is decrypted under the shared tenant KMS
+    /// ([`crate::security::vault_crypto`]) and immediately RE-encrypted under the
+    /// arbitrage's local `MASTER_ENCRYPTION_KEY`, so the rest of the service goes
+    /// on using the same `StoredExchangeAccount` + sync `.decrypt()` it always
+    /// has. Nothing is persisted — the Vault remains the single source of truth,
+    /// and a key rotation in the Vault takes effect on the next read.
+    async fn vault_row_to_account(
+        &self,
+        user_uuid: Uuid,
+        user_id: &str,
+        row: &sqlx::postgres::PgRow,
+    ) -> Result<StoredExchangeAccount> {
+        use crate::security::vault_crypto::vault_decrypt_user;
+
+        let credential_id: Uuid = row.try_get("credential_id")?;
+        let broker: String = row.try_get("broker")?;
+        let label: String = row.try_get("label")?;
+        let api_enc: String = row.try_get("api_key_encrypted")?;
+        let sec_enc: String = row.try_get("secret_key_encrypted")?;
+        let pass_enc: Option<String> = row.try_get("passphrase_encrypted")?;
+        let created_at_ms: i64 = row.try_get("created_at_ms")?;
+        let updated_at_ms: i64 = row.try_get("updated_at_ms")?;
+
+        let master = std::env::var("MASTER_ENCRYPTION_KEY")
+            .context("MASTER_ENCRYPTION_KEY is required to use EpochalQuant Vault accounts")?;
+        let api_plain = vault_decrypt_user(&self.pool, user_uuid, &api_enc).await?;
+        let sec_plain = vault_decrypt_user(&self.pool, user_uuid, &sec_enc).await?;
+        let pass_plain = match &pass_enc {
+            Some(p) => Some(vault_decrypt_user(&self.pool, user_uuid, p).await?),
+            None => None,
+        };
+
+        Ok(StoredExchangeAccount {
+            account_id: credential_id,
+            user_id: user_id.to_string(),
+            label,
+            // The Vault stores the trading bot's snake_case slug; normalize it to
+            // the canonical `ExchangeType` name so the arbitrage engine can parse
+            // and use credentials connected through the standard Vault flow.
+            exchange_type: crate::user_profiles::canonical_exchange_type(&broker),
+            api_key_encrypted: crate::security::crypto::encrypt_api_key(&api_plain, &master)?,
+            secret_key_encrypted: crate::security::crypto::encrypt_api_key(&sec_plain, &master)?,
+            passphrase_encrypted: match pass_plain {
+                Some(p) => Some(crate::security::crypto::encrypt_api_key(&p, &master)?),
+                None => None,
+            },
+            is_testnet: false,
+            onchain_json: None,
+            metadata_json: "{}".to_string(),
+            created_at_ms,
+            updated_at_ms,
+        })
     }
 
     /// Names of profiles that reference this account in their `exchanges`
@@ -634,28 +707,35 @@ impl PgClient {
         Ok(result.rows_affected() > 0)
     }
 
+    /// Fetch one of the caller's EpochalQuant Vault accounts by id
+    /// (the Vault `credential_id`). Same source + on-read decrypt/re-wrap as
+    /// [`Self::list_exchange_accounts`].
     pub async fn get_exchange_account(
         &self,
         user_id: &str,
         account_id: Uuid,
     ) -> Result<Option<StoredExchangeAccount>> {
+        let user_uuid = Uuid::parse_str(user_id).context("user id is not a valid UUID")?;
         let row = sqlx::query(
             r#"
-            SELECT account_id, user_id, label, exchange_type,
+            SELECT credential_id, broker, label,
                    api_key_encrypted, secret_key_encrypted, passphrase_encrypted,
-                   is_testnet, onchain, metadata,
-                   created_at, updated_at
-            FROM exchange_accounts
-            WHERE user_id = $1 AND account_id = $2
+                   (EXTRACT(EPOCH FROM created_at) * 1000)::bigint AS created_at_ms,
+                   (EXTRACT(EPOCH FROM updated_at) * 1000)::bigint AS updated_at_ms
+            FROM public.credential_vault
+            WHERE user_id = $1 AND credential_id = $2 AND is_active = TRUE
             "#,
         )
-        .bind(user_id)
+        .bind(user_uuid)
         .bind(account_id)
         .fetch_optional(&self.pool)
         .await
-        .context("failed to fetch exchange_account")?;
+        .context("failed to fetch EpochalQuant Vault account")?;
 
-        row.map(row_to_exchange_account).transpose()
+        match row {
+            Some(row) => Ok(Some(self.vault_row_to_account(user_uuid, user_id, &row).await?)),
+            None => Ok(None),
+        }
     }
 
     pub async fn upsert_arbitrage_profile(&self, profile: &StoredArbitrageProfile) -> Result<()> {
@@ -1050,9 +1130,14 @@ impl PgClient {
             sql.push_str(&format!(" AND trade_id < ${idx}"));
             idx += 1;
         }
-        sql.push_str(&format!(
-            " ORDER BY recorded_at DESC, trade_id DESC LIMIT ${idx}"
-        ));
+        // ORDER BY must match the keyset cursor column (`trade_id`). `recorded_at`
+        // is now()/transaction-time, which is NOT monotonic with the BIGSERIAL
+        // `trade_id` when a busy bot inserts executions concurrently — so ordering
+        // by recorded_at while paging with `trade_id < $cursor` lets boundary rows
+        // re-appear on the next page (duplicates) and skips others, inflating the
+        // P&L the frontend sums. Since trade_id is insert-order ≈ time-order, this
+        // keeps the displayed order while making the keyset walk gap/dup-free.
+        sql.push_str(&format!(" ORDER BY trade_id DESC LIMIT ${idx}"));
 
         let mut q = sqlx::query(&sql).bind(user_id);
         if let Some(profile_id) = filter.profile_id {
@@ -1383,9 +1468,12 @@ impl PgClient {
             sql.push_str(&format!(" AND conversion_id < ${idx}"));
             idx += 1;
         }
-        sql.push_str(&format!(
-            " ORDER BY recorded_at DESC, conversion_id DESC LIMIT ${idx}"
-        ));
+        // ORDER BY must match the keyset cursor column (`conversion_id`). See
+        // `list_trades`: ordering by recorded_at (now()/transaction-time, not
+        // monotonic with the BIGSERIAL id under concurrent inserts) while paging
+        // with `conversion_id < $cursor` re-returns/skips boundary rows. Ordering
+        // by conversion_id keeps insert ≈ time order and makes the walk dup-free.
+        sql.push_str(&format!(" ORDER BY conversion_id DESC LIMIT ${idx}"));
 
         let mut q = sqlx::query(&sql).bind(user_id);
         if let Some(account_id) = filter.account_id {
@@ -1410,6 +1498,10 @@ impl PgClient {
     }
 }
 
+// Legacy mapper for the old per-service `exchange_accounts` table. Accounts now
+// come from the EpochalQuant Vault (see `list_exchange_accounts`); kept for the
+// unrouted legacy mutation handlers.
+#[allow(dead_code)]
 fn row_to_exchange_account(row: sqlx::postgres::PgRow) -> Result<StoredExchangeAccount> {
     // `onchain` is TEXT (an encrypted blob), not JSONB — see migration 0006.
     let onchain: Option<String> = row.try_get("onchain")?;

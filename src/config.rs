@@ -21,10 +21,14 @@ pub fn is_stable_pair(symbol: &str) -> bool {
     const STABLES: &[&str] = &[
         "USDT", "USDC", "FDUSD", "TUSD", "DAI", "USDP", "USDD", "PYUSD", "USDE", "GUSD", "BUSD",
     ];
-    let upper = symbol.to_uppercase();
-    let mut parts = upper.split('/');
+    // Case-insensitive compare without allocating: this runs on the per-tick
+    // hot path (via `leg_untradeable_reason`), so `to_uppercase()`'s heap
+    // allocation is wasteful. Tickers are ASCII, so `eq_ignore_ascii_case` is
+    // an exact substitute for the old uppercase-then-`contains`.
+    let is_stable = |asset: &str| STABLES.iter().any(|s| asset.eq_ignore_ascii_case(s));
+    let mut parts = symbol.split('/');
     match (parts.next(), parts.next()) {
-        (Some(base), Some(quote)) => STABLES.contains(&base) && STABLES.contains(&quote),
+        (Some(base), Some(quote)) => is_stable(base) && is_stable(quote),
         _ => false,
     }
 }
@@ -402,6 +406,29 @@ pub struct ExecutionConfig {
     /// `Maker` mode. Keep this short for stablecoins — the cross-venue edge
     /// it was posted against is only valid while both books hold still.
     pub maker_resting_ttl_ms: u64,
+    /// Ticks to post a resting maker order *inside* the touch (higher bid /
+    /// lower ask) to win queue priority instead of resting at the back of the
+    /// FIFO queue. Capped so it never crosses the maker venue's own spread
+    /// (post-only would reject). The net edge is re-accounted against the
+    /// improved price, so an improvement that eats the edge is dropped by the
+    /// normal gates. `0` = rest exactly at the touch (old behaviour). Default 1.
+    pub maker_improve_ticks: u32,
+    /// Bps the resting-order edge re-check tolerates dipping negative before it
+    /// counts the cross-venue edge as "gone". Every maker opportunity is
+    /// marginal by construction, so a raw check cancels on the first adverse
+    /// tick before any flow can hit the order. Default 0.5. `0` = raw check.
+    pub maker_edge_exit_buffer_bps: Decimal,
+    /// Consecutive polls the edge must read "gone" before the resting order is
+    /// cancelled — a single recovering tick resets the streak. Default 2.
+    /// `1` = cancel on the first gone poll (old behaviour).
+    pub maker_edge_exit_grace_polls: u32,
+    /// While a maker order rests, if the maker venue's own touch moves at least
+    /// this many ticks past our resting price (and the edge still clears at the
+    /// fresh price), cancel the remainder and repost at the new touch — i.e.
+    /// chase the book so volatile pairs actually fill. Bounded by
+    /// `maker_resting_ttl_ms` and a hard repost cap. `0` = post once (old
+    /// behaviour). Default 2.
+    pub maker_reprice_ticks: u32,
     /// When the sell leg is rejected after the buy filled, the default
     /// behaviour is to immediately hedge on the buy venue at a worse
     /// price (capping the loss but realizing it). When this is `true`,
@@ -540,6 +567,10 @@ impl BotConfig {
                 max_concurrent_executions: 16,
                 execution_style: ExecutionStyle::Taker,
                 maker_resting_ttl_ms: 3000,
+                maker_improve_ticks: 1,
+                maker_edge_exit_buffer_bps: dec!(0.5),
+                maker_edge_exit_grace_polls: 2,
+                maker_reprice_ticks: 2,
                 hold_on_failed_sell: true,
                 auto_resell_held_breakeven: true,
                 breakeven_safety_bps: dec!(3),
@@ -625,6 +656,10 @@ impl BotConfig {
                 max_concurrent_executions: 16,
                 execution_style: ExecutionStyle::Taker,
                 maker_resting_ttl_ms: 3000,
+                maker_improve_ticks: 1,
+                maker_edge_exit_buffer_bps: dec!(0.5),
+                maker_edge_exit_grace_polls: 2,
+                maker_reprice_ticks: 2,
                 hold_on_failed_sell: true,
                 auto_resell_held_breakeven: true,
                 breakeven_safety_bps: dec!(3),
@@ -795,6 +830,10 @@ impl BotConfig {
                 // Keep resting orders short-lived: the cross-venue edge they
                 // were posted against is only valid while both books hold.
                 maker_resting_ttl_ms: 1500,
+                maker_improve_ticks: 1,
+                maker_edge_exit_buffer_bps: dec!(0.5),
+                maker_edge_exit_grace_polls: 2,
+                maker_reprice_ticks: 2,
                 // A maker-buy whose taker-sell hedge misses leaves a long;
                 // hold it and let the breakeven resell loop flatten it rather
                 // than dumping at a loss. (Maker-sell hedge misses can't be
@@ -906,6 +945,10 @@ impl BotConfig {
                 // the maker-only knobs below are inert.
                 execution_style: ExecutionStyle::Taker,
                 maker_resting_ttl_ms: 1500,
+                maker_improve_ticks: 1,
+                maker_edge_exit_buffer_bps: dec!(0.5),
+                maker_edge_exit_grace_polls: 2,
+                maker_reprice_ticks: 2,
                 // Critical for volatile assets: never park a half-filled leg.
                 // A missed hedge aborts instead of holding directional risk.
                 hold_on_failed_sell: true,
@@ -1007,6 +1050,10 @@ impl BotConfig {
                 max_concurrent_executions: 16,
                 execution_style: ExecutionStyle::Taker,
                 maker_resting_ttl_ms: 1500,
+                maker_improve_ticks: 1,
+                maker_edge_exit_buffer_bps: dec!(0.5),
+                maker_edge_exit_grace_polls: 2,
+                maker_reprice_ticks: 2,
                 // Alts: never park a half-filled leg — abort the hedge instead
                 // of holding directional risk on a thin book.
                 hold_on_failed_sell: true,
@@ -1153,6 +1200,10 @@ impl BotConfig {
                 // posted against is only valid while both books hold. Alts move,
                 // so keep this tight.
                 maker_resting_ttl_ms: 2000,
+                maker_improve_ticks: 1,
+                maker_edge_exit_buffer_bps: dec!(0.5),
+                maker_edge_exit_grace_polls: 2,
+                maker_reprice_ticks: 2,
                 // A maker-buy whose taker-sell hedge misses leaves a long; hold
                 // it and let the breakeven resell loop flatten it rather than
                 // dumping at a loss.
@@ -1434,6 +1485,10 @@ impl BotConfig {
                 max_concurrent_executions,
                 execution_style: ExecutionStyle::Taker,
                 maker_resting_ttl_ms: 3000,
+                maker_improve_ticks: 1,
+                maker_edge_exit_buffer_bps: dec!(0.5),
+                maker_edge_exit_grace_polls: 2,
+                maker_reprice_ticks: 2,
                 hold_on_failed_sell: true,
                 auto_resell_held_breakeven: true,
                 breakeven_safety_bps: dec!(3),
@@ -1593,6 +1648,14 @@ impl BotConfig {
             .ok()
             .and_then(|v| v.parse::<Decimal>().ok())
             .unwrap_or(dec!(0.03));
+        // USD price of the chain's native gas token (ETH on Arbitrum) so the
+        // gas oracle can convert a live `eth_gasPrice × gas_limit` into USD and
+        // replace the static `gas_cost_usd` estimate on the edge gate. `0` lets
+        // the oracle fall back to its per-chain default.
+        let native_token_usd = env::var("ARB_NATIVE_TOKEN_USD")
+            .ok()
+            .and_then(|v| v.parse::<Decimal>().ok())
+            .unwrap_or(dec!(0));
         // Reads don't sign; a valid-format throwaway key is enough for paper.
         let wallet_private_key = env::var("ARB_WALLET_PRIVATE_KEY").unwrap_or_else(|_| {
             "0x0101010101010101010101010101010101010101010101010101010101010101".to_string()
@@ -1608,7 +1671,7 @@ impl BotConfig {
         let onchain = |pool_kind: PoolKind| OnChainConfig {
             chain_id: 42161,
             rpc_url: rpc_url.clone(),
-            wallet_private_key: wallet_private_key.clone(),
+            wallet_private_key: Some(wallet_private_key.clone()),
             // Unused for Curve/V3 reads; kept non-empty for construction.
             router_address: curve_pool.clone(),
             beneficiary: String::new(),
@@ -1623,6 +1686,7 @@ impl BotConfig {
             },
             pool_kind,
             gas_cost_usd,
+            native_token_usd,
         };
 
         let dex_venue = |id: &str, pool_kind: PoolKind| ExchangeVenueConfig {
@@ -1701,6 +1765,10 @@ impl BotConfig {
                 // CEX↔DEX is taker/taker (take the CEX book, swap on the DEX).
                 execution_style: ExecutionStyle::Taker,
                 maker_resting_ttl_ms: 1500,
+                maker_improve_ticks: 1,
+                maker_edge_exit_buffer_bps: dec!(0.5),
+                maker_edge_exit_grace_polls: 2,
+                maker_reprice_ticks: 2,
                 hold_on_failed_sell: true,
                 auto_resell_held_breakeven: true,
                 breakeven_safety_bps: dec!(3),
@@ -1779,7 +1847,7 @@ impl BotConfig {
             Ok(OnChainConfig {
                 chain_id,
                 rpc_url: rpc_url.clone(),
-                wallet_private_key: wallet_private_key.clone(),
+                wallet_private_key: Some(wallet_private_key.clone()),
                 router_address,
                 beneficiary: beneficiary.clone(),
                 supported_pairs: vec![format!("{}/{}", token_a.symbol, token_b.symbol)],
@@ -1792,6 +1860,7 @@ impl BotConfig {
                 // model gas; preserve that.
                 pool_kind: PoolKind::UniV2Router,
                 gas_cost_usd: dec!(0),
+                native_token_usd: dec!(0),
             })
         };
 
@@ -1858,6 +1927,10 @@ impl BotConfig {
                 max_concurrent_executions: 2,
                 execution_style: ExecutionStyle::Taker,
                 maker_resting_ttl_ms: 3000,
+                maker_improve_ticks: 1,
+                maker_edge_exit_buffer_bps: dec!(0.5),
+                maker_edge_exit_grace_polls: 2,
+                maker_reprice_ticks: 2,
                 hold_on_failed_sell: true,
                 auto_resell_held_breakeven: true,
                 breakeven_safety_bps: dec!(3),

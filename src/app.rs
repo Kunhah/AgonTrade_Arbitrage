@@ -4,6 +4,7 @@ use crate::config::{BotConfig, BotOwner, SymbolConfig};
 use crate::database::models::{OpportunityRecord, TradeRecord};
 use crate::database::{PgClient, RedisStateClient};
 use crate::domain::{ArbOpportunity, ExchangeId, ExecutionFeedback, ExecutionStatus, MarketEvent, Symbol};
+use crate::exchanges::{ArbExecutorConfig, AtomicArbExecutor};
 use crate::venue::Venue;
 use crate::venue_filters::{SymbolFilters, VenueFilterMap, effective_filters_for};
 use crate::execution::ExecutionEngine;
@@ -144,7 +145,7 @@ async fn run_inner(
     log_live_mode_decision(&live_mode);
 
     let risk = Arc::new(RiskController::new(config.risk.clone()));
-    let execution = Arc::new(ExecutionEngine::new(
+    let mut engine = ExecutionEngine::new(
         exchanges.clone(),
         config.execution.max_concurrent_executions,
         Arc::clone(&risk),
@@ -157,18 +158,41 @@ async fn run_inner(
         config.execution.max_hold_secs,
         config.execution.hold_stop_loss_bps,
         config.execution.maker_resting_ttl_ms,
-    ));
+        config.execution.maker_improve_ticks,
+        config.execution.maker_edge_exit_buffer_bps,
+        config.execution.maker_edge_exit_grace_polls,
+        config.execution.maker_reprice_ticks,
+    );
+    // Opt-in non-custodial atomic on-chain executor (ARB_ATOMIC_EXECUTOR). When
+    // present, DEX-vs-DEX opportunities on whitelisted routers run as one atomic
+    // tx against the deployed ArbitrageExecutor instead of two custodial legs.
+    if let Some(atomic) = load_atomic_arb_executor() {
+        engine = engine.with_atomic_arb(Arc::new(atomic));
+    }
+    let execution = Arc::new(engine);
     let execution_task = tokio::spawn(Arc::clone(&execution).run(opp_rx, feedback_tx));
 
     let mut strategy =
         Aggregator::with_effective_filters(config.symbols.clone(), effective_filters)
             .with_maker_config(config.execution.execution_style, build_maker_fee_map(&exchanges))
+            .with_maker_improve_ticks(config.execution.maker_improve_ticks)
             .with_gas_costs(build_gas_cost_map(&config.exchange_venues))
             .with_triangles(
                 config.execution.execution_style,
                 config.execution.triangles.clone(),
             );
     let mut scorer = OpportunityScorer::new(config.scoring.clone());
+
+    // Live gas oracle: keeps the aggregator's per-venue gas charge in step with
+    // the real `eth_gasPrice` so a congestion spike can't slip a gas-losing
+    // CEX↔DEX arb through the edge gate. Shares the gas-cost map seeded above;
+    // a no-op task for pure-CEX profiles or venues without a native-token price.
+    let gas_oracle_task = crate::gas_oracle::spawn_gas_oracle(
+        build_onchain_venue_list(&config.exchange_venues),
+        strategy.gas_costs_handle(),
+        shutdown_rx.clone(),
+        crate::gas_oracle::DEFAULT_GAS_REFRESH_INTERVAL,
+    );
 
     snapshot_initial_balances(&sinks, &config.owner, &exchanges).await;
     if let (Some(redis), Some(owner)) = (&sinks.redis, &config.owner) {
@@ -258,6 +282,7 @@ async fn run_inner(
     drop(opp_tx);
     execution_task.await?;
     reconcile_task.abort();
+    gas_oracle_task.abort();
     held_task.abort();
     funding_task.abort();
     // Final survival snapshot on shutdown so the run's verdict is in the log.
@@ -379,6 +404,34 @@ fn shadow_enabled() -> bool {
             )
         })
         .unwrap_or(false)
+}
+
+/// Parse the optional `ARB_ATOMIC_EXECUTOR` env var into an
+/// [`AtomicArbExecutor`]. Unset → `None` (the atomic path stays off). Set but
+/// invalid → logged and `None` (the bot keeps running on the normal path rather
+/// than failing to start over a misconfigured optional feature).
+fn load_atomic_arb_executor() -> Option<AtomicArbExecutor> {
+    let raw = std::env::var("ARB_ATOMIC_EXECUTOR").ok()?;
+    if raw.trim().is_empty() {
+        return None;
+    }
+    let config: ArbExecutorConfig = match serde_json::from_str(&raw) {
+        Ok(config) => config,
+        Err(error) => {
+            error!(?error, "ARB_ATOMIC_EXECUTOR is set but not valid JSON; atomic on-chain path disabled");
+            return None;
+        }
+    };
+    match AtomicArbExecutor::from_config(config) {
+        Ok(executor) => {
+            info!("atomic on-chain executor (non-custodial ArbitrageExecutor) enabled");
+            Some(executor)
+        }
+        Err(error) => {
+            error!(?error, "ARB_ATOMIC_EXECUTOR failed to initialize; atomic on-chain path disabled");
+            None
+        }
+    }
 }
 
 /// Build the full set of venues for a config (real adapters + mocks),
@@ -554,6 +607,24 @@ fn build_gas_cost_map(
                 .onchain
                 .as_ref()
                 .map(|onchain| (venue.id.clone(), onchain.gas_cost_usd))
+        })
+        .collect()
+}
+
+/// The on-chain venues' `(id, OnChainConfig)` pairs, for the live gas oracle.
+/// Mirrors [`build_gas_cost_map`] but hands the oracle the full config (RPC,
+/// gas limit, native-token price) it needs to fetch and price live gas.
+fn build_onchain_venue_list(
+    venues: &[crate::config::ExchangeVenueConfig],
+) -> Vec<(ExchangeId, crate::exchanges::OnChainConfig)> {
+    venues
+        .iter()
+        .filter_map(|venue| {
+            venue
+                .exchange
+                .onchain
+                .as_ref()
+                .map(|onchain| (venue.id.clone(), onchain.clone()))
         })
         .collect()
 }

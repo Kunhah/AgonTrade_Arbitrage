@@ -1,3 +1,4 @@
+pub mod arb_executor;
 pub mod binance_futures;
 pub mod binance_spot;
 pub mod bybit;
@@ -31,6 +32,7 @@ pub use kraken_futures::KrakenFuturesExchange as KrakenFutures;
 pub use kucoin::KuCoinExchange as KuCoin;
 pub use mexc::MexcExchange as MEXC;
 pub use okx::OkxExchange as OKX;
+pub use arb_executor::{ArbExecutorConfig, AtomicArbExecutor};
 pub use onchain::{MevProtection, OnChainConfig, OnChainToken, PoolKind};
 pub use pancakeswap::PancakeSwapExchange as PancakeSwap;
 pub use sushiswap::SushiSwapExchange as SushiSwap;

@@ -4,7 +4,9 @@ use crate::exchanges::traits::{
     OrderResponse, OrderSide, OrderStatus, OrderType, Position, QuoteSignal, TimeInForce,
     WebSocketSignal,
 };
-use crate::exchanges::websocket_manager::connect_with_retry;
+use crate::exchanges::websocket_manager::{
+    ParsedQuote, WsKeepAlive, connect_with_retry, start_combined_json_quotes,
+};
 use async_trait::async_trait;
 use base64::{Engine as _, engine::general_purpose};
 use futures_util::{SinkExt, StreamExt};
@@ -698,6 +700,106 @@ impl Exchange for KuCoinExchange {
         });
 
         Ok(())
+    }
+
+    /// Collapse the whole symbol universe onto ONE combined socket instead of one
+    /// connection per symbol. KuCoin multiplexes by subscribing a separate ticker
+    /// topic per symbol on the single bullet-token connection. Returns `true`
+    /// (handled) so the orchestrator skips the per-symbol path.
+    async fn start_quote_websocket_batch(
+        &self,
+        exchange_symbols: &[String],
+        signal_sender: broadcast::Sender<QuoteSignal>,
+    ) -> ExchangeResult<bool> {
+        if exchange_symbols.is_empty() {
+            return Ok(false);
+        }
+
+        // Fetch the bullet token once up front (same logic as the single-symbol
+        // path). The driver reuses this ws_url across reconnects, which is fine.
+        let (endpoint, token, ping_interval) = self.fetch_ws_token().await?;
+        let connect_id = Uuid::new_v4().to_string();
+        let ws_url = format!("{endpoint}?token={token}&connectId={connect_id}");
+
+        // One subscribe message per symbol: a distinct ticker topic each, with a
+        // unique id per message.
+        let subscribe_msgs: Vec<String> = exchange_symbols
+            .iter()
+            .enumerate()
+            .map(|(idx, symbol)| {
+                json!({
+                    "id": format!("{connect_id}-{idx}"),
+                    "type": "subscribe",
+                    "topic": format!("/market/ticker:{symbol}"),
+                    "privateChannel": false,
+                    "response": true
+                })
+                .to_string()
+            })
+            .collect();
+
+        // KuCoin keep-alive: a JSON ping text frame at the server-advised
+        // interval (fall back to ~18s if unavailable).
+        let ping_payload =
+            json!({"id": chrono::Utc::now().timestamp_millis().to_string(), "type": "ping"})
+                .to_string();
+        let ping_interval = if ping_interval == 0 {
+            Duration::from_millis(18_000)
+        } else {
+            Duration::from_millis(ping_interval.saturating_sub(500))
+        };
+
+        // Route each push by stripping the "/market/ticker:" prefix off the
+        // echoed topic to recover the symbol. Ignore welcome/ack/pong frames.
+        let parse = std::sync::Arc::new(|text: &str| -> Vec<ParsedQuote> {
+            let Ok(json_msg) = serde_json::from_str::<Value>(text) else {
+                return Vec::new();
+            };
+            if json_msg.get("type").and_then(|v| v.as_str()) != Some("message") {
+                return Vec::new();
+            }
+            let Some(topic) = json_msg.get("topic").and_then(|v| v.as_str()) else {
+                return Vec::new();
+            };
+            let Some(symbol) = topic.strip_prefix("/market/ticker:") else {
+                return Vec::new();
+            };
+            let Some(data) = json_msg.get("data") else {
+                return Vec::new();
+            };
+            let best_bid: Option<Decimal> = data["bestBid"].as_str().and_then(|v| v.parse().ok());
+            let best_ask: Option<Decimal> = data["bestAsk"].as_str().and_then(|v| v.parse().ok());
+            let best_bid_size = data["bestBidSize"]
+                .as_str()
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(Decimal::ONE);
+            let best_ask_size = data["bestAskSize"]
+                .as_str()
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(Decimal::ONE);
+            if let (Some(bid_price), Some(ask_price)) = (best_bid, best_ask) {
+                vec![ParsedQuote {
+                    symbol: symbol.to_string(),
+                    bid_price,
+                    ask_price,
+                    bid_size: best_bid_size,
+                    ask_size: best_ask_size,
+                }]
+            } else {
+                Vec::new()
+            }
+        });
+
+        start_combined_json_quotes(
+            ws_url,
+            subscribe_msgs,
+            WsKeepAlive::Text(ping_payload),
+            ping_interval,
+            parse,
+            signal_sender,
+            ExchangeType::KuCoin,
+        );
+        Ok(true)
     }
 
     async fn stop_kline_websocket(&self, bot_id: Uuid) -> ExchangeResult<()> {

@@ -1,6 +1,6 @@
 use crate::exchanges::http_client::{build_low_latency_client, fmt_decimal_wire};
 use crate::exchanges::traits::*;
-use crate::exchanges::websocket_manager::connect_with_retry;
+use crate::exchanges::websocket_manager::{connect_with_retry, jittered_backoff};
 use async_trait::async_trait;
 use futures_util::{SinkExt, StreamExt};
 use reqwest::Client;
@@ -828,6 +828,125 @@ impl Exchange for MexcExchange {
         });
 
         Ok(())
+    }
+
+    /// Combined-stream quote feed: instead of one socket per symbol, open a
+    /// SMALL set of connections each carrying up to 25 `bookTicker`
+    /// subscriptions. MEXC caps a single connection at ~30 subscriptions, so
+    /// 25-per-socket stays comfortably under the limit while collapsing the
+    /// whole symbol universe onto a handful of sockets.
+    ///
+    /// This is the MEXC analogue of `start_binance_combined_book_ticker`, but
+    /// MEXC pushes BINARY protobuf frames (`PushDataV3ApiWrapper`) rather than
+    /// JSON, so it's a direct implementation: each binary frame is decoded with
+    /// the local `pb::decode_push`, routed by the wrapper's own `symbol` field
+    /// (already venue-native — matches the symbols passed in), and republished
+    /// as a `QuoteSignal`. Subscribe + keep-alive are still plain JSON.
+    async fn start_quote_websocket_batch(
+        &self,
+        exchange_symbols: &[String],
+        signal_sender: broadcast::Sender<QuoteSignal>,
+    ) -> ExchangeResult<bool> {
+        if exchange_symbols.is_empty() {
+            return Ok(false);
+        }
+
+        const SUBS_PER_SOCKET: usize = 25;
+        let ws_url = "wss://wbs-api.mexc.com/ws".to_string();
+
+        for chunk in exchange_symbols.chunks(SUBS_PER_SOCKET) {
+            let channels: Vec<String> = chunk
+                .iter()
+                .map(|s| format!("spot@public.bookTicker.v3.api.pb@{}", s))
+                .collect();
+            let sender = signal_sender.clone();
+            let ws_url = ws_url.clone();
+
+            tokio::spawn(async move {
+                let mut attempt: u32 = 0;
+                loop {
+                    if sender.receiver_count() == 0 {
+                        return;
+                    }
+                    match connect_with_retry(&ws_url).await {
+                        Ok((ws_stream, _)) => {
+                            attempt = 0;
+                            let (mut write, mut read) = ws_stream.split();
+
+                            // One subscribe listing every bookTicker channel in this chunk.
+                            let sub = json!({"method": "SUBSCRIPTION", "params": channels.clone()});
+                            if write
+                                .send(Message::Text(sub.to_string().into()))
+                                .await
+                                .is_err()
+                            {
+                                tokio::time::sleep(jittered_backoff(attempt)).await;
+                                attempt = attempt.saturating_add(1);
+                                continue;
+                            }
+
+                            let mut ping_timer = tokio::time::interval(Duration::from_secs(25));
+                            ping_timer.tick().await;
+
+                            loop {
+                                tokio::select! {
+                                    _ = ping_timer.tick() => {
+                                        let ping = json!({"method": "PING"});
+                                        if write.send(Message::Text(ping.to_string().into())).await.is_err() {
+                                            break;
+                                        }
+                                    }
+                                    msg = read.next() => {
+                                        match msg {
+                                            Some(Ok(Message::Binary(bytes))) => {
+                                                let Some(push) = pb::decode_push(&bytes) else { continue };
+                                                let Some(bt) = push.book_ticker else { continue };
+                                                // The wrapper carries the venue-native symbol; route by it.
+                                                let Some(symbol) = push.symbol else { continue };
+                                                let parse_dec = |s: &str| Decimal::from_str(s).ok();
+                                                let (Some(bid_price), Some(ask_price)) =
+                                                    (parse_dec(&bt.bid_price), parse_dec(&bt.ask_price))
+                                                else {
+                                                    continue;
+                                                };
+                                                let bid_size = parse_dec(&bt.bid_qty).unwrap_or(Decimal::ONE);
+                                                let ask_size = parse_dec(&bt.ask_qty).unwrap_or(Decimal::ONE);
+                                                let signal = QuoteSignal {
+                                                    symbol,
+                                                    bid_price,
+                                                    ask_price,
+                                                    bid_size,
+                                                    ask_size,
+                                                    timestamp: chrono::Utc::now(),
+                                                    exchange_type: ExchangeType::MEXC,
+                                                };
+                                                if sender.send(signal).is_err() {
+                                                    return;
+                                                }
+                                            }
+                                            Some(Ok(Message::Text(_))) => {
+                                                // Subscribe ack / pong arrive as JSON text — ignore.
+                                            }
+                                            Some(Ok(Message::Ping(payload))) => {
+                                                let _ = write.send(Message::Pong(payload)).await;
+                                            }
+                                            Some(Ok(Message::Close(_))) | Some(Err(_)) | None => break,
+                                            _ => {}
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        Err(_) => {
+                            tokio::time::sleep(jittered_backoff(attempt)).await;
+                            attempt = attempt.saturating_add(1);
+                        }
+                    }
+                }
+            });
+        }
+
+        Ok(true)
     }
 
     async fn stop_kline_websocket(&self, _bot_id: Uuid) -> ExchangeResult<()> {

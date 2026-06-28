@@ -68,12 +68,24 @@ pub async fn run_from_env() -> Result<()> {
         });
     }
 
+    // Exchange/RPC latency monitor — probes public CEX endpoints + blockchain
+    // RPCs from this replica's vantage point so the dashboard can show which
+    // venues are fastest to reach. Read-only (no trading), so it runs on every
+    // replica unless explicitly disabled.
+    let latency = crate::latency::LatencyMonitor::from_env();
+    if crate::latency::LatencyMonitor::is_disabled() {
+        tracing::info!("latency monitor disabled (ARB_LATENCY_DISABLED)");
+    } else {
+        latency.clone().spawn();
+    }
+
     let state = ApiState {
         pg,
         redis,
         auth,
         rate_limiter: RateLimiter::new(),
         manager,
+        latency,
     };
 
     serve(state, &bind_addr).await

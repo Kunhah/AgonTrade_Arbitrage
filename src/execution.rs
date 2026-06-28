@@ -2,6 +2,7 @@ use crate::domain::{
     ArbOpportunity, ExchangeId, ExecutionFeedback, ExecutionPlan, ExecutionReport, ExecutionStatus,
     OrderAck, OrderLifecycle, OrderRequest, PathKey, Side, Symbol, TradeDetails,
 };
+use crate::exchanges::AtomicArbExecutor;
 use crate::venue::Venue;
 use crate::risk::{LiveModeDecision, Reservation, RiskController, RiskRejection};
 use anyhow::{Result, anyhow};
@@ -101,7 +102,25 @@ pub struct ExecutionEngine {
     /// path cancels it and abandons the opportunity (ms). Only consulted by
     /// `execute_maker`.
     maker_resting_ttl_ms: u64,
+    /// Ticks the maker leg is improved inside the touch when reposting during a
+    /// reprice, so a chased order keeps the same queue-priority lean as the
+    /// initial post (see `ExecutionConfig::maker_improve_ticks`).
+    maker_improve_ticks: u32,
+    /// Bps the resting-order edge re-check tolerates dipping negative before it
+    /// counts the cross-venue edge as gone (hysteresis buffer).
+    maker_edge_exit_buffer_bps: Decimal,
+    /// Consecutive "edge gone" polls required before cancelling a resting order.
+    maker_edge_exit_grace_polls: u32,
+    /// Ticks the maker venue's touch must move past our resting price before we
+    /// cancel + repost (order-chasing). 0 = post once.
+    maker_reprice_ticks: u32,
     held_positions: Arc<std::sync::Mutex<Vec<HeldPosition>>>,
+    /// Optional non-custodial atomic on-chain executor. When set (via
+    /// `with_atomic_arb`), an opportunity whose *both* legs are whitelisted DEX
+    /// routers runs as one atomic `ArbitrageExecutor.executeArbitrage` tx
+    /// instead of two custodial legs; everything else falls through unchanged.
+    /// Only ever fires in live mode (paper/testnet uses the shadow path).
+    atomic_arb: Option<Arc<AtomicArbExecutor>>,
 }
 
 impl ExecutionEngine {
@@ -118,6 +137,10 @@ impl ExecutionEngine {
         max_hold_secs: u64,
         hold_stop_loss_bps: Decimal,
         maker_resting_ttl_ms: u64,
+        maker_improve_ticks: u32,
+        maker_edge_exit_buffer_bps: Decimal,
+        maker_edge_exit_grace_polls: u32,
+        maker_reprice_ticks: u32,
     ) -> Self {
         let exchanges = exchanges
             .into_iter()
@@ -137,7 +160,97 @@ impl ExecutionEngine {
             max_hold_secs,
             hold_stop_loss_bps,
             maker_resting_ttl_ms,
+            maker_improve_ticks,
+            maker_edge_exit_buffer_bps,
+            maker_edge_exit_grace_polls,
+            maker_reprice_ticks,
             held_positions: Arc::new(std::sync::Mutex::new(Vec::new())),
+            atomic_arb: None,
+        }
+    }
+
+    /// Wire a non-custodial atomic on-chain executor. Opportunities whose both
+    /// legs are whitelisted DEX routers will then execute as a single atomic tx;
+    /// all other opportunities are unaffected. Builder so it's purely additive.
+    pub fn with_atomic_arb(mut self, executor: Arc<AtomicArbExecutor>) -> Self {
+        self.atomic_arb = Some(executor);
+        self
+    }
+
+    /// Non-custodial atomic on-chain branch. Returns `Some(outcome)` when the
+    /// opportunity was handled atomically (submitted, confirmed, or skipped on
+    /// revert), or `None` when it should fall through to the normal path —
+    /// either no atomic executor is wired, we're not in live mode, or this
+    /// opportunity can't be expressed as a whitelisted V2/V3 cycle.
+    async fn execute_atomic_onchain(
+        &self,
+        opportunity: &ArbOpportunity,
+    ) -> Result<Option<ExecuteOutcome>> {
+        let Some(atomic) = &self.atomic_arb else {
+            return Ok(None);
+        };
+        // Only submit a REAL tx in live mode. In paper/testnet the on-chain
+        // venues are shadow-wrapped and the normal path simulates the fill;
+        // taking the atomic path there would fire a real tx, so fall through.
+        if !matches!(self.live_mode, LiveModeDecision::LiveAllowed) {
+            return Ok(None);
+        }
+        let Some(trade) = atomic.build_trade(opportunity) else {
+            return Ok(None);
+        };
+        info!(
+            symbol = %opportunity.symbol,
+            buy_exchange = %opportunity.buy_exchange,
+            sell_exchange = %opportunity.sell_exchange,
+            amount_in = trade.amount_in_units,
+            min_profit = trade.min_profit_units,
+            "executing non-custodial atomic on-chain arbitrage"
+        );
+        match atomic.submit(&trade).await {
+            Ok(tx_hash) => {
+                info!(symbol = %opportunity.symbol, tx = %tx_hash, "atomic arbitrage confirmed");
+                // One atomic tx realized both legs. The contract guaranteed the
+                // user received principal + at least `minProfit`, so report the
+                // detected edge as realized (the on-chain floor is ≥ half of it).
+                let buy = OrderAck {
+                    exchange: opportunity.buy_exchange.clone(),
+                    symbol: opportunity.symbol.clone(),
+                    side: Side::Buy,
+                    quantity: opportunity.quantity,
+                    executed_price: opportunity.buy_price,
+                };
+                let sell = OrderAck {
+                    exchange: opportunity.sell_exchange.clone(),
+                    symbol: opportunity.symbol.clone(),
+                    side: Side::Sell,
+                    quantity: opportunity.quantity,
+                    executed_price: opportunity.sell_price,
+                };
+                let realized_edge_bps =
+                    opportunity.net_edge_bps - opportunity.buy_fee_bps - opportunity.sell_fee_bps;
+                Ok(Some(ExecuteOutcome::Report(ExecutionReport {
+                    opportunity: opportunity.clone(),
+                    buy,
+                    sell,
+                    realized_edge_bps,
+                    status: ExecutionStatus::Success,
+                    failure_reason: None,
+                })))
+            }
+            Err(error) => {
+                // A revert means the cycle wasn't profitable on-chain: the user
+                // kept their funds and the operator only burned gas. Surface as a
+                // clean skip (no fill, no loss) rather than a failure.
+                warn!(
+                    symbol = %opportunity.symbol,
+                    ?error,
+                    "atomic arbitrage did not execute (revert/timeout); user funds untouched"
+                );
+                Ok(Some(ExecuteOutcome::Skipped {
+                    opportunity: opportunity.clone(),
+                    reason: format!("atomic on-chain execution did not fill: {error}"),
+                }))
+            }
         }
     }
 
@@ -717,6 +830,16 @@ impl ExecutionEngine {
             return Ok(ExecuteOutcome::Stale);
         }
 
+        // Non-custodial atomic on-chain path: when an atomic executor is wired
+        // and BOTH legs are whitelisted DEX routers, run the whole buy→sell
+        // cycle as one `executeArbitrage` tx (user pre-approved + authorized;
+        // the operator only pays gas). Anything it can't build — non-DEX legs,
+        // Curve legs, paper/testnet mode — returns None and falls through to the
+        // existing custodial/CEX path unchanged.
+        if let Some(outcome) = self.execute_atomic_onchain(&opportunity).await? {
+            return Ok(outcome);
+        }
+
         let buy_exchange = self
             .exchanges
             .get(&opportunity.buy_exchange)
@@ -1026,132 +1149,231 @@ impl ExecutionEngine {
             .ok_or_else(|| anyhow!("missing hedge exchange adapter: {hedge_id}"))?
             .clone();
 
-        // Post the resting post-only order. A rejection here means the price
-        // would cross (no longer passive) or a filter failed — no position
-        // opened, so it's a clean skip, not a failure.
-        let resting = match maker_exchange
-            .place_resting_order(OrderRequest {
-                symbol: opportunity.symbol.clone(),
-                side: maker_leg,
-                quantity: opportunity.quantity,
-                limit_price: maker_price,
-            })
-            .await
-        {
-            Ok(ack) => ack,
-            Err(error) => {
-                return Ok(ExecuteOutcome::Skipped {
-                    opportunity,
-                    reason: format!("maker order not posted (post-only rejected): {error}"),
-                });
-            }
-        };
-
-        // Poll until filled / edge gone / TTL. `filled_qty` and
-        // `avg_fill_price` accumulate across polls so a partial fill that the
-        // venue later closes is still hedged.
+        // Post the resting post-only order and, while it rests, *chase the
+        // book*: if the maker venue's own touch runs `maker_reprice_ticks` past
+        // our resting price (and the edge still clears at the improved fresh
+        // price), cancel the remainder and repost. Fills are accumulated across
+        // every (re)posted sub-order so the final hedge sizes off the
+        // notional-weighted average and partial fills survive a reprice.
         let ttl = Duration::from_millis(self.maker_resting_ttl_ms);
         let started = std::time::Instant::now();
         let mut ticker = tokio::time::interval(Duration::from_millis(200));
         ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-        let mut filled_qty = Decimal::ZERO;
-        let mut avg_fill_price = maker_price;
+        let tick = crate::aggregator::tick_size(opportunity.price_scale);
         // Combined cost (maker entry + taker hedge) the hedge price must still
         // beat for the round trip to stay above breakeven. We abandon the
-        // resting order as soon as the hedge touch can no longer clear THIS,
-        // not merely when the raw gap hits zero — otherwise an unfilled order
-        // could still fill into a positive-but-sub-fee gap and lose money.
+        // resting order as soon as the hedge touch can no longer clear THIS
+        // (within the hysteresis buffer), not merely when the raw gap hits zero.
         let total_fee_factor =
             (opportunity.buy_fee_bps + opportunity.sell_fee_bps) / dec!(10000);
+        let edge_buffer = self.maker_edge_exit_buffer_bps / dec!(10000);
+        let grace = self.maker_edge_exit_grace_polls.max(1);
 
-        loop {
-            ticker.tick().await;
-            match maker_exchange
-                .poll_order(&opportunity.symbol, &resting.order_id)
+        // Cumulative fills across the original post + every repost.
+        let mut filled_qty = Decimal::ZERO;
+        let mut cum_notional = Decimal::ZERO;
+        let mut current_price = maker_price;
+        let mut reposts = 0u32;
+        // Hard cap so a pathological chase can't loop unbounded within the TTL.
+        const MAX_REPOSTS: u32 = 32;
+
+        'chase: loop {
+            let remaining = opportunity.quantity - filled_qty;
+            if remaining <= Decimal::ZERO {
+                break 'chase;
+            }
+
+            // A rejection on the very first post (no inventory yet) is a clean
+            // skip; on a repost (we already hold inventory) just stop chasing
+            // and hedge what filled.
+            let resting = match maker_exchange
+                .place_resting_order(OrderRequest {
+                    symbol: opportunity.symbol.clone(),
+                    side: maker_leg,
+                    quantity: remaining,
+                    limit_price: current_price,
+                })
                 .await
             {
-                Ok(state) => {
-                    if state.filled_quantity > filled_qty {
-                        filled_qty = state.filled_quantity;
-                        if state.avg_price > Decimal::ZERO {
-                            avg_fill_price = state.avg_price;
+                Ok(ack) => ack,
+                Err(error) => {
+                    if filled_qty > Decimal::ZERO {
+                        break 'chase;
+                    }
+                    return Ok(ExecuteOutcome::Skipped {
+                        opportunity,
+                        reason: format!("maker order not posted (post-only rejected): {error}"),
+                    });
+                }
+            };
+
+            // Per-sub-order fill tracking + the edge-gone hysteresis streak.
+            let mut order_filled = Decimal::ZERO;
+            let mut order_avg = current_price;
+            let mut edge_gone_streak = 0u32;
+            // How this sub-order's poll loop ended: "reprice" (chase to
+            // `next_price`), "skip" (edge gone, nothing filled anywhere), or
+            // "stop" (filled/closed/TTL/edge-gone-with-inventory → fold + exit).
+            let mut action = "stop";
+            let mut next_price = current_price;
+
+            loop {
+                ticker.tick().await;
+                match maker_exchange
+                    .poll_order(&opportunity.symbol, &resting.order_id)
+                    .await
+                {
+                    Ok(state) => {
+                        if state.filled_quantity > order_filled {
+                            order_filled = state.filled_quantity;
+                            if state.avg_price > Decimal::ZERO {
+                                order_avg = state.avg_price;
+                            }
+                        }
+                        match state.lifecycle {
+                            // Fully filled or venue-removed — fold and exit.
+                            OrderLifecycle::Filled | OrderLifecycle::Closed => {
+                                action = "stop";
+                                break;
+                            }
+                            OrderLifecycle::Open => {}
                         }
                     }
-                    match state.lifecycle {
-                        // Fully filled, or the venue removed it (canceled /
-                        // expired) — either way stop polling and hedge what
-                        // filled (possibly zero).
-                        OrderLifecycle::Filled | OrderLifecycle::Closed => break,
-                        OrderLifecycle::Open => {}
+                    Err(error) => {
+                        warn!(
+                            symbol = %opportunity.symbol,
+                            venue = %maker_id,
+                            order_id = %resting.order_id,
+                            ?error,
+                            "maker order poll failed; cancelling and reconciling"
+                        );
+                        action = "stop";
+                        break;
                     }
                 }
-                Err(error) => {
-                    // Can't read the order's state; don't gamble on a silent
-                    // fill — cancel and stop, then reconcile the final count
-                    // below.
-                    warn!(
-                        symbol = %opportunity.symbol,
-                        venue = %maker_id,
-                        order_id = %resting.order_id,
-                        ?error,
-                        "maker order poll failed; cancelling and reconciling"
-                    );
+
+                // One snapshot of the hedge touch per poll, shared by the edge
+                // re-check and the reprice decision below. Both run in the same
+                // iteration with no intervening await that reaches the reprice
+                // path, so a single read avoids a redundant lock+clone and keeps
+                // the two decisions reading the same hedge price.
+                let hedge_quote = hedge_exchange.latest_quote(&opportunity.symbol);
+
+                // Edge re-check with hysteresis: tolerate a small bps buffer
+                // (every maker edge is marginal by construction) and require the
+                // edge to read gone for `grace` consecutive polls — a recovering
+                // tick resets the streak — before abandoning.
+                if let Some(fresh) = &hedge_quote {
+                    let edge_gone = match maker_leg {
+                        Side::Buy => {
+                            fresh.best_bid
+                                < order_avg
+                                    * (Decimal::ONE + total_fee_factor)
+                                    * (Decimal::ONE - edge_buffer)
+                        }
+                        Side::Sell => {
+                            fresh.best_ask
+                                > order_avg
+                                    * (Decimal::ONE - total_fee_factor)
+                                    * (Decimal::ONE + edge_buffer)
+                        }
+                    };
+                    if edge_gone {
+                        edge_gone_streak += 1;
+                    } else {
+                        edge_gone_streak = 0;
+                    }
+                    if edge_gone_streak >= grace {
+                        // Nothing filled on this order *or* any prior one → a
+                        // clean skip; otherwise fold and flatten what we hold.
+                        action = if filled_qty <= Decimal::ZERO && order_filled <= Decimal::ZERO {
+                            "skip"
+                        } else {
+                            "stop"
+                        };
+                        break;
+                    }
+                }
+
+                // Order-chase: if the maker venue's own touch has run
+                // `maker_reprice_ticks` past our resting price and the edge still
+                // clears at the improved fresh price, repost there.
+                if self.maker_reprice_ticks > 0 && reposts < MAX_REPOSTS {
+                    if let (Some(maker_fresh), Some(hedge_fresh)) = (
+                        maker_exchange.latest_quote(&opportunity.symbol),
+                        hedge_quote.as_ref(),
+                    ) {
+                        let hedge_ref = match maker_leg {
+                            Side::Buy => hedge_fresh.best_bid,
+                            Side::Sell => hedge_fresh.best_ask,
+                        };
+                        if let Some(target) = maker_reprice_target(
+                            maker_leg,
+                            current_price,
+                            maker_fresh.best_bid,
+                            maker_fresh.best_ask,
+                            hedge_ref,
+                            total_fee_factor,
+                            self.maker_reprice_ticks,
+                            self.maker_improve_ticks,
+                            tick,
+                        ) {
+                            next_price = target;
+                            action = "reprice";
+                            break;
+                        }
+                    }
+                }
+
+                if started.elapsed() >= ttl {
+                    action = "stop";
                     break;
                 }
             }
 
-            // Edge re-check: if the hedge venue's touch has moved so that
-            // hedging at our maker fill no longer clears, stop waiting. If
-            // nothing has filled yet we can cleanly skip; if something has,
-            // fall through to flatten it.
-            if let Some(fresh) = hedge_exchange.latest_quote(&opportunity.symbol) {
-                let edge_gone = match maker_leg {
-                    // Hedge-sell must still clear our fill price *plus both
-                    // fees*, not merely exceed it.
-                    Side::Buy => {
-                        fresh.best_bid < avg_fill_price * (Decimal::ONE + total_fee_factor)
-                    }
-                    // Hedge-buy must still come in *under* our fill proceeds
-                    // net of both fees.
-                    Side::Sell => {
-                        fresh.best_ask > avg_fill_price * (Decimal::ONE - total_fee_factor)
-                    }
-                };
-                if edge_gone {
-                    if filled_qty <= Decimal::ZERO {
-                        let _ = maker_exchange
-                            .cancel_resting_order(&opportunity.symbol, &resting.order_id)
-                            .await;
-                        return Ok(ExecuteOutcome::Skipped {
-                            opportunity,
-                            reason: "maker resting order cancelled: cross-venue edge evaporated before fill".to_string(),
-                        });
-                    }
-                    break;
+            // Cancel any unfilled remainder of this sub-order and reconcile a
+            // last-instant fill, then fold its fills into the running totals.
+            let _ = maker_exchange
+                .cancel_resting_order(&opportunity.symbol, &resting.order_id)
+                .await;
+            if let Some(final_state) = maker_exchange
+                .poll_order(&opportunity.symbol, &resting.order_id)
+                .await
+                .ok()
+                .filter(|s| s.filled_quantity > order_filled)
+            {
+                order_filled = final_state.filled_quantity;
+                if final_state.avg_price > Decimal::ZERO {
+                    order_avg = final_state.avg_price;
                 }
             }
+            if order_filled > Decimal::ZERO {
+                filled_qty += order_filled;
+                cum_notional += order_filled * order_avg;
+            }
 
-            if started.elapsed() >= ttl {
-                break;
+            match action {
+                "reprice" if started.elapsed() < ttl => {
+                    current_price = next_price;
+                    reposts += 1;
+                    continue 'chase;
+                }
+                "skip" => {
+                    return Ok(ExecuteOutcome::Skipped {
+                        opportunity,
+                        reason: "maker resting order cancelled: cross-venue edge evaporated before fill".to_string(),
+                    });
+                }
+                _ => break 'chase,
             }
         }
 
-        // Cancel any unfilled remainder and reconcile the final fill count —
-        // a fill can land in the same instant we decide to cancel.
-        let _ = maker_exchange
-            .cancel_resting_order(&opportunity.symbol, &resting.order_id)
-            .await;
-        if let Some(final_state) = maker_exchange
-            .poll_order(&opportunity.symbol, &resting.order_id)
-            .await
-            .ok()
-            .filter(|s| s.filled_quantity > filled_qty)
-        {
-            filled_qty = final_state.filled_quantity;
-            if final_state.avg_price > Decimal::ZERO {
-                avg_fill_price = final_state.avg_price;
-            }
-        }
+        // Notional-weighted average fill price across every sub-order.
+        let avg_fill_price = if filled_qty > Decimal::ZERO {
+            cum_notional / filled_qty
+        } else {
+            maker_price
+        };
 
         if filled_qty <= Decimal::ZERO {
             return Ok(ExecuteOutcome::Skipped {
@@ -1644,6 +1866,57 @@ fn aggressive_hedge_price(price: Decimal, side: Side, price_scale: u32, symbol: 
     unrounded.round_dp_with_strategy(effective_scale, strategy)
 }
 
+/// Pure decision for the maker order-chase. Given our current resting price and
+/// the maker venue's fresh touch, returns the new resting price to repost at, or
+/// `None` to hold. Chases only when (a) the touch has moved at least
+/// `reprice_ticks` past our price and (b) the improved fresh price still clears
+/// the hedge by fees — never chase into a sub-fee fill. The new price is the
+/// touch improved by `improve_ticks` (same queue-priority lean as the initial
+/// post). Factored out of `execute_maker` so it can be unit-tested.
+#[allow(clippy::too_many_arguments)]
+fn maker_reprice_target(
+    maker_leg: Side,
+    current_price: Decimal,
+    maker_bid: Decimal,
+    maker_ask: Decimal,
+    hedge_ref: Decimal,
+    total_fee_factor: Decimal,
+    reprice_ticks: u32,
+    improve_ticks: u32,
+    tick: Decimal,
+) -> Option<Decimal> {
+    if reprice_ticks == 0 || tick <= Decimal::ZERO || maker_ask <= maker_bid {
+        return None;
+    }
+    let move_threshold = tick * Decimal::from(reprice_ticks);
+    let target =
+        crate::aggregator::maker_improved_price(maker_bid, maker_ask, maker_leg, improve_ticks, tick);
+    match maker_leg {
+        Side::Buy => {
+            // The bid ran up past us → chase higher, but only if the hedge-sell
+            // still clears our new (higher) fill plus fees.
+            if maker_bid < current_price + move_threshold || target <= current_price {
+                return None;
+            }
+            if hedge_ref < target * (Decimal::ONE + total_fee_factor) {
+                return None;
+            }
+            Some(target)
+        }
+        Side::Sell => {
+            // The ask ran down past us → chase lower, but only if the hedge-buy
+            // still comes in under our new (lower) proceeds net of fees.
+            if maker_ask > current_price - move_threshold || target >= current_price {
+                return None;
+            }
+            if hedge_ref > target * (Decimal::ONE - total_fee_factor) {
+                return None;
+            }
+            Some(target)
+        }
+    }
+}
+
 /// Best-effort balance snapshot for a single venue. Used to enrich failure
 /// messages so the operator can immediately tell whether an order rejection
 /// was caused by missing inventory. Returns `None` on timeout/error so
@@ -1806,6 +2079,97 @@ mod slippage_tests {
     use rust_decimal::Decimal;
     use rust_decimal_macros::dec;
     use std::str::FromStr;
+
+    #[test]
+    fn maker_reprice_chases_buy_when_bid_runs_up_and_edge_holds() {
+        // Resting buy at 100.00; the bid has run up to 100.05 (≥ 2 ticks of
+        // 0.01 past us), and the hedge can still sell at 100.20 (clears fees).
+        // → repost at the improved fresh bid (100.05 + 1 improve tick = 100.06).
+        let target = maker_reprice_target(
+            Side::Buy,
+            dec!(100.00),
+            dec!(100.05),
+            dec!(100.10),
+            dec!(100.20),
+            dec!(0.001), // 10 bps round-trip fee
+            2,           // reprice_ticks
+            1,           // improve_ticks
+            dec!(0.01),  // tick
+        );
+        assert_eq!(target, Some(dec!(100.06)));
+    }
+
+    #[test]
+    fn maker_reprice_holds_when_touch_has_not_moved_enough() {
+        // Bid only moved 1 tick (< reprice_ticks = 2) → don't chase.
+        let target = maker_reprice_target(
+            Side::Buy,
+            dec!(100.00),
+            dec!(100.01),
+            dec!(100.10),
+            dec!(100.50),
+            dec!(0.001),
+            2,
+            1,
+            dec!(0.01),
+        );
+        assert_eq!(target, None);
+    }
+
+    #[test]
+    fn maker_reprice_refuses_to_chase_into_a_sub_fee_fill() {
+        // Bid ran up plenty, but the hedge sell (100.04) no longer clears the
+        // improved fill (100.06) + fees → hold rather than chase into a loss.
+        let target = maker_reprice_target(
+            Side::Buy,
+            dec!(100.00),
+            dec!(100.05),
+            dec!(100.10),
+            dec!(100.04),
+            dec!(0.001),
+            2,
+            1,
+            dec!(0.01),
+        );
+        assert_eq!(target, None);
+    }
+
+    #[test]
+    fn maker_reprice_chases_sell_when_ask_runs_down_and_edge_holds() {
+        // Resting sell at 100.00; the ask has fallen to 99.95 (≥ 2 ticks down),
+        // hedge can still buy at 99.80 (under our improved proceeds net fees).
+        // → repost at improved fresh ask (99.95 − 1 improve tick = 99.94).
+        let target = maker_reprice_target(
+            Side::Sell,
+            dec!(100.00),
+            dec!(99.90),
+            dec!(99.95),
+            dec!(99.80),
+            dec!(0.001),
+            2,
+            1,
+            dec!(0.01),
+        );
+        assert_eq!(target, Some(dec!(99.94)));
+    }
+
+    #[test]
+    fn maker_reprice_disabled_when_ticks_zero() {
+        assert_eq!(
+            maker_reprice_target(
+                Side::Buy,
+                dec!(100.00),
+                dec!(101.00),
+                dec!(101.10),
+                dec!(200.00),
+                dec!(0.001),
+                0,
+                1,
+                dec!(0.01),
+            ),
+            None
+        );
+    }
 
     #[test]
     fn triangular_cascade_sizes_each_leg_from_prior_fill() {
