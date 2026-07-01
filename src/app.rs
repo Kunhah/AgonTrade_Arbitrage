@@ -162,7 +162,8 @@ async fn run_inner(
         config.execution.maker_edge_exit_buffer_bps,
         config.execution.maker_edge_exit_grace_polls,
         config.execution.maker_reprice_ticks,
-    );
+    )
+    .with_hold_exit_config(config.execution.hold_exit.clone());
     // Opt-in non-custodial atomic on-chain executor (ARB_ATOMIC_EXECUTOR). When
     // present, DEX-vs-DEX opportunities on whitelisted routers run as one atomic
     // tx against the deployed ArbitrageExecutor instead of two custodial legs.
@@ -245,6 +246,10 @@ async fn run_inner(
                 let Some(event) = maybe_event else {
                     break;
                 };
+                // Event-driven held-position resell: poke the resell loop on
+                // every quote so a favourable bid is acted on the instant it
+                // appears (no-op unless something is actually held).
+                execution.wake_resell();
                 if let Some(opportunity) = handle_market_event(
                     event,
                     &sinks,

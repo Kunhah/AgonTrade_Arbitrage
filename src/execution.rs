@@ -10,7 +10,9 @@ use rust_decimal::Decimal;
 use rust_decimal_macros::dec;
 use std::collections::HashMap;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
+use tokio::sync::Notify;
 use tokio::sync::mpsc;
 use tokio::task::JoinSet;
 use tokio::time::timeout;
@@ -60,6 +62,69 @@ struct HeldPosition {
     held_at: std::time::Instant,
 }
 
+/// How a held position is being exited on a given resell scan. Drives both the
+/// IOC limit pricing and the activity-log note, and tells the queue bookkeeping
+/// whether the position may be laddered (voluntary exits) or must dump its whole
+/// remainder (forced backstops).
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum HeldExitKind {
+    /// Bid recovered to breakeven+safety — exit at a profit (or flat).
+    Breakeven,
+    /// Time-decayed controlled exit *below* breakeven: the position aged
+    /// without recovering, so the acceptable price has slid down toward the
+    /// stop floor. A small, deliberate loss taken early instead of riding to
+    /// the hard stop. Only reachable with `HoldExitConfig::decay_to_stop`.
+    DecayedTarget,
+    /// The holding venue became the rich side of the cross-venue book (its bid
+    /// clears a real edge over the cheapest other venue's ask, net of fees), so
+    /// the inventory is consumed into that elevated bid. Only reachable with
+    /// `HoldExitConfig::reverse_arb_netting`.
+    ReverseArb,
+    /// Hard stop-loss tripped (bid fell past the floor) — forced exit at market.
+    StopLoss,
+    /// Max hold age elapsed — forced exit at market to free locked capital.
+    MaxAge,
+}
+
+impl HeldExitKind {
+    /// Forced exits (backstops) must get the *whole* remaining position out;
+    /// laddering something you're trying to cut would defeat the backstop.
+    fn is_forced(self) -> bool {
+        matches!(self, Self::StopLoss | Self::MaxAge)
+    }
+
+    /// Plain-language note recorded on the activity row so the operator can see
+    /// exactly why and how each held position was resolved.
+    fn note(self) -> &'static str {
+        match self {
+            Self::Breakeven => {
+                "Deferred resell of held position — both legs filled on the same venue at or above breakeven."
+            }
+            Self::DecayedTarget => {
+                "Time-decayed exit of held position — it aged without recovering, so it was sold at a small controlled loss before reaching the hard stop (hold_decay_to_stop)."
+            }
+            Self::ReverseArb => {
+                "Reverse-arb netting exit — the holding venue became the rich side of the book, so the held inventory was sold into that elevated bid (hold_reverse_arb_netting)."
+            }
+            Self::StopLoss => {
+                "Forced exit of held position (stop-loss: bid fell below the price paid) — sold at market, loss realized to cut the position."
+            }
+            Self::MaxAge => {
+                "Forced exit of held position (max hold age reached) — sold at market to free locked capital; any loss realized."
+            }
+        }
+    }
+}
+
+/// The concrete action a resell scan decided to take on one held position.
+struct HeldExitPlan {
+    kind: HeldExitKind,
+    sell_limit: Decimal,
+    /// Quantity to sell on this fire — the whole position, or one ladder
+    /// tranche of it for a voluntary exit when laddering is enabled.
+    quantity: Decimal,
+}
+
 pub struct ExecutionEngine {
     exchanges: HashMap<ExchangeId, Arc<dyn Venue>>,
     max_concurrency: usize,
@@ -98,6 +163,11 @@ pub struct ExecutionEngine {
     /// this many bps below the price we paid — cuts the loser instead of
     /// riding it down. 0 disables.
     hold_stop_loss_bps: Decimal,
+    /// Optional advanced exit strategies for unprofitable held positions —
+    /// time-decaying target, volatility-aware stop, reverse-arb netting,
+    /// laddered exits. Default (all off) reproduces the original
+    /// breakeven-or-backstop behaviour. See `config::HoldExitConfig`.
+    hold_exit: crate::config::HoldExitConfig,
     /// How long a resting maker order may sit on the book before the maker
     /// path cancels it and abandons the opportunity (ms). Only consulted by
     /// `execute_maker`.
@@ -115,6 +185,14 @@ pub struct ExecutionEngine {
     /// cancel + repost (order-chasing). 0 = post once.
     maker_reprice_ticks: u32,
     held_positions: Arc<std::sync::Mutex<Vec<HeldPosition>>>,
+    /// Woken by `wake_resell` (poked from the market-data loop on every quote)
+    /// so the deferred-resell loop re-scans held positions the instant a
+    /// favourable bid appears, instead of waiting for its fallback timer.
+    resell_wake: Arc<Notify>,
+    /// Cheap, lock-free mirror of `held_positions.len()`. Lets `wake_resell`
+    /// skip notifying — the common case, nothing held — with a single atomic
+    /// load per quote instead of taking the held-positions mutex.
+    held_count: Arc<AtomicUsize>,
     /// Optional non-custodial atomic on-chain executor. When set (via
     /// `with_atomic_arb`), an opportunity whose *both* legs are whitelisted DEX
     /// routers runs as one atomic `ArbitrageExecutor.executeArbitrage` tx
@@ -159,12 +237,15 @@ impl ExecutionEngine {
             max_held_positions,
             max_hold_secs,
             hold_stop_loss_bps,
+            hold_exit: crate::config::HoldExitConfig::default(),
             maker_resting_ttl_ms,
             maker_improve_ticks,
             maker_edge_exit_buffer_bps,
             maker_edge_exit_grace_polls,
             maker_reprice_ticks,
             held_positions: Arc::new(std::sync::Mutex::new(Vec::new())),
+            resell_wake: Arc::new(Notify::new()),
+            held_count: Arc::new(AtomicUsize::new(0)),
             atomic_arb: None,
         }
     }
@@ -174,6 +255,14 @@ impl ExecutionEngine {
     /// all other opportunities are unaffected. Builder so it's purely additive.
     pub fn with_atomic_arb(mut self, executor: Arc<AtomicArbExecutor>) -> Self {
         self.atomic_arb = Some(executor);
+        self
+    }
+
+    /// Enable the optional advanced exit strategies for unprofitable held
+    /// positions. Builder-style (keeps the constructor signature stable); the
+    /// engine behaves exactly as before when left at the default (all off).
+    pub fn with_hold_exit_config(mut self, hold_exit: crate::config::HoldExitConfig) -> Self {
+        self.hold_exit = hold_exit;
         self
     }
 
@@ -333,10 +422,64 @@ impl ExecutionEngine {
         pos.buy_executed_price * numerator / denominator
     }
 
+    /// Decide whether (and how) to exit a held position on this scan, given the
+    /// holding venue's fresh bid. Returns `None` to keep waiting. Thin wrapper:
+    /// it computes the breakeven target and the one input that needs live
+    /// cross-venue books (the reverse-arb edge), then defers the pure
+    /// price/age/ladder decision to [`plan_held_exit`] (unit-tested directly).
+    fn decide_held_exit(&self, pos: &HeldPosition, fresh_bid: Decimal) -> Option<HeldExitPlan> {
+        let breakeven = self.breakeven_sell_price(pos);
+
+        // Reverse-arb netting input: is the holding venue the rich side of the
+        // cross-venue book right now? I.e. selling our inventory into its bid
+        // would clear a real edge over re-buying at the cheapest *other* venue's
+        // ask, net of a round-trip fee. Only computed when the strategy is on.
+        let reverse_edge = self.hold_exit.reverse_arb_netting && {
+            let fee = pos.venue_fee_bps / dec!(10000);
+            self.exchanges
+                .iter()
+                .filter(|(id, _)| **id != pos.venue)
+                .filter_map(|(_, ex)| ex.latest_quote(&pos.symbol))
+                .map(|q| q.best_ask)
+                .filter(|ask| *ask > Decimal::ZERO)
+                .any(|other_ask| {
+                    fresh_bid * (Decimal::ONE - fee) > other_ask * (Decimal::ONE + fee)
+                })
+        };
+
+        plan_held_exit(
+            &pos.symbol,
+            pos.buy_executed_price,
+            breakeven,
+            fresh_bid,
+            pos.quantity,
+            pos.held_at.elapsed().as_secs(),
+            self.max_hold_secs,
+            self.hold_stop_loss_bps,
+            &self.hold_exit,
+            reverse_edge,
+        )
+    }
+
+    /// Poke the deferred-resell loop to re-scan held positions immediately.
+    /// Called by the market-data loop on each incoming quote so a favourable
+    /// bid triggers the exit on the same tick it appears, rather than up to one
+    /// fallback interval later. Gated on a lock-free atomic so the common case
+    /// (nothing held) costs a single load and never wakes the loop.
+    pub fn wake_resell(&self) {
+        if self.held_count.load(Ordering::Relaxed) > 0 {
+            self.resell_wake.notify_one();
+        }
+    }
+
     fn record_held(&self, pos: HeldPosition) {
         if let Ok(mut guard) = self.held_positions.lock() {
             guard.push(pos);
+            self.held_count.store(guard.len(), Ordering::Relaxed);
         }
+        // The just-bought asset may already be above breakeven; check it now
+        // instead of waiting for the next external quote to wake the loop.
+        self.resell_wake.notify_one();
     }
 
     /// Background loop: scan held positions every 2s, fire a deferred
@@ -345,10 +488,22 @@ impl ExecutionEngine {
     /// the position is removed from the queue; otherwise it stays for
     /// the next iteration.
     async fn run_resell_loop(self: Arc<Self>, feedback_tx: mpsc::Sender<ExecutionFeedback>) {
-        let mut ticker = tokio::time::interval(Duration::from_secs(2));
-        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        // Event-driven: wake on every quote update (via `wake_resell`, poked by
+        // the market-data loop) so a favourable bid is acted on the instant it
+        // appears — not up to `FALLBACK` later. A transient spike worth real
+        // money can appear and vanish between two fixed ticks; reacting per
+        // quote is what lets the deferred sell capture it. The timer is only a
+        // safety net: it retries IOC misses and covers periods where quotes are
+        // sparse or the wake signal isn't wired.
+        const FALLBACK: Duration = Duration::from_secs(2);
         loop {
-            ticker.tick().await;
+            tokio::select! {
+                // `Notify::notify_one` stores a permit if no waiter is parked,
+                // so a wake fired while we were scanning below is not lost — the
+                // next `notified()` returns immediately.
+                _ = self.resell_wake.notified() => {}
+                _ = tokio::time::sleep(FALLBACK) => {}
+            }
             // Snapshot the held list under the mutex, then iterate
             // outside the lock so the lock isn't held across awaits.
             let snapshot = match self.held_positions.lock() {
@@ -364,62 +519,16 @@ impl ExecutionEngine {
                     Some(quote) => quote.best_bid,
                     None => continue,
                 };
-                let breakeven = self.breakeven_sell_price(pos);
-                let price_scale = pos
-                    .price_scale
-                    .min(crate::config::venue_max_price_scale(&pos.symbol.0));
-
-                // Backstops that force a held position out *at a loss* when
-                // recovery clearly isn't coming. Holding-by-default could
-                // otherwise park inventory forever (the breakeven exit only
-                // ever fires on recovery). `max_hold_secs` bounds *time*;
-                // `hold_stop_loss_bps` bounds *adverse move*. Both 0-disable.
-                let age_tripped = self.max_hold_secs > 0
-                    && pos.held_at.elapsed().as_secs() >= self.max_hold_secs;
-                let stop_loss_tripped = self.hold_stop_loss_bps > dec!(0) && {
-                    let floor_price = pos.buy_executed_price
-                        * (Decimal::ONE - self.hold_stop_loss_bps / dec!(10000));
-                    fresh_bid <= floor_price
-                };
-
-                // Three-way exit decision:
-                //   1. bid ≥ breakeven         → profitable IOC at breakeven
-                //   2. stop-loss / age tripped → forced exit at market (loss)
-                //   3. otherwise               → wait for the next tick
-                let (sell_limit, forced) = if fresh_bid >= breakeven {
-                    // Profitable path (unchanged). IOC limit set *exactly* at
-                    // breakeven — DO NOT apply a slippage cushion. An IOC sell
-                    // with limit=L fills only at bids >= L, so:
-                    //   - bid stays >= breakeven on arrival → fill ≥ breakeven (no loss)
-                    //   - bid drops below breakeven         → IOC doesn't fill, no loss
-                    // Round UP (`ToPositiveInfinity`) so the limit can never
-                    // fall a half-tick below breakeven from rounding.
-                    let limit = breakeven.round_dp_with_strategy(
-                        price_scale,
-                        rust_decimal::RoundingStrategy::ToPositiveInfinity,
-                    );
-                    (limit, false)
-                } else if stop_loss_tripped || age_tripped {
-                    // Forced-exit path. Recovery isn't coming, so cut the
-                    // position: price the IOC a few bps *under* the live bid so
-                    // it actually crosses and fills (realizing the loss), and
-                    // round DOWN so rounding can only help it cross.
-                    let crossing =
-                        fresh_bid * (Decimal::ONE - dec!(5) / dec!(10000));
-                    let limit = crossing.round_dp_with_strategy(
-                        price_scale,
-                        rust_decimal::RoundingStrategy::ToNegativeInfinity,
-                    );
-                    (limit, true)
-                } else {
-                    continue; // not recovered and no backstop tripped — wait
+                let plan = match self.decide_held_exit(pos, fresh_bid) {
+                    Some(plan) => plan,
+                    None => continue, // nothing tripped — keep holding
                 };
 
                 let order = OrderRequest {
                     symbol: pos.symbol.clone(),
                     side: Side::Sell,
-                    quantity: pos.quantity,
-                    limit_price: sell_limit,
+                    quantity: plan.quantity,
+                    limit_price: plan.sell_limit,
                 };
                 match exchange.place_order(order).await {
                     Ok(ack) => {
@@ -429,45 +538,53 @@ impl ExecutionEngine {
                             qty = %ack.quantity,
                             resell_price = %ack.executed_price,
                             buy_price = %pos.buy_executed_price,
-                            forced,
-                            "held position resold (forced=true means a stop-loss/age backstop cut it at a loss)"
+                            exit = ?plan.kind,
+                            "held position resold"
                         );
-                        // Remove from held queue. We re-acquire the
-                        // mutex here; the index from the snapshot is
-                        // best-effort (a concurrent push during the
-                        // await above would shift indices) so we match
-                        // by structural equality on the symbol/venue/qty
-                        // tuple to find the right entry.
+                        // Update the held queue. Match the entry by structural
+                        // equality (symbol/venue/qty/buy price); the snapshot
+                        // index is a best-effort fallback if a concurrent push
+                        // shifted things. If the IOC only sold *part* of the
+                        // position (a ladder tranche, or a partial fill), reduce
+                        // the queued entry to the remainder and leave it parked —
+                        // keeping its original entry price and age so the
+                        // breakeven / stop / decay logic keeps tracking it.
+                        // Otherwise the position is fully resolved — remove it.
+                        let remainder = pos.quantity - ack.quantity;
+                        let min_notional =
+                            crate::config::venue_min_notional_quote(&pos.symbol.0);
+                        let keep_remainder =
+                            remainder > Decimal::ZERO && remainder * fresh_bid >= min_notional;
                         if let Ok(mut guard) = self.held_positions.lock() {
-                            if let Some(idx) = guard.iter().position(|p| {
-                                p.symbol == pos.symbol
-                                    && p.venue == pos.venue
-                                    && p.quantity == pos.quantity
-                                    && p.buy_executed_price == pos.buy_executed_price
-                            }) {
-                                guard.remove(idx);
-                            } else {
-                                // Fallback: index from snapshot if the
-                                // list hasn't been mutated.
-                                if guard.len() > index {
-                                    guard.remove(index);
+                            let found = guard
+                                .iter()
+                                .position(|p| {
+                                    p.symbol == pos.symbol
+                                        && p.venue == pos.venue
+                                        && p.quantity == pos.quantity
+                                        && p.buy_executed_price == pos.buy_executed_price
+                                })
+                                .or_else(|| (guard.len() > index).then_some(index));
+                            if let Some(idx) = found {
+                                if keep_remainder {
+                                    guard[idx].quantity = remainder;
+                                } else {
+                                    guard.remove(idx);
                                 }
                             }
+                            self.held_count.store(guard.len(), Ordering::Relaxed);
                         }
-                        // Emit a feedback row marking the held position as
-                        // fully resolved. Both legs (original buy + this resell)
-                        // executed on the same venue, each paying its taker fee,
-                        // so subtract both to record a *net* edge, not the gross
-                        // spread. On the breakeven path this is ≥ 0 by
-                        // construction; on a forced exit it is negative (the
-                        // backstop deliberately sold below breakeven to cut the
-                        // position) — that loss flows into the dashboard's
-                        // "Holding" PnL bucket via the `fromHold` marker below.
+                        // Realized net edge of this (partial) exit. Both legs ran
+                        // on the same venue, each paying its taker fee, so net =
+                        // gross move − 2·fee. ≥ 0 for a breakeven exit by
+                        // construction; negative — and recorded honestly — for a
+                        // decayed / reverse-arb / stop / max-age exit.
                         let gross_edge_bps = ((ack.executed_price - pos.buy_executed_price)
                             / pos.buy_executed_price)
                             * dec!(10000);
                         let realized_edge_bps =
                             gross_edge_bps - dec!(2) * pos.venue_fee_bps;
+                        let resolution_note = plan.kind.note();
                         let _ = feedback_tx.try_send(ExecutionFeedback {
                             path: PathKey {
                                 symbol: pos.symbol.clone(),
@@ -486,24 +603,7 @@ impl ExecutionEngine {
                                 expected_edge_bps: Decimal::ZERO,
                                 buy_fee_bps: pos.venue_fee_bps,
                                 sell_fee_bps: pos.venue_fee_bps,
-                                // Keep the `DEFERRED_RESELL_MARKER` prefix
-                                // ("Deferred resell of held position") on BOTH
-                                // paths so the dashboard's `fromHold` detection
-                                // buckets forced exits into "Holding" too — only
-                                // the suffix (and the sign of realized_edge_bps)
-                                // differs.
-                                failure_reason: Some(if forced {
-                                    let cause = if stop_loss_tripped {
-                                        "stop-loss"
-                                    } else {
-                                        "max hold age"
-                                    };
-                                    format!(
-                                        "Deferred resell of held position — forced exit at market ({cause}); recovery did not come."
-                                    )
-                                } else {
-                                    "Deferred resell of held position — both legs filled on the same venue at or above breakeven.".to_string()
-                                }),
+                                failure_reason: Some(resolution_note.to_string()),
                             },
                         });
                     }
@@ -2065,6 +2165,110 @@ fn triangular_leg_order_qty(
     }
 }
 
+/// Pure core of the held-position exit decision: given the position's prices,
+/// age, and the `HoldExitConfig`, decide whether to exit, at what limit, and
+/// for how much. Side-effect-free and book-free (the one live-book input,
+/// `reverse_edge`, is precomputed by the caller) so it can be unit-tested
+/// exhaustively. With every `HoldExitConfig` flag off it reduces exactly to the
+/// original behaviour: exit at breakeven, else only when the flat stop-loss or
+/// max-hold-age backstop trips.
+#[allow(clippy::too_many_arguments)]
+fn plan_held_exit(
+    symbol: &Symbol,
+    buy_price: Decimal,
+    breakeven: Decimal,
+    fresh_bid: Decimal,
+    quantity: Decimal,
+    held_secs: u64,
+    max_hold_secs: u64,
+    flat_stop_bps: Decimal,
+    hold_exit: &crate::config::HoldExitConfig,
+    reverse_edge: bool,
+) -> Option<HeldExitPlan> {
+    use rust_decimal::RoundingStrategy;
+    let price_scale = crate::config::venue_max_price_scale(&symbol.0);
+
+    // Effective stop distance: family-aware when enabled, else the flat
+    // configured value. A 0 distance disables the stop entirely.
+    let stop_bps = if hold_exit.volatility_aware_stop {
+        crate::config::hold_stop_loss_bps_for(&symbol.0)
+    } else {
+        flat_stop_bps
+    };
+    let stop_floor = if stop_bps > Decimal::ZERO {
+        Some(buy_price * (Decimal::ONE - stop_bps / dec!(10000)))
+    } else {
+        None
+    };
+
+    // Time-decayed target: slide breakeven → stop floor as the position ages
+    // over `max_hold_secs`. Only active when enabled *and* there's an age
+    // horizon. Whole-second resolution keeps the math integer-deterministic.
+    let decayed_target = if hold_exit.decay_to_stop && max_hold_secs > 0 {
+        let frac = (Decimal::from(held_secs) / Decimal::from(max_hold_secs)).min(Decimal::ONE);
+        let floor = stop_floor.unwrap_or(breakeven);
+        Some(breakeven - (breakeven - floor) * frac)
+    } else {
+        None
+    };
+
+    // Pick the exit, best outcome first. Voluntary exits (the first three) only
+    // fire at/above their price floors; the two backstops fire on adverse
+    // price / elapsed time.
+    let kind = if fresh_bid >= breakeven {
+        HeldExitKind::Breakeven
+    } else if decayed_target.is_some_and(|t| fresh_bid >= t) {
+        HeldExitKind::DecayedTarget
+    } else if reverse_edge && stop_floor.map_or(true, |f| fresh_bid > f) {
+        // Netting may exit below breakeven, but never below the hard stop —
+        // the stop's job is to bound the loss regardless.
+        HeldExitKind::ReverseArb
+    } else if stop_floor.is_some_and(|f| fresh_bid <= f) {
+        HeldExitKind::StopLoss
+    } else if max_hold_secs > 0 && held_secs >= max_hold_secs {
+        HeldExitKind::MaxAge
+    } else {
+        return None; // nothing tripped — keep holding
+    };
+
+    // A breakeven exit prices the IOC limit *at* breakeven (rounded up) so it
+    // can only fill at or above it — a bid that ticks down on arrival simply
+    // doesn't fill, never below breakeven. Every other exit has to actually get
+    // out, so it prices a few bps under the live bid (rounded down) so the IOC
+    // still crosses if the book ticks down in transit.
+    let sell_limit = if kind == HeldExitKind::Breakeven {
+        breakeven.round_dp_with_strategy(price_scale, RoundingStrategy::ToPositiveInfinity)
+    } else {
+        (fresh_bid * (Decimal::ONE - dec!(5) / dec!(10000)))
+            .round_dp_with_strategy(price_scale, RoundingStrategy::ToNegativeInfinity)
+    };
+
+    // Quantity: forced exits dump the whole remainder. Voluntary exits may sell
+    // one ladder tranche when laddering is enabled — but never strand a
+    // remainder below the venue's minimum order value, so if a tranche would
+    // leave dust, sell the whole position instead.
+    let sell_quantity = if kind.is_forced() || hold_exit.ladder_tranches <= 1 {
+        quantity
+    } else {
+        let qscale = crate::config::venue_max_quantity_scale(&symbol.0);
+        let tranche = (quantity / Decimal::from(hold_exit.ladder_tranches))
+            .round_dp_with_strategy(qscale, RoundingStrategy::ToZero);
+        let remainder = quantity - tranche;
+        let min_notional = crate::config::venue_min_notional_quote(&symbol.0);
+        if tranche <= Decimal::ZERO || remainder * fresh_bid < min_notional {
+            quantity
+        } else {
+            tranche
+        }
+    };
+
+    Some(HeldExitPlan {
+        kind,
+        sell_limit,
+        quantity: sell_quantity,
+    })
+}
+
 /// Round an order quantity DOWN to the venue family's max quantity scale, so a
 /// division-derived size can't be rejected for excess precision.
 fn round_qty_down(qty: Decimal, symbol: &Symbol) -> Decimal {
@@ -2296,5 +2500,110 @@ mod slippage_tests {
         let s = result.to_string();
         let decimals = s.split('.').nth(1).map(|d| d.len()).unwrap_or(0);
         assert!(decimals <= 2, "got {s} with {decimals} decimals");
+    }
+
+    // ---- held-position exit decision (plan_held_exit) ----
+
+    use crate::config::HoldExitConfig;
+
+    // A thin alt: family stop = 30 bps, qty scale = 4. buy=100 → breakeven 101.
+    fn alt() -> Symbol {
+        Symbol::new("TIA/USDT")
+    }
+
+    #[test]
+    fn all_options_off_reduces_to_breakeven_or_backstop() {
+        let cfg = HoldExitConfig::default();
+        let plan = |bid: Decimal, held: u64| {
+            plan_held_exit(&alt(), dec!(100), dec!(101), bid, dec!(1), held, 0, dec!(50), &cfg, false)
+        };
+        // Recovered to breakeven → profitable exit, whole position.
+        let p = plan(dec!(101), 0).expect("breakeven exit");
+        assert_eq!(p.kind, HeldExitKind::Breakeven);
+        assert_eq!(p.quantity, dec!(1));
+        // Below breakeven, no stop, no age horizon → keep holding.
+        assert!(plan(dec!(100), 0).is_none());
+        // Flat 50 bps stop: floor = 99.5. A bid below it forces the stop exit.
+        assert_eq!(plan(dec!(99.4), 0).unwrap().kind, HeldExitKind::StopLoss);
+    }
+
+    #[test]
+    fn max_age_forces_exit_even_when_underwater() {
+        let cfg = HoldExitConfig::default();
+        // 10s horizon, held 10s, bid above the stop floor but below breakeven.
+        let p = plan_held_exit(
+            &alt(), dec!(100), dec!(101), dec!(99.8), dec!(1), 10, 10, dec!(50), &cfg, false,
+        )
+        .expect("max-age exit");
+        assert_eq!(p.kind, HeldExitKind::MaxAge);
+    }
+
+    #[test]
+    fn decay_target_exits_at_controlled_loss_as_it_ages() {
+        let cfg = HoldExitConfig { decay_to_stop: true, ..Default::default() };
+        // buy=100, breakeven=101, flat stop 50 → floor 99.5, horizon 100s.
+        let plan = |bid: Decimal, held: u64| {
+            plan_held_exit(&alt(), dec!(100), dec!(101), bid, dec!(1), held, 100, dec!(50), &cfg, false)
+        };
+        // Fresh (held=0): target == breakeven 101, so a 100 bid still waits.
+        assert!(plan(dec!(100), 0).is_none());
+        // Half-aged: target = 101 - (101-99.5)*0.5 = 100.25.
+        assert!(plan(dec!(100.2), 50).is_none()); // just below target
+        assert_eq!(plan(dec!(100.3), 50).unwrap().kind, HeldExitKind::DecayedTarget);
+        // Fully aged: target == floor 99.5 → a 99.6 bid exits short of breakeven.
+        assert_eq!(plan(dec!(99.6), 100).unwrap().kind, HeldExitKind::DecayedTarget);
+    }
+
+    #[test]
+    fn volatility_aware_stop_cuts_thin_alts_sooner_than_flat() {
+        let flat = HoldExitConfig::default();
+        let vol = HoldExitConfig { volatility_aware_stop: true, ..Default::default() };
+        // bid 99.6: flat 50bps floor = 99.5 (no stop), family 30bps floor = 99.7
+        // (stop trips). Same inputs, different outcome — the whole point.
+        let args = |cfg: &HoldExitConfig| {
+            plan_held_exit(&alt(), dec!(100), dec!(101), dec!(99.6), dec!(1), 0, 0, dec!(50), cfg, false)
+        };
+        assert!(args(&flat).is_none(), "flat 50bps stop should not trip at 99.6");
+        assert_eq!(args(&vol).unwrap().kind, HeldExitKind::StopLoss);
+    }
+
+    #[test]
+    fn reverse_arb_netting_exits_below_breakeven_only_above_the_stop() {
+        let cfg = HoldExitConfig { reverse_arb_netting: true, ..Default::default() };
+        // Below breakeven, above the flat stop floor (99.5), reverse edge present.
+        let p = plan_held_exit(&alt(), dec!(100), dec!(101), dec!(100), dec!(1), 0, 0, dec!(50), &cfg, true)
+            .expect("reverse-arb exit");
+        assert_eq!(p.kind, HeldExitKind::ReverseArb);
+        // Same bid, no reverse edge → keep holding.
+        assert!(
+            plan_held_exit(&alt(), dec!(100), dec!(101), dec!(100), dec!(1), 0, 0, dec!(50), &cfg, false).is_none()
+        );
+        // Below the stop floor, the stop wins even with a reverse edge present.
+        assert_eq!(
+            plan_held_exit(&alt(), dec!(100), dec!(101), dec!(99.4), dec!(1), 0, 0, dec!(50), &cfg, true)
+                .unwrap()
+                .kind,
+            HeldExitKind::StopLoss
+        );
+    }
+
+    #[test]
+    fn ladder_sells_a_tranche_on_voluntary_exit_but_dumps_whole_on_backstop() {
+        let cfg = HoldExitConfig { ladder_tranches: 4, ..Default::default() };
+        // Voluntary breakeven exit of 100 units → one quarter tranche.
+        let p = plan_held_exit(&alt(), dec!(100), dec!(101), dec!(101), dec!(100), 0, 0, dec!(50), &cfg, false)
+            .unwrap();
+        assert_eq!(p.kind, HeldExitKind::Breakeven);
+        assert_eq!(p.quantity, dec!(25));
+        // Forced stop exit ignores laddering — dump the whole remainder.
+        let s = plan_held_exit(&alt(), dec!(100), dec!(101), dec!(99.4), dec!(100), 0, 0, dec!(50), &cfg, false)
+            .unwrap();
+        assert_eq!(s.kind, HeldExitKind::StopLoss);
+        assert_eq!(s.quantity, dec!(100));
+        // Tranche that would strand sub-min-notional dust → sell the whole lot.
+        // qty 0.06 → tranche 0.015, remainder 0.045 × 101 ≈ $4.5 < $5 min → full.
+        let dust = plan_held_exit(&alt(), dec!(100), dec!(101), dec!(101), dec!(0.06), 0, 0, dec!(50), &cfg, false)
+            .unwrap();
+        assert_eq!(dust.quantity, dec!(0.06));
     }
 }

@@ -109,6 +109,58 @@ pub fn venue_max_price_scale(symbol: &str) -> u32 {
     }
 }
 
+/// Per-symbol minimum hedge slippage cushion (bps), by liquidity family. The
+/// cushion is the per-leg distance the hedge IOC crosses into the book; too
+/// tight and a normal adverse tick strands the hedge, leaving a one-legged
+/// held position.
+///
+/// Widening the floor self-protects: the breakeven gate requires
+/// `net_edge ≥ N × cushion`, so a wider cushion automatically raises the entry
+/// bar for fast symbols — fewer trades, but the ones taken complete both legs
+/// instead of stranding. Majors/stables (deep, tight books) keep a small floor
+/// so their already-marginal edges aren't gated away; stables stay tightest of
+/// all since their maker spreads barely clear fees as it is.
+pub fn min_slippage_cushion_bps(symbol: &str) -> Decimal {
+    let upper = symbol.to_uppercase();
+    if is_stable_pair(&upper) {
+        // USDC/USDT et al. are the tightest markets in crypto; a wide cushion
+        // would gate out the only edges they ever produce. Keep it minimal.
+        dec!(3)
+    } else if upper.starts_with("BTC/") || upper.starts_with("ETH/") {
+        // Deepest books, smallest relative moves in the buy→sell gap.
+        dec!(8)
+    } else if upper.starts_with("SOL/")
+        || upper.starts_with("BNB/")
+        || upper.starts_with("AVAX/")
+        || upper.starts_with("LINK/")
+    {
+        // Liquid mid-caps: faster than the majors, still well-quoted.
+        dec!(12)
+    } else {
+        // Unknown / thin alts (TIA, etc.) — the fastest relative movers and the
+        // thinnest books, where stranded hedges concentrate. Reserve enough
+        // that the IOC still crosses after a normal adverse tick, and let the
+        // breakeven gate demand the matching edge before entering at all.
+        dec!(20)
+    }
+}
+
+/// The cushion the executor will actually price the hedge IOC with: the
+/// operator's requested `configured` tolerance, floored by the symbol's
+/// liquidity family ([`min_slippage_cushion_bps`]).
+///
+/// An explicit `0` is a deliberate opt-out — "no cushion / idealized fills"
+/// (zero-slippage backtests, or a venue/symbol the operator knows fills at the
+/// touch). We honor it rather than silently overriding to the family floor, so
+/// the backtester's idealized-fill semantics stay intact. Any positive value
+/// is treated as a real cushion and raised to the family floor if too tight.
+pub fn effective_slippage_cushion_bps(symbol: &str, configured: Decimal) -> Decimal {
+    if configured <= Decimal::ZERO {
+        return configured;
+    }
+    configured.max(min_slippage_cushion_bps(symbol))
+}
+
 /// Minimum `price_scale` a symbol needs given its live `price`, so tick
 /// rounding doesn't dominate the edge. Targets a tick ≤ ~1 bp of price. A
 /// floor: callers cap it by the venue/family ceiling. Majors are unaffected
@@ -394,6 +446,70 @@ pub enum ExecutionStyle {
     Carry,
 }
 
+/// Per-symbol stop-loss distance (bps below the price paid) for a held
+/// position, by liquidity family — used only when
+/// [`HoldExitConfig::volatility_aware_stop`] is on, in place of the flat
+/// `hold_stop_loss_bps`. Rationale: a fast/thin alt can run away from the
+/// entry far quicker than a major, so it should be cut *sooner* (a tighter
+/// stop) before the loss compounds; deep majors can ride a little longer for a
+/// recovery without unbounded risk. Stablecoins get the tightest stop of all —
+/// a stable that has fallen meaningfully below the price paid has likely
+/// depegged, which is exactly when you want out fast.
+pub fn hold_stop_loss_bps_for(symbol: &str) -> Decimal {
+    let upper = symbol.to_uppercase();
+    if is_stable_pair(&upper) {
+        dec!(20)
+    } else if upper.starts_with("BTC/") || upper.starts_with("ETH/") {
+        dec!(60)
+    } else if upper.starts_with("SOL/")
+        || upper.starts_with("BNB/")
+        || upper.starts_with("AVAX/")
+        || upper.starts_with("LINK/")
+    {
+        dec!(45)
+    } else {
+        // Unknown / thin alts — cut soonest.
+        dec!(30)
+    }
+}
+
+/// Optional, independently-toggleable strategies for exiting a *held*
+/// position (one parked after a missed hedge) when it can't recover to
+/// breakeven. All default off, so leaving this at `Default` preserves the
+/// original behaviour: wait for breakeven, else force-exit only when the flat
+/// stop-loss or max-hold-age backstop trips. Each flag is meant to be A/B
+/// tested in isolation; they also compose.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct HoldExitConfig {
+    /// **Time-decaying exit target.** Instead of waiting for full breakeven (or
+    /// riding all the way to the hard stop), slide the acceptable exit price
+    /// from breakeven at entry down toward the stop floor as the position ages
+    /// (linear over `max_hold_secs`). A position that won't recover then exits
+    /// at a *small, controlled* loss early, rather than the maximum loss at the
+    /// stop. Needs `max_hold_secs > 0` to have a decay horizon.
+    pub decay_to_stop: bool,
+    /// **Volatility-aware stop.** Derive the stop-loss distance per liquidity
+    /// family ([`hold_stop_loss_bps_for`]) instead of the flat
+    /// `hold_stop_loss_bps`: thin/fast alts are cut sooner, majors ride a bit
+    /// longer. When off, the flat configured stop is used.
+    pub volatility_aware_stop: bool,
+    /// **Reverse-arb netting.** Treat the held inventory as the ready-made
+    /// sell leg of a reverse arbitrage: when the holding venue's bid becomes
+    /// the rich side of the cross-venue book (it clears a real edge over the
+    /// cheapest other venue's ask, net of fees), exit into that elevated bid
+    /// immediately — capturing the spike a plain breakeven-wait would miss.
+    /// This is the "let a future opposite-direction opportunity consume the
+    /// inventory" intent, made real.
+    pub reverse_arb_netting: bool,
+    /// **Laddered exits.** Sell the position in this many equal tranches across
+    /// successive favourable ticks instead of all-at-once, smoothing realized
+    /// P&L and reducing market impact. `0` or `1` = off (single full exit).
+    /// Forced backstop exits (stop-loss / max-age) always dump the *whole*
+    /// remainder regardless — laddering a position you're trying to cut would
+    /// defeat the backstop.
+    pub ladder_tranches: u32,
+}
+
 #[derive(Debug, Clone)]
 pub struct ExecutionConfig {
     pub max_concurrent_executions: usize,
@@ -469,6 +585,10 @@ pub struct ExecutionConfig {
     /// of riding it down. Mainly bites on volatile assets; a stablecoin near
     /// 1.00 rarely trips it. `0` disables. Default 50.
     pub hold_stop_loss_bps: Decimal,
+    /// Optional advanced exit strategies for unprofitable held positions
+    /// (time-decaying target, volatility-aware stop, reverse-arb netting,
+    /// laddered exits). All off by default — see [`HoldExitConfig`].
+    pub hold_exit: HoldExitConfig,
     /// When `true`, the executor's pre-trade quote re-check verifies
     /// *both* legs' books are still fresh before placing the buy. If
     /// either side has moved past the slippage cushion, the entire
@@ -579,6 +699,7 @@ impl BotConfig {
                 max_held_positions: 10,
                 max_hold_secs: 3600,
                 hold_stop_loss_bps: dec!(50),
+                hold_exit: HoldExitConfig::default(),
                 triangles: Vec::new(),
             },
             scoring: ScoringConfig {
@@ -668,6 +789,7 @@ impl BotConfig {
                 max_held_positions: 10,
                 max_hold_secs: 3600,
                 hold_stop_loss_bps: dec!(50),
+                hold_exit: HoldExitConfig::default(),
                 triangles: Vec::new(),
             },
             scoring: ScoringConfig {
@@ -847,6 +969,7 @@ impl BotConfig {
                 max_held_positions: 10,
                 max_hold_secs: 3600,
                 hold_stop_loss_bps: dec!(50),
+                hold_exit: HoldExitConfig::default(),
                 triangles: Vec::new(),
             },
             scoring: ScoringConfig {
@@ -959,6 +1082,7 @@ impl BotConfig {
                 max_held_positions: 10,
                 max_hold_secs: 3600,
                 hold_stop_loss_bps: dec!(50),
+                hold_exit: HoldExitConfig::default(),
                 triangles: Vec::new(),
             },
             scoring: ScoringConfig {
@@ -1064,6 +1188,7 @@ impl BotConfig {
                 max_held_positions: 10,
                 max_hold_secs: 3600,
                 hold_stop_loss_bps: dec!(50),
+                hold_exit: HoldExitConfig::default(),
                 triangles: Vec::new(),
             },
             scoring: ScoringConfig {
@@ -1215,6 +1340,7 @@ impl BotConfig {
                 max_held_positions: 12,
                 max_hold_secs: 3600,
                 hold_stop_loss_bps: dec!(50),
+                hold_exit: HoldExitConfig::default(),
                 triangles: Vec::new(),
             },
             scoring: ScoringConfig {
@@ -1497,6 +1623,7 @@ impl BotConfig {
                 max_held_positions: 10,
                 max_hold_secs: 3600,
                 hold_stop_loss_bps: dec!(50),
+                hold_exit: HoldExitConfig::default(),
                 triangles: Vec::new(),
             },
             scoring: default.scoring,
@@ -1777,6 +1904,7 @@ impl BotConfig {
                 max_held_positions: 10,
                 max_hold_secs: 3600,
                 hold_stop_loss_bps: dec!(50),
+                hold_exit: HoldExitConfig::default(),
                 triangles: Vec::new(),
             },
             scoring: ScoringConfig {
@@ -1939,6 +2067,7 @@ impl BotConfig {
                 max_held_positions: 10,
                 max_hold_secs: 3600,
                 hold_stop_loss_bps: dec!(50),
+                hold_exit: HoldExitConfig::default(),
                 triangles: Vec::new(),
             },
             scoring: ScoringConfig {
@@ -2025,6 +2154,42 @@ fn fill_exchange_credentials(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn slippage_cushion_floor_widens_thin_alts_but_not_majors_or_stables() {
+        // The hedge cushion is the per-leg distance the IOC crosses into the
+        // book. Thin/fast alts strand far more often than majors, so the floor
+        // must widen them while leaving deep/tight markets tight.
+        assert!(
+            min_slippage_cushion_bps("TIA/USDT") > min_slippage_cushion_bps("BTC/USDT"),
+            "thin alts must reserve a wider cushion than the majors"
+        );
+        assert!(
+            min_slippage_cushion_bps("BTC/USDT") >= min_slippage_cushion_bps("USDC/USDT"),
+            "stablecoin pairs stay the tightest of all"
+        );
+
+        // Effective cushion floors a too-tight positive request up to the
+        // family value, but never lowers a request already above it.
+        assert_eq!(
+            effective_slippage_cushion_bps("TIA/USDT", dec!(5)),
+            min_slippage_cushion_bps("TIA/USDT"),
+            "a 5 bps request on a thin alt is floored up to the family cushion"
+        );
+        assert_eq!(
+            effective_slippage_cushion_bps("TIA/USDT", dec!(50)),
+            dec!(50),
+            "a request above the floor is left as-is"
+        );
+
+        // An explicit 0 is the opt-out sentinel (idealized fills / backtests):
+        // honored, never overridden to the floor.
+        assert_eq!(
+            effective_slippage_cushion_bps("TIA/USDT", dec!(0)),
+            dec!(0),
+            "explicit zero cushion must be honored, not floored"
+        );
+    }
 
     #[test]
     fn min_price_scale_for_tracks_price_magnitude() {

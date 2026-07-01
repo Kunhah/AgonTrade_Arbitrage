@@ -121,7 +121,12 @@ fn default_quantity_scale() -> u32 {
 }
 
 fn default_slippage_tolerance_bps() -> Decimal {
-    rust_decimal_macros::dec!(5)
+    // Was 5 bps — too tight for anything but the majors. A 5 bps hedge IOC
+    // crosses nothing the moment the book ticks past it in the buy→sell gap,
+    // stranding the bought leg. 10 is a safer baseline floor; the per-symbol
+    // family floor (`config::min_slippage_cushion_bps`) raises it further for
+    // fast/thin symbols.
+    rust_decimal_macros::dec!(10)
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -217,6 +222,29 @@ pub struct ProfileExecutionRequest {
     /// this many bps below the price we paid. Default 50; 0 disables.
     #[serde(default = "default_hold_stop_loss_bps")]
     pub hold_stop_loss_bps: Decimal,
+    /// Advanced held-position exit: time-decaying exit target. Slides the
+    /// acceptable exit price from breakeven down toward the stop floor as the
+    /// position ages, so an unrecoverable hold exits at a small controlled loss
+    /// early instead of riding to the full stop. Default false (off). Needs
+    /// `max_hold_secs > 0`.
+    #[serde(default)]
+    pub hold_decay_to_stop: bool,
+    /// Advanced held-position exit: volatility-aware stop. Derives the stop
+    /// distance per liquidity family (thin alts cut sooner, majors ride
+    /// longer) instead of the flat `hold_stop_loss_bps`. Default false (off).
+    #[serde(default)]
+    pub hold_volatility_aware_stop: bool,
+    /// Advanced held-position exit: reverse-arb netting. Exits the inventory
+    /// when the holding venue's bid becomes the rich side of the cross-venue
+    /// book (clears a real reverse edge), capturing the spike. Default false
+    /// (off).
+    #[serde(default)]
+    pub hold_reverse_arb_netting: bool,
+    /// Advanced held-position exit: sell in this many equal tranches across
+    /// favourable ticks instead of all-at-once. `0`/`1` = off. Forced backstop
+    /// exits always dump the whole remainder. Default 0 (off).
+    #[serde(default)]
+    pub hold_ladder_tranches: u32,
     /// Triangular cycle definitions. Only meaningful when `execution_style`
     /// is `triangular`. Absent/empty for taker/maker profiles.
     #[serde(default)]
@@ -600,6 +628,12 @@ impl StoredArbitrageProfile {
                 max_held_positions: execution.max_held_positions,
                 max_hold_secs: execution.max_hold_secs,
                 hold_stop_loss_bps: execution.hold_stop_loss_bps,
+                hold_exit: crate::config::HoldExitConfig {
+                    decay_to_stop: execution.hold_decay_to_stop,
+                    volatility_aware_stop: execution.hold_volatility_aware_stop,
+                    reverse_arb_netting: execution.hold_reverse_arb_netting,
+                    ladder_tranches: execution.hold_ladder_tranches,
+                },
                 triangles: execution
                     .triangles
                     .iter()

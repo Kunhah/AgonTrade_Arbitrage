@@ -186,6 +186,15 @@ fn build_opportunity(
         return None;
     }
 
+    // Effective hedge cushion: profile tolerance floored by the symbol's
+    // liquidity family (`config::min_slippage_cushion_bps`). Kept in lockstep
+    // with `aggregator::build_opportunity` so the backtest gates and prices
+    // the cushion identically to the live engine.
+    let effective_slippage_bps = crate::config::effective_slippage_cushion_bps(
+        &config.symbol.0,
+        config.slippage_tolerance_bps,
+    );
+
     // Hard breakeven gate: the bot's IOC limits are priced into the book
     // by `slippage_tolerance_bps` on each leg, so the *actual* edge after
     // fills is at best `net_edge - 2 * slippage`. If that's negative, the
@@ -193,11 +202,7 @@ fn build_opportunity(
     // place it. Operator-toggleable via `ScoringConfig::require_breakeven_edge`
     // (default true; off is a footgun and not recommended).
     if scoring.require_breakeven_edge {
-        let slippage_bps_i64 = config
-            .slippage_tolerance_bps
-            .round_dp(0)
-            .to_i64()
-            .unwrap_or(0);
+        let slippage_bps_i64 = effective_slippage_bps.round_dp(0).to_i64().unwrap_or(0);
         if net_edge_bps_i64 < 2 * slippage_bps_i64 {
             return None;
         }
@@ -282,7 +287,7 @@ fn build_opportunity(
         net_edge_bps: Decimal::from(net_edge_bps_i64),
         buy_fee_bps: Decimal::from(buy_fee_bps),
         sell_fee_bps: Decimal::from(sell_fee_bps),
-        slippage_tolerance_bps: config.slippage_tolerance_bps,
+        slippage_tolerance_bps: effective_slippage_bps,
         max_quote_age: config.max_quote_age,
         // Raise the price_scale toward what this symbol's price magnitude needs
         // (so tick rounding doesn't dominate the edge on sub-dollar alts), then

@@ -865,14 +865,21 @@ fn build_opportunity(
         return None;
     }
 
+    // Effective hedge cushion: the profile's requested tolerance, floored by
+    // the symbol's liquidity family. Thin/fast alts get a wider cushion so the
+    // hedge IOC still crosses after a normal adverse tick in the buy→sell gap
+    // (the source of stranded legs → held-position dump losses). Computed once
+    // here so the breakeven gate reserves *exactly* what execution will price
+    // the IOC limit with (stored on the opportunity below).
+    let effective_slippage_bps = crate::config::effective_slippage_cushion_bps(
+        &config.symbol.0,
+        config.slippage_tolerance_bps,
+    );
+
     // Hard breakeven gate — see strategy.rs for the full rationale.
     // Toggleable via `ScoringConfig::require_breakeven_edge`.
     if scoring.require_breakeven_edge {
-        let slippage_bps_i64 = config
-            .slippage_tolerance_bps
-            .round_dp(0)
-            .to_i64()
-            .unwrap_or(0);
+        let slippage_bps_i64 = effective_slippage_bps.round_dp(0).to_i64().unwrap_or(0);
         if net_edge_bps_i64 < 2 * slippage_bps_i64 {
             return None;
         }
@@ -952,7 +959,7 @@ fn build_opportunity(
         net_edge_bps: Decimal::from(net_edge_bps_i64),
         buy_fee_bps: Decimal::from(buy_fee_bps),
         sell_fee_bps: Decimal::from(sell_fee_bps),
-        slippage_tolerance_bps: config.slippage_tolerance_bps,
+        slippage_tolerance_bps: effective_slippage_bps,
         max_quote_age: config.max_quote_age,
         // Already capped at construction time — see RuntimeSymbolConfig.
         price_scale: config.price_scale,
@@ -1438,15 +1445,21 @@ fn build_maker_candidate(
         return None;
     }
 
+    // Effective hedge cushion: profile tolerance floored by the symbol's
+    // liquidity family (see taker path + `config::min_slippage_cushion_bps`).
+    // The maker hedge IOC strands the same way a taker hedge does, so it needs
+    // the same family-aware cushion. Stored on the opportunity below so
+    // execution prices the hedge IOC with exactly what the gate reserved.
+    let effective_slippage_bps = crate::config::effective_slippage_cushion_bps(
+        &config.symbol.0,
+        config.slippage_tolerance_bps,
+    );
+
     // Breakeven gate. Unlike the taker pair, only ONE leg (the hedge) is a
     // taker IOC that eats the slippage cushion — the maker leg fills at its
     // resting limit. So a single slippage cushion must fit inside the edge.
     if scoring.require_breakeven_edge {
-        let slippage_bps_i64 = config
-            .slippage_tolerance_bps
-            .round_dp(0)
-            .to_i64()
-            .unwrap_or(0);
+        let slippage_bps_i64 = effective_slippage_bps.round_dp(0).to_i64().unwrap_or(0);
         if net_edge_bps_i64 < slippage_bps_i64 {
             return None;
         }
@@ -1507,7 +1520,7 @@ fn build_maker_candidate(
         net_edge_bps: Decimal::from(net_edge_bps_i64),
         buy_fee_bps: Decimal::from(buy_fee_bps),
         sell_fee_bps: Decimal::from(sell_fee_bps),
-        slippage_tolerance_bps: config.slippage_tolerance_bps,
+        slippage_tolerance_bps: effective_slippage_bps,
         max_quote_age: config.max_quote_age,
         price_scale: config.price_scale,
         detected_at: now,
