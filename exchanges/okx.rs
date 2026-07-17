@@ -54,7 +54,9 @@ impl OkxExchange {
             api_key,
             secret_key,
             passphrase,
-            base_url: "https://www.okx.com".to_string(),
+            // Adopt the latency optimizer's fastest measured mirror (e.g. the
+            // AWS endpoint) when CEX auto-adoption is enabled; else canonical.
+            base_url: crate::latency::resolve_cex_base_url("okx", "https://www.okx.com"),
             is_demo: false,
             order_ws: Arc::new(Mutex::new(None)),
         }

@@ -182,6 +182,28 @@ pub struct HeldBasis {
     pub newest_age_secs: i64,
 }
 
+/// A recorded Polymarket prediction-arb opportunity, as read back for the API
+/// (`GET /api/v1/prediction/opportunities`). Timestamps are epoch-ms for JSON
+/// consistency with the rest of the surface.
+#[derive(Debug, Clone, Serialize)]
+pub struct PredictionOpportunityRow {
+    pub opportunity_id: i64,
+    pub strategy: String,
+    pub side: String,
+    pub market_id: String,
+    pub question: String,
+    pub neg_risk: bool,
+    pub legs: Value,
+    pub cost_per_set: Decimal,
+    pub gross_edge_bps: Decimal,
+    pub net_edge_bps: Decimal,
+    pub sets: Decimal,
+    pub notional_usd: Decimal,
+    pub est_profit_usd: Decimal,
+    pub detected_at_ms: i64,
+    pub recorded_at_ms: i64,
+}
+
 #[derive(Clone)]
 pub struct PgClient {
     pool: PgPool,
@@ -448,6 +470,14 @@ impl PgClient {
                 "0009_carry_last_accrual.sql",
                 include_str!("../migrations/0009_carry_last_accrual.sql"),
             ),
+            (
+                "0010_prediction_opportunities.sql",
+                include_str!("../migrations/0010_prediction_opportunities.sql"),
+            ),
+            (
+                "0011_prediction_bots.sql",
+                include_str!("../migrations/0011_prediction_bots.sql"),
+            ),
         ];
         for (name, sql) in migrations {
             let statements = split_sql_statements(sql);
@@ -476,7 +506,12 @@ impl PgClient {
     pub async fn ensure_recent_partitions(&self) -> Result<()> {
         let now = Utc::now();
         let next_month = now + chrono::Duration::days(31);
-        for table in ["opportunities", "trades", "conversions"] {
+        for table in [
+            "opportunities",
+            "trades",
+            "conversions",
+            "prediction_opportunities",
+        ] {
             for anchor in [now, next_month] {
                 sqlx::query("SELECT ensure_monthly_partition($1, $2)")
                     .bind(table)
@@ -893,6 +928,217 @@ impl PgClient {
         .await
         .context("failed to insert opportunity")?;
         Ok(row.try_get::<i64, _>("opportunity_id")?)
+    }
+
+    /// Persist a Polymarket prediction-arb opportunity. `bot_id`/`user_id` scope
+    /// it to the bot that found it (both `None` for the system-wide env scanner).
+    /// Returns the assigned `opportunity_id`.
+    pub async fn record_prediction_opportunity(
+        &self,
+        opp: &crate::prediction::PredictionOpportunity,
+        bot_id: Option<Uuid>,
+        user_id: Option<&str>,
+    ) -> Result<i64> {
+        let side = match opp.side {
+            crate::prediction::PredictionSide::Buy => "buy",
+            crate::prediction::PredictionSide::Sell => "sell",
+        };
+        let legs = serde_json::to_value(&opp.legs).context("failed to serialize legs")?;
+        let row = sqlx::query(
+            r#"
+            INSERT INTO prediction_opportunities (
+                strategy, side, market_id, question, neg_risk, legs,
+                cost_per_set, gross_edge_bps, net_edge_bps, sets,
+                notional_usd, est_profit_usd, bot_id, user_id
+            ) VALUES (
+                $1, $2, $3, $4, $5, $6::jsonb, $7, $8, $9, $10, $11, $12, $13, $14
+            )
+            RETURNING opportunity_id
+            "#,
+        )
+        .bind(opp.strategy.as_str())
+        .bind(side)
+        .bind(&opp.market_id)
+        .bind(&opp.question)
+        .bind(opp.neg_risk)
+        .bind(legs)
+        .bind(opp.cost_per_set)
+        .bind(opp.gross_edge_bps)
+        .bind(opp.net_edge_bps)
+        .bind(opp.sets)
+        .bind(opp.notional_usd)
+        .bind(opp.est_profit_usd)
+        .bind(bot_id)
+        .bind(user_id)
+        .fetch_one(&self.pool)
+        .await
+        .context("failed to insert prediction opportunity")?;
+        Ok(row.try_get::<i64, _>("opportunity_id")?)
+    }
+
+    // --- Prediction bots (per-user Polymarket prediction-arb bots) ---------
+
+    /// Create or update a prediction bot (upsert by `bot_id`).
+    pub async fn upsert_prediction_bot(&self, bot: &crate::prediction::PredictionBot) -> Result<()> {
+        let config =
+            serde_json::to_value(&bot.config).context("failed to serialize bot config")?;
+        sqlx::query(
+            r#"
+            INSERT INTO prediction_bots (bot_id, user_id, name, is_active, paper, config, updated_at)
+            VALUES ($1, $2, $3, $4, $5, $6::jsonb, now())
+            ON CONFLICT (bot_id) DO UPDATE SET
+                name = EXCLUDED.name,
+                is_active = EXCLUDED.is_active,
+                paper = EXCLUDED.paper,
+                config = EXCLUDED.config,
+                updated_at = now()
+            "#,
+        )
+        .bind(bot.bot_id)
+        .bind(&bot.user_id)
+        .bind(&bot.name)
+        .bind(bot.is_active)
+        .bind(bot.paper)
+        .bind(config)
+        .execute(&self.pool)
+        .await
+        .context("failed to upsert prediction bot")?;
+        Ok(())
+    }
+
+    /// List a user's prediction bots, newest first.
+    pub async fn list_prediction_bots(
+        &self,
+        user_id: &str,
+    ) -> Result<Vec<crate::prediction::PredictionBot>> {
+        let rows = sqlx::query(
+            r#"
+            SELECT bot_id, user_id, name, is_active, paper, config, created_at, updated_at
+            FROM prediction_bots WHERE user_id = $1 ORDER BY created_at DESC
+            "#,
+        )
+        .bind(user_id)
+        .fetch_all(&self.pool)
+        .await
+        .context("failed to list prediction bots")?;
+        rows.into_iter().map(row_to_prediction_bot).collect()
+    }
+
+    /// Every active prediction bot across all users — the runner's work list.
+    pub async fn active_prediction_bots(&self) -> Result<Vec<crate::prediction::PredictionBot>> {
+        let rows = sqlx::query(
+            r#"
+            SELECT bot_id, user_id, name, is_active, paper, config, created_at, updated_at
+            FROM prediction_bots WHERE is_active = TRUE
+            "#,
+        )
+        .fetch_all(&self.pool)
+        .await
+        .context("failed to load active prediction bots")?;
+        rows.into_iter().map(row_to_prediction_bot).collect()
+    }
+
+    /// Fetch one bot scoped to its owner (authorization guard).
+    pub async fn get_prediction_bot(
+        &self,
+        bot_id: Uuid,
+        user_id: &str,
+    ) -> Result<Option<crate::prediction::PredictionBot>> {
+        let row = sqlx::query(
+            r#"
+            SELECT bot_id, user_id, name, is_active, paper, config, created_at, updated_at
+            FROM prediction_bots WHERE bot_id = $1 AND user_id = $2
+            "#,
+        )
+        .bind(bot_id)
+        .bind(user_id)
+        .fetch_optional(&self.pool)
+        .await
+        .context("failed to fetch prediction bot")?;
+        row.map(row_to_prediction_bot).transpose()
+    }
+
+    /// Flip a bot's active flag (owner-scoped). Returns false if not found.
+    pub async fn set_prediction_bot_active(
+        &self,
+        bot_id: Uuid,
+        user_id: &str,
+        is_active: bool,
+    ) -> Result<bool> {
+        let res = sqlx::query(
+            "UPDATE prediction_bots SET is_active = $3, updated_at = now() \
+             WHERE bot_id = $1 AND user_id = $2",
+        )
+        .bind(bot_id)
+        .bind(user_id)
+        .bind(is_active)
+        .execute(&self.pool)
+        .await
+        .context("failed to set prediction bot active")?;
+        Ok(res.rows_affected() > 0)
+    }
+
+    /// Delete a bot (owner-scoped). Returns false if not found.
+    pub async fn delete_prediction_bot(&self, bot_id: Uuid, user_id: &str) -> Result<bool> {
+        let res = sqlx::query("DELETE FROM prediction_bots WHERE bot_id = $1 AND user_id = $2")
+            .bind(bot_id)
+            .bind(user_id)
+            .execute(&self.pool)
+            .await
+            .context("failed to delete prediction bot")?;
+        Ok(res.rows_affected() > 0)
+    }
+
+    /// The most recent prediction-arb opportunities, newest first, filtered to
+    /// those clearing `min_net_edge_bps`. `limit` is clamped to [1, 200].
+    pub async fn list_prediction_opportunities(
+        &self,
+        limit: i64,
+        min_net_edge_bps: Decimal,
+    ) -> Result<Vec<PredictionOpportunityRow>> {
+        let limit = limit.clamp(1, 200);
+        let rows = sqlx::query(
+            r#"
+            SELECT opportunity_id, strategy, side, market_id, question, neg_risk,
+                   legs, cost_per_set, gross_edge_bps, net_edge_bps, sets,
+                   notional_usd, est_profit_usd, detected_at, recorded_at
+            FROM prediction_opportunities
+            WHERE net_edge_bps >= $1
+            ORDER BY recorded_at DESC
+            LIMIT $2
+            "#,
+        )
+        .bind(min_net_edge_bps)
+        .bind(limit)
+        .fetch_all(&self.pool)
+        .await
+        .context("failed to list prediction opportunities")?;
+
+        rows.into_iter()
+            .map(|row| {
+                Ok(PredictionOpportunityRow {
+                    opportunity_id: row.try_get("opportunity_id")?,
+                    strategy: row.try_get("strategy")?,
+                    side: row.try_get("side")?,
+                    market_id: row.try_get("market_id")?,
+                    question: row.try_get("question")?,
+                    neg_risk: row.try_get("neg_risk")?,
+                    legs: row.try_get("legs")?,
+                    cost_per_set: row.try_get("cost_per_set")?,
+                    gross_edge_bps: row.try_get("gross_edge_bps")?,
+                    net_edge_bps: row.try_get("net_edge_bps")?,
+                    sets: row.try_get("sets")?,
+                    notional_usd: row.try_get("notional_usd")?,
+                    est_profit_usd: row.try_get("est_profit_usd")?,
+                    detected_at_ms: row
+                        .try_get::<DateTime<Utc>, _>("detected_at")?
+                        .timestamp_millis(),
+                    recorded_at_ms: row
+                        .try_get::<DateTime<Utc>, _>("recorded_at")?
+                        .timestamp_millis(),
+                })
+            })
+            .collect()
     }
 
     /// Persist a newly-opened carry position; returns its `carry_id`.
@@ -1608,6 +1854,26 @@ fn row_to_arbitrage_profile(row: sqlx::postgres::PgRow) -> Result<StoredArbitrag
         execution_json: execution.to_string(),
         scoring_json: scoring.to_string(),
         metadata_json: metadata.to_string(),
+        created_at_ms: created.timestamp_millis(),
+        updated_at_ms: updated.timestamp_millis(),
+    })
+}
+
+fn row_to_prediction_bot(
+    row: sqlx::postgres::PgRow,
+) -> Result<crate::prediction::PredictionBot> {
+    let config_json: Value = row.try_get("config")?;
+    let config = serde_json::from_value(config_json)
+        .context("failed to deserialize prediction bot config")?;
+    let created: DateTime<Utc> = row.try_get("created_at")?;
+    let updated: DateTime<Utc> = row.try_get("updated_at")?;
+    Ok(crate::prediction::PredictionBot {
+        bot_id: row.try_get("bot_id")?,
+        user_id: row.try_get("user_id")?,
+        name: row.try_get("name")?,
+        is_active: row.try_get("is_active")?,
+        paper: row.try_get("paper")?,
+        config,
         created_at_ms: created.timestamp_millis(),
         updated_at_ms: updated.timestamp_millis(),
     })

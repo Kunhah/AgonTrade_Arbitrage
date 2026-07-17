@@ -21,6 +21,7 @@ pub mod gas_oracle;
 pub mod import;
 pub mod latency;
 pub mod mock;
+pub mod prediction;
 pub mod record;
 pub mod risk;
 pub mod shadow;

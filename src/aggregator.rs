@@ -3,14 +3,16 @@ use crate::config::{
     venue_max_quantity_scale, venue_min_notional_quote,
 };
 use crate::domain::{
-    ArbOpportunity, ExchangeId, ExecutionPlan, MarketEvent, PathKey, Quote, Side, Symbol,
+    ArbOpportunity, ExchangeId, ExecutionFeedback, ExecutionPlan, ExecutionStatus, MarketEvent,
+    PathKey, Quote, Side, Symbol,
 };
 use crate::scoring::{PathStats, ScoringConfig};
 use crate::venue_filters::SymbolFilters;
 use crate::gas_oracle::GasCostMap;
 use rust_decimal::Decimal;
 use rust_decimal::prelude::ToPrimitive;
-use std::collections::{BTreeSet, HashMap};
+use rust_decimal_macros::dec;
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -53,31 +55,68 @@ fn frozen_after(max_quote_age: Duration) -> Duration {
 /// gate and the same phantom edge re-fired every cooldown — the dominant cause
 /// of implausible per-minute paper P&L. A move below this bar is treated as the
 /// same opportunity re-quoted, not a new one. ~2 bps.
-const REFIRE_MIN_MOVE_BPS: f64 = 2.0;
+const REFIRE_MIN_MOVE_BPS: Decimal = dec!(2);
 
-/// Combined absolute top-of-book move, in bps, between two fires of a path: the
-/// buy leg's ask move plus the sell leg's bid move. Drives the re-fire gate. A
-/// leg absent from either fire (defensive `None`) or a non-positive prior price
-/// contributes nothing.
-fn move_bps(
+/// Companion floor to [`REFIRE_MIN_MOVE_BPS`], denominated in the symbol's own
+/// price ticks (summed across both executing touches). The bps floor alone is
+/// defeated on low-priced symbols: on a sub-dollar alt one tick already exceeds
+/// 2 bps (WLD at ~$0.42 with a 0.0001 tick is ~2.4 bps/tick), so ordinary
+/// single-tick top-of-book flicker re-armed the gate every cooldown and the
+/// same displayed spread was harvested as a fresh trade each second — the
+/// dominant inflation in weekly paper P&L. Requiring ≥2 ticks combined means a
+/// lone one-tick jitter on either leg can never re-arm the path by itself.
+/// Both floors must clear before a re-fire (the binding one is whichever is
+/// larger for the symbol's price magnitude).
+const REFIRE_MIN_MOVE_TICKS: Decimal = dec!(2);
+
+/// How long a path is barred from re-firing after a trade on it actually
+/// FILLED (any leg consumed book liquidity), regardless of price movement.
+/// Models market impact that paper mode otherwise lacks: a real fill consumes
+/// the displayed touch liquidity (and a real, visible cross-venue edge is
+/// arbed away by competitors in well under a second), but the paper book is
+/// untouched, so without this the same persistent dislocation is farmable
+/// every cooldown. After the dwell the path additionally needs a genuine touch
+/// move off the filled prices (see [`same_book_requote`]) before it may fire
+/// again. Only armed by execution feedback (`on_execution_feedback`); the
+/// backtester never feeds fills back, so its replay path is untouched.
+const POST_FILL_DWELL: Duration = Duration::from_secs(5);
+
+/// Safety timeout on the per-path in-flight guard. While a path has an
+/// execution outstanding (emitted but no feedback yet), it is barred from
+/// re-emitting — the executor runs paths concurrently, so without this a
+/// persistent displayed dislocation is dispatched several times in the same
+/// second (the burst pattern that survives the re-fire/dwell gates: the price
+/// jitters enough to pass the move gate, but the first fill's feedback — which
+/// arms the post-fill dwell — hasn't returned yet). Live, the first order's
+/// fill moves the book before the second is sent; paper mode has no such
+/// impact, so this guard stands in for it. The timeout only matters if a
+/// feedback message is ever lost: it caps how long a path can stay wrongly
+/// blocked, comfortably above any single execution (maker TTL + hedge +
+/// latency).
+const IN_FLIGHT_TIMEOUT: Duration = Duration::from_secs(15);
+
+/// True when the combined top-of-book move between two `(buy ask, sell bid)`
+/// touch snapshots clears NEITHER re-fire floor — i.e. we can prove this is the
+/// same book re-quoted, not a fresh edge. Two floors, both required:
+/// [`REFIRE_MIN_MOVE_BPS`] catches jitter on high-priced symbols (where one
+/// tick is a tiny fraction of a bp) and [`REFIRE_MIN_MOVE_TICKS`] catches it on
+/// low-priced ones (where one tick alone exceeds the bps bar). `false` when any
+/// touch is unmeasurable — we only suppress what we can prove. Drives both the
+/// re-fire gate and the post-fill dwell's price-move condition.
+fn same_book_requote(
     prev: (Option<Decimal>, Option<Decimal>),
-    curr: (Option<Decimal>, Option<Decimal>),
-) -> f64 {
-    fn leg_move(prev: Option<Decimal>, curr: Option<Decimal>) -> f64 {
-        match (prev, curr) {
-            (Some(p), Some(c)) if p > Decimal::ZERO => {
-                let p = p.to_f64().unwrap_or(0.0);
-                let c = c.to_f64().unwrap_or(0.0);
-                if p > 0.0 {
-                    ((c - p).abs() / p) * 10_000.0
-                } else {
-                    0.0
-                }
-            }
-            _ => 0.0,
-        }
-    }
-    leg_move(prev.0, curr.0) + leg_move(prev.1, curr.1)
+    cur: (Option<Decimal>, Option<Decimal>),
+    price_scale: u32,
+) -> bool {
+    let (Some(pb), Some(cb), Some(ps), Some(cs)) = (prev.0, cur.0, prev.1, cur.1) else {
+        return false;
+    };
+    let moved_bps = mid_move_bps(pb, cb) + mid_move_bps(ps, cs);
+    // `price_scale` is the symbol's effective tick exponent (venue tickSize ∩
+    // family cap), so 10^-scale is the real minimum price increment.
+    let tick = Decimal::new(1, price_scale);
+    let moved_ticks = ((cb - pb).abs() + (cs - ps).abs()) / tick;
+    moved_bps < REFIRE_MIN_MOVE_BPS || moved_ticks < REFIRE_MIN_MOVE_TICKS
 }
 
 /// How far a single venue's mid may sit off the cross-venue consensus before it
@@ -114,6 +153,42 @@ fn median(mut values: Vec<i64>) -> Option<i64> {
 /// How often the stale/off-peg rejection diagnostic may log. Throttled like
 /// the near-miss log since the check runs per quote tick.
 const STALE_LOG_EVERY: Duration = Duration::from_secs(15);
+
+/// EWMA weight for the per-venue live-volatility estimate (see
+/// [`QuoteLevel::vol_bps_per_sec`]). One observation contributes 25%, so a
+/// single spike decays over ~4–5 subsequent calm updates and a lone jump can't
+/// permanently poison a symbol's cushion.
+const VOL_EWMA_ALPHA: Decimal = dec!(0.25);
+
+/// Floor on the inter-update interval used when converting an observed mid
+/// move into a per-second rate. Two updates that arrive (nearly)
+/// back-to-back would otherwise divide by ~zero and register an absurd
+/// rate; clamping to 50 ms (a realistic fast feed interval) bounds the
+/// contribution of any single observation.
+const VOL_SAMPLE_FLOOR_MS: i64 = 50;
+
+/// How much of one second of measured volatility the adaptive cushion must
+/// cover. The stranding window (buy fill → hedge IOC arrival) is a couple
+/// hundred ms; half a second of drift is a conservative cover for it.
+const VOL_CUSHION_WINDOW_SECS: Decimal = dec!(0.5);
+
+/// Ceiling on the volatility-derived cushion term, in bps. Beyond this the
+/// tape is moving so fast that no cushion honestly protects a sequential
+/// two-leg fill — the breakeven gate (which scales with the cushion) will
+/// demand a correspondingly huge edge, effectively pausing entries on that
+/// symbol until it calms. Keeps a burst from demanding a 500 bps edge.
+const VOL_CUSHION_MAX_BPS: Decimal = dec!(50);
+
+/// Relative mid move (bps) between two prices for the live-volatility EWMA.
+/// Self-contained (the crate's `move_bps` is an f64 two-leg helper for the
+/// re-fire gate) so the cushion math stays in `Decimal`. `0` when the basis
+/// is non-positive.
+fn mid_move_bps(prev: Decimal, cur: Decimal) -> Decimal {
+    if prev <= Decimal::ZERO {
+        return Decimal::ZERO;
+    }
+    ((cur - prev).abs() / prev) * dec!(10_000)
+}
 
 /// Gas cost of a venue's leg expressed in bps against the trade notional.
 /// On-chain venues carry a fixed per-fill gas cost (quote currency); a fixed
@@ -165,6 +240,24 @@ pub struct Aggregator {
     books: HashMap<Symbol, AggregatedBook>,
     cooldowns: HashMap<(Symbol, ExchangeId, ExchangeId), LastFire>,
     cooldown: Duration,
+    /// Per-path bar on re-taking a path until [`POST_FILL_DWELL`] elapses AND
+    /// the touch has moved off the prices the last fill traded at. Armed only
+    /// by execution feedback (`on_execution_feedback`); models the market
+    /// impact paper mode lacks. Keyed identically to `cooldowns`.
+    fill_dwells: HashMap<(Symbol, ExchangeId, ExchangeId), LastFire>,
+    /// Effective post-fill dwell. [`POST_FILL_DWELL`] in production; settable
+    /// to zero in tests via [`Aggregator::set_post_fill_dwell`] to isolate the
+    /// price-move half of the post-fill gate from the timer.
+    post_fill_dwell: Duration,
+    /// Paths with an execution currently outstanding (emitted, no feedback
+    /// yet), keyed the same as `cooldowns`, valued by emit time. A path here
+    /// is barred from re-emitting until its feedback clears it (or
+    /// [`IN_FLIGHT_TIMEOUT`] lapses). This is what stops the executor's
+    /// concurrent workers from dispatching the *same* persistent dislocation
+    /// several times before the first fill's feedback can arm the post-fill
+    /// dwell. Armed at emit, cleared by [`Aggregator::on_execution_feedback`]
+    /// on any terminal status. Empty in backtests (no feedback, cooldown 0).
+    in_flight: HashMap<(Symbol, ExchangeId, ExchangeId), Instant>,
     /// Taker (default) or Maker. In maker mode `on_market_event` emits
     /// [`ExecutionPlan::MakerThenHedge`] opportunities instead of the
     /// classic cross-venue taker pair.
@@ -213,6 +306,18 @@ pub struct Aggregator {
     /// so the gate is correct before (and if) the oracle ever runs. The hot path
     /// takes a cheap read-lock snapshot once per tick.
     gas_costs_usd: GasCostMap,
+    /// Edge-proportional sizing cap (see [`crate::config::edge_size_multiplier`]).
+    /// `1` = flat legacy sizing. Builder-set from
+    /// `ExecutionConfig::edge_sizing_max_multiplier`.
+    edge_sizing_max_multiplier: Decimal,
+    /// Venue ids whose market is a derivative (perp/futures). Quotes from
+    /// these venues are stamped [`QuoteLevel::is_derivative`] at intake and
+    /// thereby excluded from instant taker/maker pairing and the outlier
+    /// consensus (see that field's doc for why). Built in `app.rs` from
+    /// [`crate::venue::Venue::is_derivative`]; left empty when the profile
+    /// opts into `allow_derivative_instant_arb` — and in tests, which then
+    /// behave exactly as before.
+    derivative_venues: HashSet<ExchangeId>,
 }
 
 #[derive(Debug, Default)]
@@ -275,6 +380,32 @@ struct QuoteLevel {
     /// signature of a thin / heartbeating feed (a stale market masquerading
     /// as fresh), which produces phantom, persistent cross-venue gaps.
     price_changed_at: Instant,
+    /// EWMA of this venue's mid-price move rate, in bps per second — the live
+    /// volatility measure behind the adaptive slippage cushion. Updated on
+    /// every `upsert` from the previous level's mid + observation time
+    /// (calm/heartbeat re-quotes pull it toward zero). Starts at zero for the
+    /// venue's first quote, so a symbol behaves exactly as before until it
+    /// has demonstrated real movement.
+    vol_bps_per_sec: Decimal,
+    /// True when this leg's venue trades a derivative market (perp/futures)
+    /// rather than spot. Stamped at quote intake from the venue set the
+    /// aggregator is built with. A derivative leg is excluded from instant
+    /// taker/maker pairing and from the outlier-gate consensus: its gap vs
+    /// spot is the *basis* (funding-compensated, realized only at
+    /// convergence), so "arbitraging" it books unrealizable profit — and its
+    /// legitimately-offset mid would drag the consensus median that polices
+    /// the true spot venues. Basis capture belongs to the carry strategy.
+    is_derivative: bool,
+}
+
+impl QuoteLevel {
+    /// The volatility term of the effective slippage cushion: enough bps to
+    /// cover [`VOL_CUSHION_WINDOW_SECS`] of this venue's measured move rate,
+    /// capped at [`VOL_CUSHION_MAX_BPS`]. Zero on a calm book — the static
+    /// family floor then binds, exactly the pre-adaptive behaviour.
+    fn vol_cushion_bps(&self) -> Decimal {
+        (self.vol_bps_per_sec * VOL_CUSHION_WINDOW_SECS).min(VOL_CUSHION_MAX_BPS)
+    }
 }
 
 /// Record of the last time a given arb path fired, for the per-path
@@ -365,6 +496,9 @@ impl Aggregator {
             books: HashMap::new(),
             cooldowns: HashMap::new(),
             cooldown: Duration::from_millis(500),
+            fill_dwells: HashMap::new(),
+            post_fill_dwell: POST_FILL_DWELL,
+            in_flight: HashMap::new(),
             execution_style: ExecutionStyle::Taker,
             maker_fees_bps: HashMap::new(),
             maker_improve_ticks: 0,
@@ -374,7 +508,30 @@ impl Aggregator {
             pending_near_miss: None,
             triangles: Vec::new(),
             gas_costs_usd: Arc::new(std::sync::RwLock::new(HashMap::new())),
+            edge_sizing_max_multiplier: Decimal::ONE,
+            derivative_venues: HashSet::new(),
         }
+    }
+
+    /// Opt into edge-proportional sizing: opportunities whose net edge is N×
+    /// their entry bar ask for up to `min(N, max_multiplier)` × the base
+    /// notional (still clamped by depth / filters / risk caps downstream).
+    /// `≤ 1` keeps flat sizing. Builder-chained from `app.rs`/`backtest.rs`
+    /// off `ExecutionConfig::edge_sizing_max_multiplier`.
+    pub fn with_edge_sizing_max_multiplier(mut self, max_multiplier: Decimal) -> Self {
+        self.edge_sizing_max_multiplier = max_multiplier;
+        self
+    }
+
+    /// Name the venues whose market is a derivative (perp/futures) so their
+    /// legs are kept out of instant taker/maker pairing and the outlier
+    /// consensus — a derivative's gap vs spot is basis, not capturable-now
+    /// edge (see [`QuoteLevel::is_derivative`]). Pass an empty set to allow
+    /// derivative pairing (the `allow_derivative_instant_arb` escape hatch).
+    /// Builder-chained from app.rs.
+    pub fn with_derivative_venues(mut self, venues: HashSet<ExchangeId>) -> Self {
+        self.derivative_venues = venues;
+        self
     }
 
     /// Opt this aggregator into triangular detection. `triangles` are the cycle
@@ -443,6 +600,59 @@ impl Aggregator {
         self.cooldown = cooldown;
     }
 
+    /// Override the post-fill dwell (defaults to [`POST_FILL_DWELL`]). Exists
+    /// so tests can isolate the dwell timer from the price-move half of the
+    /// post-fill gate.
+    pub fn set_post_fill_dwell(&mut self, dwell: Duration) {
+        self.post_fill_dwell = dwell;
+    }
+
+    /// Feed an execution result back into the detector. Any outcome that
+    /// actually consumed book liquidity (at least one leg filled) arms the
+    /// post-fill dwell for its path: the path may not re-fire until
+    /// [`POST_FILL_DWELL`] has elapsed AND the touch has genuinely moved off
+    /// the prices this fill traded against. Outcomes that filled nothing
+    /// (`Skipped`, `Failed`) change nothing — the book was never touched, so
+    /// the ordinary cooldown/move gates remain the right bar. Called from the
+    /// app's feedback loop; the backtester intentionally does not call this.
+    pub fn on_execution_feedback(&mut self, feedback: &ExecutionFeedback) {
+        let key = (
+            feedback.path.symbol.clone(),
+            feedback.path.buy_exchange.clone(),
+            feedback.path.sell_exchange.clone(),
+        );
+        // The execution is done (whatever the outcome), so this path is no
+        // longer in flight — clear the guard regardless of status so a
+        // skipped/failed attempt doesn't leave the path blocked until the
+        // safety timeout.
+        self.in_flight.remove(&key);
+
+        match feedback.status {
+            ExecutionStatus::Success
+            | ExecutionStatus::BuyOnlyHedged
+            | ExecutionStatus::SellOnlyHedged
+            | ExecutionStatus::BuyOnlyHeld => {}
+            // Nothing filled — the book was never touched, so no post-fill
+            // dwell. The ordinary cooldown/move gates remain the right bar.
+            ExecutionStatus::Skipped | ExecutionStatus::Failed => return,
+        }
+        // Anchor on the detection-time touch (the ask we bought against, the
+        // bid we sold into) — the same basis the re-fire gate compares future
+        // touches to. Executed prices carry the slippage cushion and would
+        // skew the "has the book moved" comparison.
+        let fire_prices = (
+            Some(feedback.trade.buy_price),
+            Some(feedback.trade.sell_price),
+        );
+        self.fill_dwells.insert(
+            key,
+            LastFire {
+                at: Instant::now(),
+                fire_prices,
+            },
+        );
+    }
+
     pub fn on_market_event(
         &mut self,
         event: MarketEvent,
@@ -481,6 +691,10 @@ impl Aggregator {
                 // Seed with the receive time; `upsert` carries forward the prior
                 // change time when the price is unchanged from the last tick.
                 price_changed_at: quote.observed_at,
+                // Seed at zero; `upsert` computes the EWMA from the previous
+                // level's mid + observation time.
+                vol_bps_per_sec: Decimal::ZERO,
+                is_derivative: self.derivative_venues.contains(&exchange),
                 quote,
             };
             self.books
@@ -581,6 +795,13 @@ impl Aggregator {
                 if book.is_outlier_venue(&exchange, config.max_quote_age) {
                     return None;
                 }
+                // A derivative (perp/futures) leg never forms an instant pair:
+                // its gap vs spot is basis, not capturable-now edge. The
+                // counterparty search below also filters derivative levels, so
+                // between the two checks no pair can include one.
+                if latest.is_derivative {
+                    return None;
+                }
                 match best_candidate(
                     [
                         book.best_bid_excluding(&exchange, config.max_quote_age)
@@ -594,6 +815,7 @@ impl Aggregator {
                                     now,
                                     path_stats,
                                     scoring,
+                                                                   self.edge_sizing_max_multiplier,
                                 )
                             }),
                         book.best_ask_excluding(&exchange, config.max_quote_age)
@@ -607,6 +829,7 @@ impl Aggregator {
                                     now,
                                     path_stats,
                                     scoring,
+                                                                   self.edge_sizing_max_multiplier,
                                 )
                             }),
                     ]
@@ -664,6 +887,7 @@ impl Aggregator {
                     path_stats,
                     scoring,
                     self.maker_improve_ticks,
+                    self.edge_sizing_max_multiplier,
                 ) {
                     Some(opportunity) => opportunity,
                     None => {
@@ -750,29 +974,67 @@ impl Aggregator {
                 return None;
             }
             // Price-movement gate. Even once the timer lapses, refuse to
-            // re-fire unless the two executing touches have moved at least a
-            // small combined threshold since the last fire. A sub-threshold
-            // move (e.g. a single-tick jitter on a thin/heartbeating feed) is
-            // the same opportunity re-quoted, not a new one. Re-trading it
-            // churns paper fills endlessly and, live, books losses on a phantom
-            // edge after the real book has already moved away from the cached
-            // quote. Scoped to live mode (`cooldown > 0`): the backtester runs
-            // with a ZERO wall-clock cooldown and enforces its own recorded-time
-            // gating, so its replay path is left byte-for-byte unchanged.
+            // re-fire the *same* edge: if the two executing touches have moved
+            // less than BOTH re-fire floors (bps AND ticks — see
+            // `same_book_requote`) combined since the last fire, this is the
+            // same opportunity re-quoted by a thin/heartbeating feed, not a new
+            // one. The bps-only predecessor was defeated on low-priced symbols
+            // where a single tick exceeds 2 bps. Scoped to live/paper mode
+            // (`cooldown > 0`): the backtester runs with a ZERO wall-clock
+            // cooldown and its own recorded-time gating, so its replay path is
+            // left byte-for-byte unchanged.
             if self.cooldown > Duration::ZERO
-                && move_bps(last.fire_prices, fire_prices) < REFIRE_MIN_MOVE_BPS
+                && same_book_requote(last.fire_prices, fire_prices, config.price_scale)
             {
                 return None;
             }
         }
 
+        // Post-fill dwell: a path whose last trade actually FILLED is barred
+        // until the dwell lapses, and after that until the touch has genuinely
+        // moved off the prices we filled at. This is the market impact paper
+        // mode lacks — without it one persistent displayed dislocation is
+        // harvested as a "new" profitable trade every cooldown (the WLD/ENA
+        // burst pattern that inflated weekly paper P&L). Live, it also stops
+        // the bot from immediately re-chasing a book its own fill just moved.
+        // Same live/paper scoping; `fill_dwells` is only ever armed by
+        // execution feedback, which the backtester doesn't wire up.
+        if self.cooldown > Duration::ZERO {
+            if let Some(fill) = self.fill_dwells.get(&cooldown_key) {
+                if fill.at.elapsed() < self.post_fill_dwell
+                    || same_book_requote(fill.fire_prices, fire_prices, config.price_scale)
+                {
+                    return None;
+                }
+            }
+        }
+
+        // In-flight guard: the executor runs paths concurrently, so a path that
+        // was just emitted may still be executing when the next tick arrives.
+        // The post-fill dwell above can't stop the duplicate because it only
+        // arms once the fill's feedback returns — which, for a maker leg that
+        // rests up to its TTL, is seconds later. Bar the path until its
+        // outstanding execution reports back (or the safety timeout lapses).
+        // Live scoping only (`cooldown > 0`); the backtester wires no feedback
+        // so this map would never clear.
+        if self.cooldown > Duration::ZERO {
+            if let Some(emitted_at) = self.in_flight.get(&cooldown_key) {
+                if emitted_at.elapsed() < IN_FLIGHT_TIMEOUT {
+                    return None;
+                }
+            }
+        }
+
         self.cooldowns.insert(
-            cooldown_key,
+            cooldown_key.clone(),
             LastFire {
                 at: now,
                 fire_prices,
             },
         );
+        if self.cooldown > Duration::ZERO {
+            self.in_flight.insert(cooldown_key, now);
+        }
 
         // Freshness diagnostic on the emitted opportunity: show each leg's age
         // and how long its price has been unchanged. A leg whose price has sat
@@ -811,6 +1073,7 @@ fn build_opportunity(
     now: Instant,
     path_stats: &HashMap<PathKey, PathStats>,
     scoring: &ScoringConfig,
+    edge_sizing_max_multiplier: Decimal,
 ) -> Option<ArbOpportunity> {
     if buy_quote.ask_ticks <= 0 || sell_quote.bid_ticks <= 0 {
         return None;
@@ -875,14 +1138,26 @@ fn build_opportunity(
         &config.symbol.0,
         config.slippage_tolerance_bps,
     );
+    // Adaptive volatility term: when either leg's venue is measurably moving,
+    // the cushion must additionally cover ~half a second of that drift (the
+    // hedge-race window). Calm books contribute zero, so the static family
+    // floor binds exactly as before. Honors the explicit-0 opt-out the same
+    // way the family floor does (an idealized-fill profile stays idealized).
+    let effective_slippage_bps = if effective_slippage_bps > Decimal::ZERO {
+        effective_slippage_bps.max(
+            buy_quote
+                .vol_cushion_bps()
+                .max(sell_quote.vol_cushion_bps()),
+        )
+    } else {
+        effective_slippage_bps
+    };
 
     // Hard breakeven gate — see strategy.rs for the full rationale.
     // Toggleable via `ScoringConfig::require_breakeven_edge`.
-    if scoring.require_breakeven_edge {
-        let slippage_bps_i64 = effective_slippage_bps.round_dp(0).to_i64().unwrap_or(0);
-        if net_edge_bps_i64 < 2 * slippage_bps_i64 {
-            return None;
-        }
+    let slippage_bps_i64 = effective_slippage_bps.round_dp(0).to_i64().unwrap_or(0);
+    if scoring.require_breakeven_edge && net_edge_bps_i64 < 2 * slippage_bps_i64 {
+        return None;
     }
 
     let path_key = PathKey {
@@ -891,21 +1166,11 @@ fn build_opportunity(
         sell_exchange: sell_quote.quote.exchange.clone(),
     };
 
+    // Shared scoring / EV gate (success-rate floor + shortfall-discounted
+    // expected edge) — see `scoring::passes_path_gate`.
     if let Some(stats) = path_stats.get(&path_key) {
-        if stats.attempts >= scoring.warmup_attempts {
-            let success_rate = stats.success_rate();
-            if success_rate < scoring.min_success_rate {
-                return None;
-            }
-
-            let expected_edge_bps = (Decimal::from(net_edge_bps_i64) * success_rate)
-                - (scoring.miss_penalty_bps
-                    * Decimal::from(stats.hedged_failures + stats.hard_failures)
-                    / Decimal::from(stats.attempts));
-
-            if expected_edge_bps < scoring.min_expected_edge_bps {
-                return None;
-            }
+        if !crate::scoring::passes_path_gate(stats, scoring, Decimal::from(net_edge_bps_i64)) {
+            return None;
         }
     }
 
@@ -913,11 +1178,29 @@ fn build_opportunity(
     // single number sensibly bounds 1 BTC ($80k), 1 ETH ($2.5k), 1 SOL ($100)
     // etc. without per-symbol tweaks. Fall back to the legacy base-asset
     // `trade_size` when notional is None for backwards compatibility.
+    //
+    // Edge-proportional sizing: an edge N× the entry bar (min-edge or the
+    // taker 2×-cushion breakeven bar, whichever binds) asks for up to
+    // `min(N, cap)` × the base size. Depth clamp + minQty/MIN_NOTIONAL below
+    // and the risk controller's `max_trade_usd` still bound the result.
+    let taker_entry_floor_bps = config
+        .min_edge_bps_i64
+        .max(if scoring.require_breakeven_edge {
+            2 * slippage_bps_i64
+        } else {
+            0
+        })
+        .max(1);
+    let size_multiplier = crate::config::edge_size_multiplier(
+        net_edge_bps_i64,
+        taker_entry_floor_bps,
+        edge_sizing_max_multiplier,
+    );
     let desired_qty = match config.trade_notional_usd {
         Some(notional) if buy_quote.quote.best_ask > Decimal::ZERO => {
-            notional / buy_quote.quote.best_ask
+            notional * size_multiplier / buy_quote.quote.best_ask
         }
-        _ => config.trade_size,
+        _ => config.trade_size * size_multiplier,
     };
     let unrounded = desired_qty
         .min(buy_quote.quote.ask_size)
@@ -994,6 +1277,7 @@ fn best_maker_opportunity(
     path_stats: &HashMap<PathKey, PathStats>,
     scoring: &ScoringConfig,
     maker_improve_ticks: u32,
+    edge_sizing_max_multiplier: Decimal,
 ) -> Option<ArbOpportunity> {
     // Collect only quotes still inside the freshness window — a stale book
     // on either leg makes the maker price we'd post (and the hedge we'd
@@ -1006,6 +1290,10 @@ fn best_maker_opportunity(
         .quotes
         .values()
         .filter(|level| level.quote.observed_at.elapsed() <= config.max_quote_age)
+        // Derivative legs are dropped for the same end reason as outliers with
+        // a different mechanism: their gap vs spot is basis, not maker edge
+        // (see QuoteLevel::is_derivative).
+        .filter(|level| !level.is_derivative)
         .filter(|level| !AggregatedBook::outlier_against(consensus, level))
         .collect();
 
@@ -1028,6 +1316,7 @@ fn best_maker_opportunity(
                     path_stats,
                     scoring,
                     maker_improve_ticks,
+                    edge_sizing_max_multiplier,
                 ) {
                     let better = best
                         .as_ref()
@@ -1154,6 +1443,7 @@ fn best_maker_nearmiss(
         .values()
         .filter(|level| {
             level.quote.observed_at.elapsed() <= config.max_quote_age
+                && !level.is_derivative
                 && leg_untradeable_reason(level, &config.symbol, frozen_after(config.max_quote_age))
                     .is_none()
         })
@@ -1260,6 +1550,7 @@ fn best_taker_nearmiss(
         .values()
         .filter(|level| {
             level.quote.observed_at.elapsed() <= config.max_quote_age
+                && !level.is_derivative
                 && leg_untradeable_reason(level, &config.symbol, frozen_after(config.max_quote_age))
                     .is_none()
         })
@@ -1337,6 +1628,7 @@ fn build_maker_candidate(
     path_stats: &HashMap<PathKey, PathStats>,
     scoring: &ScoringConfig,
     maker_improve_ticks: u32,
+    edge_sizing_max_multiplier: Decimal,
 ) -> Option<ArbOpportunity> {
     // Reject stale (price-frozen) or off-peg legs before anything else — these
     // are the source of phantom persistent stablecoin "edges".
@@ -1454,15 +1746,22 @@ fn build_maker_candidate(
         &config.symbol.0,
         config.slippage_tolerance_bps,
     );
+    // Adaptive volatility term (see the taker path): only the hedge leg is a
+    // taker IOC racing the book, so only the hedge venue's measured move rate
+    // widens the cushion. The resting maker leg fills at its limit price and
+    // carries no slippage. Explicit-0 opt-out honored.
+    let effective_slippage_bps = if effective_slippage_bps > Decimal::ZERO {
+        effective_slippage_bps.max(hedge.vol_cushion_bps())
+    } else {
+        effective_slippage_bps
+    };
 
     // Breakeven gate. Unlike the taker pair, only ONE leg (the hedge) is a
     // taker IOC that eats the slippage cushion — the maker leg fills at its
     // resting limit. So a single slippage cushion must fit inside the edge.
-    if scoring.require_breakeven_edge {
-        let slippage_bps_i64 = effective_slippage_bps.round_dp(0).to_i64().unwrap_or(0);
-        if net_edge_bps_i64 < slippage_bps_i64 {
-            return None;
-        }
+    let slippage_bps_i64 = effective_slippage_bps.round_dp(0).to_i64().unwrap_or(0);
+    if scoring.require_breakeven_edge && net_edge_bps_i64 < slippage_bps_i64 {
+        return None;
     }
 
     let path_key = PathKey {
@@ -1470,28 +1769,35 @@ fn build_maker_candidate(
         buy_exchange: buy_exchange.clone(),
         sell_exchange: sell_exchange.clone(),
     };
+    // Shared scoring / EV gate (success-rate floor + shortfall-discounted
+    // expected edge) — see `scoring::passes_path_gate`.
     if let Some(stats) = path_stats.get(&path_key) {
-        if stats.attempts >= scoring.warmup_attempts {
-            let success_rate = stats.success_rate();
-            if success_rate < scoring.min_success_rate {
-                return None;
-            }
-            let expected_edge_bps = (Decimal::from(net_edge_bps_i64) * success_rate)
-                - (scoring.miss_penalty_bps
-                    * Decimal::from(stats.hedged_failures + stats.hard_failures)
-                    / Decimal::from(stats.attempts));
-            if expected_edge_bps < scoring.min_expected_edge_bps {
-                return None;
-            }
+        if !crate::scoring::passes_path_gate(stats, scoring, Decimal::from(net_edge_bps_i64)) {
+            return None;
         }
     }
 
     // Sizing mirrors the taker path: notional cap (preferred) or base-asset
     // `trade_size`, clamped to the depth we can actually lean on at the
-    // maker price and the hedge touch.
+    // maker price and the hedge touch. Edge-proportional sizing uses the
+    // maker entry bar (min-edge or the 1×-cushion breakeven bar — only the
+    // hedge leg eats slippage).
+    let maker_entry_floor_bps = config
+        .min_edge_bps_i64
+        .max(if scoring.require_breakeven_edge {
+            slippage_bps_i64
+        } else {
+            0
+        })
+        .max(1);
+    let size_multiplier = crate::config::edge_size_multiplier(
+        net_edge_bps_i64,
+        maker_entry_floor_bps,
+        edge_sizing_max_multiplier,
+    );
     let desired_qty = match config.trade_notional_usd {
-        Some(notional) if maker_price > Decimal::ZERO => notional / maker_price,
-        _ => config.trade_size,
+        Some(notional) if maker_price > Decimal::ZERO => notional * size_multiplier / maker_price,
+        _ => config.trade_size * size_multiplier,
     };
     let quantity = desired_qty
         .min(depth)
@@ -1909,6 +2215,36 @@ impl AggregatedBook {
             if previous.bid_ticks == bid_ticks && previous.ask_ticks == ask_ticks {
                 level.price_changed_at = previous.price_changed_at;
             }
+            // Live-volatility EWMA (bps/sec of mid movement) for the adaptive
+            // slippage cushion. Measured venue-local (mid vs the same venue's
+            // previous mid) so a static cross-venue offset contributes nothing;
+            // heartbeat re-quotes contribute zero and decay the estimate.
+            if previous.bid_ticks > 0
+                && previous.ask_ticks > 0
+                && level.bid_ticks > 0
+                && level.ask_ticks > 0
+            {
+                let prev_mid = (previous.quote.best_bid + previous.quote.best_ask) / dec!(2);
+                let mid = (level.quote.best_bid + level.quote.best_ask) / dec!(2);
+                let dt_ms = Decimal::from(
+                    i64::try_from(
+                        level
+                            .quote
+                            .observed_at
+                            .saturating_duration_since(previous.quote.observed_at)
+                            .as_millis(),
+                    )
+                    .unwrap_or(i64::MAX)
+                    .max(VOL_SAMPLE_FLOOR_MS),
+                );
+                let rate_bps_per_sec = mid_move_bps(prev_mid, mid) * dec!(1000) / dt_ms;
+                level.vol_bps_per_sec = VOL_EWMA_ALPHA * rate_bps_per_sec
+                    + (Decimal::ONE - VOL_EWMA_ALPHA) * previous.vol_bps_per_sec;
+            } else {
+                // One-sided books can't produce an honest mid; keep the prior
+                // estimate rather than resetting it.
+                level.vol_bps_per_sec = previous.vol_bps_per_sec;
+            }
         }
         if let Some(previous) = self.quotes.insert(exchange.clone(), level) {
             self.bids.remove(&(previous.bid_ticks, exchange.clone()));
@@ -1947,6 +2283,10 @@ impl AggregatedBook {
             .quotes
             .values()
             .filter(|level| level.quote.observed_at.elapsed() <= max_quote_age)
+            // A derivative venue's mid legitimately sits off the spot pack
+            // (basis) — including it would drag the median that polices the
+            // true spot venues.
+            .filter(|level| !level.is_derivative)
             .filter_map(Self::venue_mid)
             .collect();
         let result = if mids.len() < MIN_CONSENSUS_VENUES {
@@ -1996,6 +2336,7 @@ impl AggregatedBook {
             .rev()
             .filter(|(_, candidate_exchange)| candidate_exchange != exchange)
             .filter_map(|(_, candidate_exchange)| self.quotes.get(candidate_exchange))
+            .filter(|level| !level.is_derivative)
             .filter(|level| !Self::outlier_against(consensus, level))
             .find(|level| level.quote.observed_at.elapsed() <= max_quote_age && level.bid_ticks > 0)
     }
@@ -2010,6 +2351,7 @@ impl AggregatedBook {
             .iter()
             .filter(|(_, candidate_exchange)| candidate_exchange != exchange)
             .filter_map(|(_, candidate_exchange)| self.quotes.get(candidate_exchange))
+            .filter(|level| !level.is_derivative)
             .filter(|level| !Self::outlier_against(consensus, level))
             .find(|level| level.quote.observed_at.elapsed() <= max_quote_age && level.ask_ticks > 0)
     }
@@ -2029,7 +2371,10 @@ fn best_candidate(
 mod tests {
     use super::Aggregator;
     use crate::config::SymbolConfig;
-    use crate::domain::{ExchangeId, MarketEvent, Quote, Symbol};
+    use crate::domain::{
+        ExchangeId, ExecutionFeedback, ExecutionStatus, MarketEvent, PathKey, Quote, Symbol,
+        TradeDetails,
+    };
     use crate::scoring::ScoringConfig;
     use rust_decimal::Decimal;
     use rust_decimal_macros::dec;
@@ -2048,16 +2393,35 @@ mod tests {
     }
 
     #[test]
-    fn move_bps_sums_both_legs_and_ignores_missing() {
-        use super::move_bps;
-        // 1% on the buy leg = 100 bps, 0 on the sell leg → 100.
-        let m = move_bps((Some(dec!(100)), Some(dec!(200))), (Some(dec!(101)), Some(dec!(200))));
-        assert!((m - 100.0).abs() < 1e-6, "got {m}");
-        // A missing/None leg contributes nothing (no panic, no div-by-zero).
-        assert_eq!(move_bps((None, None), (Some(dec!(100)), Some(dec!(200)))), 0.0);
-        // A sub-threshold single-tick jitter stays under the 2 bps re-fire bar.
-        let jitter = move_bps((Some(dec!(10000)), Some(dec!(9999))), (Some(dec!(10000.5)), Some(dec!(9999))));
-        assert!(jitter < super::REFIRE_MIN_MOVE_BPS, "got {jitter}");
+    fn same_book_requote_needs_both_bps_and_tick_floors() {
+        use super::same_book_requote;
+        // A large genuine move (1% on the buy leg) clears both floors → NOT a
+        // same-book re-quote (may re-fire).
+        assert!(!same_book_requote(
+            (Some(dec!(100)), Some(dec!(200))),
+            (Some(dec!(101)), Some(dec!(200))),
+            2,
+        ));
+        // An unmeasurable leg (None) can't be proven a re-quote → false.
+        assert!(!same_book_requote(
+            (None, None),
+            (Some(dec!(100)), Some(dec!(200))),
+            2,
+        ));
+        // Sub-2-bps jitter on a high-priced symbol: caught by the bps floor.
+        assert!(same_book_requote(
+            (Some(dec!(10000)), Some(dec!(9999))),
+            (Some(dec!(10000.5)), Some(dec!(9999))),
+            2,
+        ));
+        // Single-tick flicker on a sub-dollar alt (0.4200→0.4201, tick 0.0001)
+        // exceeds 2 bps but is only ONE tick — the tick floor still suppresses
+        // it (the WLD/ENA paper-inflation case).
+        assert!(same_book_requote(
+            (Some(dec!(0.4200)), Some(dec!(0.4199))),
+            (Some(dec!(0.4201)), Some(dec!(0.4199))),
+            4,
+        ));
     }
 
     #[test]
@@ -2079,6 +2443,8 @@ mod tests {
             bid_ticks: 0,
             ask_ticks: 0,
             price_changed_at: Instant::now(),
+            vol_bps_per_sec: Decimal::ZERO,
+            is_derivative: false,
         };
         let triangle = TriangleConfig {
             venue: venue.clone(),
@@ -2188,6 +2554,73 @@ mod tests {
         assert_eq!(opportunity.buy_exchange, ExchangeId::new("sushi"));
         assert_eq!(opportunity.sell_exchange, ExchangeId::new("pancake"));
         assert!(opportunity.net_edge_bps > dec!(5));
+    }
+
+    #[test]
+    fn derivative_leg_never_pairs_in_instant_arb() {
+        let symbol = Symbol::new("WETH/USDC");
+        let config = SymbolConfig {
+            symbol: symbol.clone(),
+            min_edge_bps: dec!(5),
+            max_quote_age: Duration::from_secs(1),
+            price_scale: 2,
+            trade_size: dec!(1),
+            slippage_tolerance_bps: dec!(0),
+            trade_notional_usd: None,
+            quantity_scale: 4,
+        };
+        let scoring = ScoringConfig {
+            min_success_rate: dec!(0.3),
+            min_expected_edge_bps: dec!(1),
+            miss_penalty_bps: dec!(5),
+            warmup_attempts: 3,
+            require_breakeven_edge: true,
+        };
+        let mut fees = HashMap::new();
+        fees.insert(ExchangeId::new("binancespot"), 20);
+        fees.insert(ExchangeId::new("binancefutures"), 20);
+
+        // Same >50 bps gap as the cross-venue test above, but the rich sell
+        // venue is a perp: the gap is basis, so no instant pair may form —
+        // regardless of which leg's quote arrives last.
+        let mut aggregator = Aggregator::new(vec![config])
+            .with_derivative_venues(std::iter::once(ExchangeId::new("binancefutures")).collect());
+        aggregator.cooldown = Duration::ZERO;
+
+        assert!(
+            aggregator
+                .on_market_event(
+                    make_event("binancespot", &symbol, dec!(3498), dec!(3500), dec!(5)),
+                    &fees,
+                    &HashMap::new(),
+                    &scoring,
+                )
+                .is_none()
+        );
+        assert!(
+            aggregator
+                .on_market_event(
+                    make_event("binancefutures", &symbol, dec!(3520), dec!(3522), dec!(5)),
+                    &fees,
+                    &HashMap::new(),
+                    &scoring,
+                )
+                .is_none(),
+            "a perp counterparty must not complete an instant taker pair (its gap is basis)"
+        );
+        // And the spot leg re-ticking must not pick the perp as counterparty
+        // from the book either.
+        assert!(
+            aggregator
+                .on_market_event(
+                    make_event("binancespot", &symbol, dec!(3498), dec!(3501), dec!(5)),
+                    &fees,
+                    &HashMap::new(),
+                    &scoring,
+                )
+                .is_none(),
+            "the spot leg must not pair against a derivative level already in the book"
+        );
     }
 
     #[test]
@@ -2473,6 +2906,11 @@ mod tests {
             "an unchanged edge must not re-fire even after the cooldown elapses"
         );
 
+        // The prior attempt resolves (nothing filled), clearing the in-flight
+        // guard — otherwise the concurrent-dispatch guard, not the move gate,
+        // would be what suppresses the next fire.
+        aggregator.on_execution_feedback(&skip_feedback(&symbol, "sushi", "pancake"));
+
         // The sell leg's price genuinely moves — a new edge — so firing resumes.
         assert!(
             aggregator
@@ -2519,6 +2957,39 @@ mod tests {
             warmup_attempts: 3,
             require_breakeven_edge: true,
         }
+    }
+
+    #[test]
+    fn maker_mode_never_pairs_a_derivative_leg() {
+        // Identical books to `maker_mode_finds_edge_a_taker_pair_cannot`
+        // (which fires), except mexc is marked as a derivative venue: its
+        // diverging bid is basis, not maker edge, so nothing may pair.
+        let symbol = stable_symbol();
+        let mut aggregator = maker_aggregator()
+            .with_derivative_venues(std::iter::once(ExchangeId::new("mexc")).collect());
+        aggregator.cooldown = Duration::ZERO;
+        let scoring = permissive_scoring();
+        let mut taker_fees = HashMap::new();
+        taker_fees.insert(ExchangeId::new("binance"), 5);
+        taker_fees.insert(ExchangeId::new("mexc"), 5);
+
+        aggregator.on_market_event(
+            make_event("binance", &symbol, dec!(1.00000), dec!(1.00150), dec!(100000)),
+            &taker_fees,
+            &HashMap::new(),
+            &scoring,
+        );
+        assert!(
+            aggregator
+                .on_market_event(
+                    make_event("mexc", &symbol, dec!(1.00100), dec!(1.00200), dec!(100000)),
+                    &taker_fees,
+                    &HashMap::new(),
+                    &scoring,
+                )
+                .is_none(),
+            "a derivative leg must not form a maker-then-hedge pair (its gap is basis)"
+        );
     }
 
     #[test]
@@ -2769,5 +3240,498 @@ mod tests {
 
         assert_eq!(opportunity.buy_exchange, ExchangeId::new("alpha"));
         assert_eq!(opportunity.sell_exchange, ExchangeId::new("gamma"));
+    }
+
+    fn edge_sizing_config(symbol: &Symbol) -> SymbolConfig {
+        SymbolConfig {
+            symbol: symbol.clone(),
+            min_edge_bps: dec!(5),
+            max_quote_age: Duration::from_secs(1),
+            price_scale: 2,
+            trade_size: dec!(1),
+            // Explicit 0 opts out of the cushion so the sizing math is
+            // isolated from the family floor / vol term.
+            slippage_tolerance_bps: dec!(0),
+            trade_notional_usd: Some(dec!(100)),
+            quantity_scale: 4,
+        }
+    }
+
+    #[test]
+    fn edge_proportional_sizing_scales_notional_with_edge_quality() {
+        let symbol = Symbol::new("WETH/USDC");
+        // 200 bps net edge vs a 5 bps entry bar = 40× the bar, capped at 4×.
+        let mut aggregator = Aggregator::new(vec![edge_sizing_config(&symbol)])
+            .with_edge_sizing_max_multiplier(dec!(4));
+        aggregator.cooldown = Duration::ZERO;
+        let fees = HashMap::new();
+        let scoring = permissive_scoring();
+
+        assert!(
+            aggregator
+                .on_market_event(
+                    make_event("a", &symbol, dec!(99.98), dec!(100.00), dec!(100)),
+                    &fees,
+                    &HashMap::new(),
+                    &scoring,
+                )
+                .is_none()
+        );
+        let opportunity = aggregator
+            .on_market_event(
+                make_event("b", &symbol, dec!(102.00), dec!(102.02), dec!(100)),
+                &fees,
+                &HashMap::new(),
+                &scoring,
+            )
+            .expect("fat edge should clear");
+        // Base sizing would be 100 USD / 100 = 1; the 4× cap binds well
+        // before the 40× edge ratio.
+        assert_eq!(opportunity.quantity, dec!(4));
+    }
+
+    #[test]
+    fn edge_proportional_sizing_is_flat_without_opt_in_and_depth_clamped_with() {
+        let symbol = Symbol::new("WETH/USDC");
+        let fees = HashMap::new();
+        let scoring = permissive_scoring();
+
+        // Default (no builder opt-in): the same fat edge trades base size.
+        let mut flat = Aggregator::new(vec![edge_sizing_config(&symbol)]);
+        flat.cooldown = Duration::ZERO;
+        flat.on_market_event(
+            make_event("a", &symbol, dec!(99.98), dec!(100.00), dec!(100)),
+            &fees,
+            &HashMap::new(),
+            &scoring,
+        );
+        let opportunity = flat
+            .on_market_event(
+                make_event("b", &symbol, dec!(102.00), dec!(102.02), dec!(100)),
+                &fees,
+                &HashMap::new(),
+                &scoring,
+            )
+            .expect("edge should clear");
+        assert_eq!(opportunity.quantity, dec!(1));
+
+        // Opted in but the touch only displays 2.5 units: the scaled ask
+        // (4 units) is honestly clamped to displayed depth.
+        let mut clamped = Aggregator::new(vec![edge_sizing_config(&symbol)])
+            .with_edge_sizing_max_multiplier(dec!(4));
+        clamped.cooldown = Duration::ZERO;
+        clamped.on_market_event(
+            make_event("a", &symbol, dec!(99.98), dec!(100.00), dec!(2.5)),
+            &fees,
+            &HashMap::new(),
+            &scoring,
+        );
+        let opportunity = clamped
+            .on_market_event(
+                make_event("b", &symbol, dec!(102.00), dec!(102.02), dec!(2.5)),
+                &fees,
+                &HashMap::new(),
+                &scoring,
+            )
+            .expect("edge should clear");
+        assert_eq!(opportunity.quantity, dec!(2.5));
+    }
+
+    #[test]
+    fn live_volatility_widens_cushion_and_gates_marginal_edges() {
+        let symbol = Symbol::new("USDC/USDT");
+        let config = SymbolConfig {
+            symbol: symbol.clone(),
+            min_edge_bps: dec!(5),
+            max_quote_age: Duration::from_secs(1),
+            price_scale: 4,
+            trade_size: dec!(500),
+            // Positive → family floor (3 bps for stables) applies, and the
+            // live-vol term may raise it further.
+            slippage_tolerance_bps: dec!(1),
+            trade_notional_usd: Some(dec!(500)),
+            quantity_scale: 2,
+        };
+        let fees = HashMap::new();
+        let scoring = permissive_scoring();
+
+        // Control: calm books. 40 bps gross ≥ 2 × 3 bps stable cushion → trades.
+        let mut calm = Aggregator::new(vec![config.clone()]);
+        calm.cooldown = Duration::ZERO;
+        calm.on_market_event(
+            make_event("a", &symbol, dec!(0.9999), dec!(1.0000), dec!(1000)),
+            &fees,
+            &HashMap::new(),
+            &scoring,
+        );
+        let opportunity = calm
+            .on_market_event(
+                make_event("b", &symbol, dec!(1.0040), dec!(1.0041), dec!(1000)),
+                &fees,
+                &HashMap::new(),
+                &scoring,
+            )
+            .expect("calm 40 bps edge should clear the 6 bps breakeven bar");
+        assert_eq!(opportunity.slippage_tolerance_bps, dec!(3));
+
+        // Whipping venue: the buy leg's book flaps ~100 bps per update, so
+        // the measured vol pins the cushion at its 50 bps cap and the same
+        // 40 bps edge no longer covers 2 × cushion — reject rather than
+        // enter a trade whose hedge will strand.
+        let mut choppy = Aggregator::new(vec![config]);
+        choppy.cooldown = Duration::ZERO;
+        for _ in 0..6 {
+            for (bid, ask) in [(dec!(0.9950), dec!(0.9951)), (dec!(1.0050), dec!(1.0051))] {
+                choppy.on_market_event(
+                    make_event("a", &symbol, bid, ask, dec!(1000)),
+                    &fees,
+                    &HashMap::new(),
+                    &scoring,
+                );
+            }
+        }
+        choppy.on_market_event(
+            make_event("a", &symbol, dec!(0.9999), dec!(1.0000), dec!(1000)),
+            &fees,
+            &HashMap::new(),
+            &scoring,
+        );
+        assert!(
+            choppy
+                .on_market_event(
+                    make_event("b", &symbol, dec!(1.0040), dec!(1.0041), dec!(1000)),
+                    &fees,
+                    &HashMap::new(),
+                    &scoring,
+                )
+                .is_none(),
+            "a 40 bps edge on a whipping book must not clear the vol-widened cushion"
+        );
+    }
+
+    fn refire_scoring() -> ScoringConfig {
+        ScoringConfig {
+            min_success_rate: dec!(0.3),
+            min_expected_edge_bps: dec!(1),
+            miss_penalty_bps: dec!(5),
+            warmup_attempts: 3,
+            require_breakeven_edge: true,
+        }
+    }
+
+    /// A sub-dollar alt (WLD-class): price_scale 4 → tick 0.0001 ≈ 2.4 bps at
+    /// $0.42, i.e. a single tick clears the bps floor on its own.
+    fn low_priced_aggregator(symbol: &Symbol) -> Aggregator {
+        let mut aggregator = Aggregator::new(vec![SymbolConfig {
+            symbol: symbol.clone(),
+            min_edge_bps: dec!(5),
+            max_quote_age: Duration::from_secs(1),
+            price_scale: 4,
+            trade_size: dec!(100),
+            slippage_tolerance_bps: dec!(0),
+            trade_notional_usd: None,
+            quantity_scale: 4,
+        }]);
+        // Tiny but non-zero cooldown: the wall-clock timer is satisfied
+        // between calls so the price-movement gates are exercised in
+        // isolation. (Zero is the backtester sentinel that disables them.)
+        aggregator.cooldown = Duration::from_nanos(1);
+        aggregator
+    }
+
+    /// Execution feedback for a filled trade on the given path — what app.rs
+    /// forwards to `on_execution_feedback` when a real fill comes back.
+    fn fill_feedback(
+        symbol: &Symbol,
+        buy: &str,
+        sell: &str,
+        buy_price: Decimal,
+        sell_price: Decimal,
+    ) -> ExecutionFeedback {
+        ExecutionFeedback {
+            path: PathKey {
+                symbol: symbol.clone(),
+                buy_exchange: ExchangeId::new(buy),
+                sell_exchange: ExchangeId::new(sell),
+            },
+            status: ExecutionStatus::Success,
+            realized_edge_bps: None,
+            trade: TradeDetails {
+                opportunity_id: None,
+                buy_price,
+                sell_price,
+                buy_executed_price: Some(buy_price),
+                sell_executed_price: Some(sell_price),
+                quantity: dec!(100),
+                expected_edge_bps: dec!(0),
+                buy_fee_bps: dec!(0),
+                sell_fee_bps: dec!(0),
+                failure_reason: None,
+            },
+        }
+    }
+
+    /// Execution feedback for a path whose attempt filled nothing (an IOC /
+    /// maker miss). Clears the in-flight guard but arms no post-fill dwell.
+    fn skip_feedback(symbol: &Symbol, buy: &str, sell: &str) -> ExecutionFeedback {
+        let mut fb = fill_feedback(symbol, buy, sell, dec!(1), dec!(1));
+        fb.status = ExecutionStatus::Skipped;
+        fb
+    }
+
+    #[test]
+    fn in_flight_path_does_not_re_emit_until_feedback_returns() {
+        // The burst pattern: a path is emitted and dispatched to the async
+        // executor, then a second tick arrives with a genuine (large) move
+        // before the first execution's feedback returns. Without the in-flight
+        // guard the executor would run the SAME path twice concurrently — paper
+        // mode has no market impact to stop it, and the post-fill dwell can't
+        // yet (its feedback hasn't landed). The guard must suppress the second.
+        let symbol = Symbol::new("WLD/USDT");
+        let mut aggregator = low_priced_aggregator(&symbol);
+        let scoring = refire_scoring();
+        let mut fees = HashMap::new();
+        fees.insert(ExchangeId::new("sushi"), 10);
+        fees.insert(ExchangeId::new("pancake"), 10);
+
+        aggregator.on_market_event(
+            make_event("sushi", &symbol, dec!(0.4180), dec!(0.4200), dec!(500)),
+            &fees,
+            &HashMap::new(),
+            &scoring,
+        );
+        let first = aggregator
+            .on_market_event(
+                make_event("pancake", &symbol, dec!(0.4240), dec!(0.4260), dec!(500)),
+                &fees,
+                &HashMap::new(),
+                &scoring,
+            )
+            .expect("first detection should fire");
+
+        // No feedback yet — the first execution is still outstanding. A second
+        // tick with a LARGE genuine move (well past both re-fire floors, so the
+        // move gates would allow it) must NOT dispatch the same path again.
+        assert!(
+            aggregator
+                .on_market_event(
+                    make_event("pancake", &symbol, dec!(0.4340), dec!(0.4360), dec!(500)),
+                    &fees,
+                    &HashMap::new(),
+                    &scoring,
+                )
+                .is_none(),
+            "a path with an execution still in flight must not re-emit"
+        );
+
+        // The execution reports back as a skip (nothing filled): the guard
+        // clears and, since no fill armed the post-fill dwell, the moved book
+        // may fire again.
+        aggregator.on_execution_feedback(&skip_feedback(
+            &symbol,
+            &first.buy_exchange.0,
+            &first.sell_exchange.0,
+        ));
+        assert!(
+            aggregator
+                .on_market_event(
+                    make_event("pancake", &symbol, dec!(0.4340), dec!(0.4360), dec!(500)),
+                    &fees,
+                    &HashMap::new(),
+                    &scoring,
+                )
+                .is_some(),
+            "once feedback clears the in-flight guard, a genuinely moved book may fire"
+        );
+    }
+
+    #[test]
+    fn single_tick_jitter_on_low_priced_symbol_does_not_refire() {
+        // On a $0.42 symbol with a 0.0001 tick, one tick is ~2.4 bps — above
+        // the 2 bps floor — so the bps-only gate let ordinary single-tick
+        // flicker re-arm the path every cooldown and the same displayed
+        // spread was harvested as a fresh "profit" each second. The tick
+        // floor must catch what the bps floor structurally cannot here.
+        let symbol = Symbol::new("WLD/USDT");
+        let mut aggregator = low_priced_aggregator(&symbol);
+        let scoring = refire_scoring();
+        let mut fees = HashMap::new();
+        fees.insert(ExchangeId::new("sushi"), 10);
+        fees.insert(ExchangeId::new("pancake"), 10);
+
+        // Seed the cheap buy leg, then complete the cross — first fire allowed.
+        assert!(
+            aggregator
+                .on_market_event(
+                    make_event("sushi", &symbol, dec!(0.4180), dec!(0.4200), dec!(500)),
+                    &fees,
+                    &HashMap::new(),
+                    &scoring,
+                )
+                .is_none()
+        );
+        assert!(
+            aggregator
+                .on_market_event(
+                    make_event("pancake", &symbol, dec!(0.4240), dec!(0.4260), dec!(500)),
+                    &fees,
+                    &HashMap::new(),
+                    &scoring,
+                )
+                .is_some(),
+            "the first detection of a fresh edge should fire"
+        );
+
+        // Sell bid flickers up ONE tick (0.4240 → 0.4241 ≈ +2.4 bps). That
+        // clears the bps floor alone — the exact hole that re-armed the gate
+        // on sub-dollar alts — but is under the 2-tick floor: suppress.
+        assert!(
+            aggregator
+                .on_market_event(
+                    make_event("pancake", &symbol, dec!(0.4241), dec!(0.4261), dec!(500)),
+                    &fees,
+                    &HashMap::new(),
+                    &scoring,
+                )
+                .is_none(),
+            "a single-tick jitter must not re-fire even though it exceeds 2 bps"
+        );
+
+        // The prior attempt resolves (nothing filled), clearing the in-flight
+        // guard so the move gate — not the concurrent-dispatch guard — governs
+        // the next fire.
+        aggregator.on_execution_feedback(&skip_feedback(&symbol, "sushi", "pancake"));
+
+        // A genuine two-tick move from the last fire clears both floors.
+        assert!(
+            aggregator
+                .on_market_event(
+                    make_event("pancake", &symbol, dec!(0.4242), dec!(0.4262), dec!(500)),
+                    &fees,
+                    &HashMap::new(),
+                    &scoring,
+                )
+                .is_some(),
+            "a ≥2-tick move is a fresh edge and should fire again"
+        );
+    }
+
+    #[test]
+    fn post_fill_dwell_blocks_refire_until_timer_lapses() {
+        let symbol = Symbol::new("WLD/USDT");
+        let mut aggregator = low_priced_aggregator(&symbol);
+        let scoring = refire_scoring();
+        let mut fees = HashMap::new();
+        fees.insert(ExchangeId::new("sushi"), 10);
+        fees.insert(ExchangeId::new("pancake"), 10);
+
+        aggregator.on_market_event(
+            make_event("sushi", &symbol, dec!(0.4180), dec!(0.4200), dec!(500)),
+            &fees,
+            &HashMap::new(),
+            &scoring,
+        );
+        let opportunity = aggregator
+            .on_market_event(
+                make_event("pancake", &symbol, dec!(0.4240), dec!(0.4260), dec!(500)),
+                &fees,
+                &HashMap::new(),
+                &scoring,
+            )
+            .expect("first detection should fire");
+
+        // The trade fills — app.rs feeds the result back, arming the dwell.
+        aggregator.on_execution_feedback(&fill_feedback(
+            &symbol,
+            &opportunity.buy_exchange.0,
+            &opportunity.sell_exchange.0,
+            opportunity.buy_price,
+            opportunity.sell_price,
+        ));
+
+        // Even a LARGE genuine move (well past both re-fire floors) must not
+        // re-take the path while the post-fill dwell is running: our fill
+        // consumed that book, and paper mode has no other market impact.
+        assert!(
+            aggregator
+                .on_market_event(
+                    make_event("pancake", &symbol, dec!(0.4340), dec!(0.4360), dec!(500)),
+                    &fees,
+                    &HashMap::new(),
+                    &scoring,
+                )
+                .is_none(),
+            "no re-take of a just-filled path while the dwell timer runs"
+        );
+    }
+
+    #[test]
+    fn post_fill_dwell_requires_touch_off_the_filled_prices() {
+        // The oscillation farm: book flickers A → B → A. Each transition
+        // clears the move-since-last-FIRE gate, so before this fix the path
+        // re-harvested the same two displayed prices forever. The post-fill
+        // gate anchors on the FILL's touch instead: returning to the exact
+        // prices we already traded is not a new opportunity.
+        let symbol = Symbol::new("WLD/USDT");
+        let mut aggregator = low_priced_aggregator(&symbol);
+        // Zero dwell isolates the price half of the post-fill gate from the
+        // timer half (which the test above covers).
+        aggregator.set_post_fill_dwell(Duration::ZERO);
+        let scoring = refire_scoring();
+        let mut fees = HashMap::new();
+        fees.insert(ExchangeId::new("sushi"), 10);
+        fees.insert(ExchangeId::new("pancake"), 10);
+
+        aggregator.on_market_event(
+            make_event("sushi", &symbol, dec!(0.4180), dec!(0.4200), dec!(500)),
+            &fees,
+            &HashMap::new(),
+            &scoring,
+        );
+        let opportunity = aggregator
+            .on_market_event(
+                make_event("pancake", &symbol, dec!(0.4240), dec!(0.4260), dec!(500)),
+                &fees,
+                &HashMap::new(),
+                &scoring,
+            )
+            .expect("first detection should fire");
+        aggregator.on_execution_feedback(&fill_feedback(
+            &symbol,
+            &opportunity.buy_exchange.0,
+            &opportunity.sell_exchange.0,
+            opportunity.buy_price,
+            opportunity.sell_price,
+        ));
+
+        // The book genuinely moves well off the filled prices (B): with the
+        // dwell timer at zero this is a fresh edge and may fire (not fed back
+        // as filled — say this one IOC-missed).
+        assert!(
+            aggregator
+                .on_market_event(
+                    make_event("pancake", &symbol, dec!(0.4250), dec!(0.4270), dec!(500)),
+                    &fees,
+                    &HashMap::new(),
+                    &scoring,
+                )
+                .is_some(),
+            "a genuine move off the filled touch may fire once the dwell lapses"
+        );
+
+        // ...and flickers straight back to the filled prices (A). The
+        // move-since-last-fire gate alone would allow this (B → A is a real
+        // move), but we already own the liquidity at A — suppress.
+        assert!(
+            aggregator
+                .on_market_event(
+                    make_event("pancake", &symbol, dec!(0.4240), dec!(0.4260), dec!(500)),
+                    &fees,
+                    &HashMap::new(),
+                    &scoring,
+                )
+                .is_none(),
+            "returning to the exact filled touch must not be re-harvested"
+        );
     }
 }

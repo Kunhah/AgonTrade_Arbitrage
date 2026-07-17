@@ -470,7 +470,8 @@ impl Replay {
         // `process` enforces a recorded-time cooldown instead (see module docs).
         let mut detector = Aggregator::new(config.symbols.clone())
             .with_maker_config(config.execution.execution_style, maker_fees_bps.clone())
-            .with_maker_improve_ticks(config.execution.maker_improve_ticks);
+            .with_maker_improve_ticks(config.execution.maker_improve_ticks)
+            .with_edge_sizing_max_multiplier(config.execution.edge_sizing_max_multiplier);
         detector.set_cooldown(Duration::ZERO);
 
         Self {

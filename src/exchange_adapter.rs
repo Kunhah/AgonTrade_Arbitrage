@@ -478,6 +478,10 @@ impl Venue for ExchangeVenueAdapter {
         &self.symbols
     }
 
+    fn is_derivative(&self) -> bool {
+        self.exchange.get_type().is_derivative()
+    }
+
     fn latest_quote(&self, symbol: &Symbol) -> Option<Quote> {
         self.latest_quotes.read().ok()?.get(symbol).cloned()
     }

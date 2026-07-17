@@ -29,7 +29,9 @@ impl BybitExchange {
             client: build_low_latency_client(),
             api_key,
             secret_key,
-            base_url: "https://api.bybit.com".to_string(),
+            // Adopt the latency optimizer's fastest measured mirror when CEX
+            // endpoint auto-adoption is enabled; otherwise the canonical host.
+            base_url: crate::latency::resolve_cex_base_url("bybit", "https://api.bybit.com"),
         }
     }
 

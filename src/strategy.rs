@@ -15,6 +15,9 @@ pub struct StrategyEngine {
     books: HashMap<Symbol, SymbolBook>,
     cooldowns: HashMap<(Symbol, ExchangeId, ExchangeId), Instant>,
     cooldown: Duration,
+    /// Edge-proportional sizing cap, kept in lockstep with the live engine
+    /// (see [`crate::config::edge_size_multiplier`]). `1` = flat sizing.
+    edge_sizing_max_multiplier: Decimal,
 }
 
 #[derive(Debug, Default)]
@@ -67,7 +70,15 @@ impl StrategyEngine {
             books: HashMap::new(),
             cooldowns: HashMap::new(),
             cooldown: Duration::from_millis(500),
+            edge_sizing_max_multiplier: Decimal::ONE,
         }
+    }
+
+    /// Opt into edge-proportional sizing (mirrors
+    /// `Aggregator::with_edge_sizing_max_multiplier` so backtests size the
+    /// same way the live engine does). `≤ 1` keeps flat sizing.
+    pub fn set_edge_sizing_max_multiplier(&mut self, max_multiplier: Decimal) {
+        self.edge_sizing_max_multiplier = max_multiplier;
     }
 
     /// Override the per-path cooldown. The live engine uses a 500 ms
@@ -111,13 +122,27 @@ impl StrategyEngine {
                 book.best_bid_excluding(&exchange, config.max_quote_age)
                     .and_then(|best_bid| {
                         build_opportunity(
-                            fresh, best_bid, config, fees_bps, now, path_stats, scoring,
+                            fresh,
+                            best_bid,
+                            config,
+                            fees_bps,
+                            now,
+                            path_stats,
+                            scoring,
+                            self.edge_sizing_max_multiplier,
                         )
                     }),
                 book.best_ask_excluding(&exchange, config.max_quote_age)
                     .and_then(|best_ask| {
                         build_opportunity(
-                            best_ask, fresh, config, fees_bps, now, path_stats, scoring,
+                            best_ask,
+                            fresh,
+                            config,
+                            fees_bps,
+                            now,
+                            path_stats,
+                            scoring,
+                            self.edge_sizing_max_multiplier,
                         )
                     }),
             ]
@@ -140,6 +165,7 @@ impl StrategyEngine {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn build_opportunity(
     buy_quote: &QuoteLevel,
     sell_quote: &QuoteLevel,
@@ -148,6 +174,7 @@ fn build_opportunity(
     now: Instant,
     path_stats: &HashMap<PathKey, PathStats>,
     scoring: &ScoringConfig,
+    edge_sizing_max_multiplier: Decimal,
 ) -> Option<ArbOpportunity> {
     if buy_quote.ask_ticks <= 0 || sell_quote.bid_ticks <= 0 {
         return None;
@@ -201,11 +228,9 @@ fn build_opportunity(
     // trade is mathematically a loss even at perfect fills — refuse to
     // place it. Operator-toggleable via `ScoringConfig::require_breakeven_edge`
     // (default true; off is a footgun and not recommended).
-    if scoring.require_breakeven_edge {
-        let slippage_bps_i64 = effective_slippage_bps.round_dp(0).to_i64().unwrap_or(0);
-        if net_edge_bps_i64 < 2 * slippage_bps_i64 {
-            return None;
-        }
+    let slippage_bps_i64 = effective_slippage_bps.round_dp(0).to_i64().unwrap_or(0);
+    if scoring.require_breakeven_edge && net_edge_bps_i64 < 2 * slippage_bps_i64 {
+        return None;
     }
 
     let path_key = PathKey {
@@ -214,21 +239,12 @@ fn build_opportunity(
         sell_exchange: sell_quote.quote.exchange.clone(),
     };
 
+    // Shared scoring / EV gate (success-rate floor + shortfall-discounted
+    // expected edge), kept in lockstep with `aggregator::build_opportunity`
+    // by construction — see `scoring::passes_path_gate`.
     if let Some(stats) = path_stats.get(&path_key) {
-        if stats.attempts >= scoring.warmup_attempts {
-            let success_rate = stats.success_rate();
-            if success_rate < scoring.min_success_rate {
-                return None;
-            }
-
-            let expected_edge_bps = (Decimal::from(net_edge_bps_i64) * success_rate)
-                - (scoring.miss_penalty_bps
-                    * Decimal::from(stats.hedged_failures + stats.hard_failures)
-                    / Decimal::from(stats.attempts));
-
-            if expected_edge_bps < scoring.min_expected_edge_bps {
-                return None;
-            }
+        if !crate::scoring::passes_path_gate(stats, scoring, Decimal::from(net_edge_bps_i64)) {
+            return None;
         }
     }
 
@@ -236,9 +252,28 @@ fn build_opportunity(
     // single number sensibly bounds 1 BTC ($80k), 1 ETH ($2.5k), 1 SOL ($100)
     // etc. without per-symbol tweaks. Fall back to the legacy base-asset
     // `trade_size` when notional is None for backwards compatibility.
+    //
+    // Edge-proportional sizing, in lockstep with the live engine: an edge N×
+    // the entry bar asks for up to `min(N, cap)` × the base size before the
+    // depth clamp below.
+    let taker_entry_floor_bps = config
+        .min_edge_bps_i64
+        .max(if scoring.require_breakeven_edge {
+            2 * slippage_bps_i64
+        } else {
+            0
+        })
+        .max(1);
+    let size_multiplier = crate::config::edge_size_multiplier(
+        net_edge_bps_i64,
+        taker_entry_floor_bps,
+        edge_sizing_max_multiplier,
+    );
     let desired_qty = match config.trade_notional_usd {
-        Some(notional) if buy_quote.quote.best_ask > dec!(0) => notional / buy_quote.quote.best_ask,
-        _ => config.trade_size,
+        Some(notional) if buy_quote.quote.best_ask > dec!(0) => {
+            notional * size_multiplier / buy_quote.quote.best_ask
+        }
+        _ => config.trade_size * size_multiplier,
     };
     let unrounded = min_decimal(
         desired_qty,

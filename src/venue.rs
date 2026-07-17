@@ -17,6 +17,19 @@ pub trait Venue: Send + Sync {
     async fn place_order(&self, order: OrderRequest) -> Result<OrderAck>;
     async fn balances(&self) -> Result<Vec<Balance>>;
 
+    /// True when this venue trades a **derivative** market (perpetual/dated
+    /// futures) rather than spot. An instant cross-venue arb against a
+    /// derivative leg is not an arb at all: the price gap vs spot is the
+    /// *basis* (compensated by funding), a "buy" opens a position instead of
+    /// acquiring the asset, and the gap is only realized at convergence —
+    /// booking it as completed round-trip profit repeatedly mints fake P&L.
+    /// The aggregator therefore excludes derivative venues from instant
+    /// taker/maker pairing (basis capture is the carry strategy's job).
+    /// Defaults to spot.
+    fn is_derivative(&self) -> bool {
+        false
+    }
+
     /// Return the most recently observed top-of-book quote for `symbol` on
     /// this venue, sourced from the in-memory cache populated by the WS /
     /// polling stream. Returns `None` if the stream hasn't produced a quote

@@ -247,6 +247,8 @@ pub enum ExchangeType {
     Coinbase,
     MEXC,
     OKX,
+    /// BloFin USDT-margined perpetual swaps. Perps only — no spot market.
+    BloFin,
     Kraken,
     KrakenFutures,
     KuCoin,
@@ -256,6 +258,26 @@ pub enum ExchangeType {
     SushiSwap,
     OnChain,
     GmxV2,
+    /// Polymarket prediction-market CLOB (Polygon). Read-only in the arbitrage
+    /// engine today — used as the data source for the prediction-arb scanner.
+    Polymarket,
+}
+
+impl ExchangeType {
+    /// True for venues whose market is a **derivative** (perpetual/dated
+    /// futures) rather than spot. Consumed by the arb layer to keep derivative
+    /// legs out of instant cross-venue pairing — their gap vs spot is basis
+    /// (funding-compensated, realized only at convergence), not
+    /// capturable-now edge. Keep in sync when adding venue variants.
+    pub fn is_derivative(&self) -> bool {
+        matches!(
+            self,
+            ExchangeType::BinanceFutures
+                | ExchangeType::KrakenFutures
+                | ExchangeType::GmxV2
+                | ExchangeType::BloFin
+        )
+    }
 }
 
 #[async_trait]

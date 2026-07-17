@@ -3,7 +3,7 @@ use crate::exchanges::{
     coinbase::CoinbaseExchange, coinex::CoinExExchange, coinw::CoinWExchange, gmx_v2::GmxV2Exchange,
     kraken::KrakenExchange, kraken_futures::KrakenFuturesExchange, kucoin::KuCoinExchange,
     mexc::MexcExchange, okx::OkxExchange, onchain::OnChainConfig, onchain::OnChainDexExchange,
-    pancakeswap::PancakeSwapExchange,
+    pancakeswap::PancakeSwapExchange, polymarket::PolymarketExchange,
     sushiswap::SushiSwapExchange, traits::*,
 };
 use serde::{Deserialize, Serialize};
@@ -109,6 +109,22 @@ impl ExchangeFactory {
                     ))
                 }
             }
+            ExchangeType::BloFin => {
+                let passphrase = config.passphrase.ok_or("Passphrase required for BloFin")?;
+                if config.is_testnet {
+                    Arc::new(crate::exchanges::blofin::BloFinExchange::new_demo(
+                        config.api_key,
+                        config.secret_key,
+                        passphrase,
+                    ))
+                } else {
+                    Arc::new(crate::exchanges::blofin::BloFinExchange::new(
+                        config.api_key,
+                        config.secret_key,
+                        passphrase,
+                    ))
+                }
+            }
             ExchangeType::Kraken => Arc::new(KrakenExchange::new(config.api_key, config.secret_key)),
             ExchangeType::KrakenFutures => {
                 if config.is_testnet {
@@ -158,6 +174,10 @@ impl ExchangeFactory {
                     .onchain
                     .ok_or("On-chain config required for OnChain")?,
             )?),
+            ExchangeType::Polymarket => {
+                // Read-only data source: public CLOB/Gamma endpoints, no creds.
+                Arc::new(PolymarketExchange::new())
+            }
         };
 
         Ok(exchange)
@@ -173,6 +193,7 @@ impl ExchangeFactory {
             ExchangeType::Coinbase,
             ExchangeType::MEXC,
             ExchangeType::OKX,
+            ExchangeType::BloFin,
             ExchangeType::Kraken,
             ExchangeType::KuCoin,
             ExchangeType::CoinEx,
@@ -180,6 +201,7 @@ impl ExchangeFactory {
             ExchangeType::PancakeSwap,
             ExchangeType::SushiSwap,
             ExchangeType::GmxV2,
+            ExchangeType::Polymarket,
         ]
     }
 
@@ -268,6 +290,23 @@ impl ExchangeFactory {
                 futures: false,
                 leverage: false,
                 can_convert: true,
+            },
+            // BloFin is perps-only, so unlike the OKX adapter (spot-wired) it
+            // reports positions/futures/leverage. `can_convert` is false: a
+            // futures balance is quote collateral, not a volatile asset the
+            // auto-sweep worker could swap.
+            ExchangeType::BloFin => ExchangeCapabilities {
+                place_order: true,
+                cancel_order: true,
+                get_order: true,
+                get_balances: true,
+                get_positions: true,
+                klines: true,
+                kline_websocket: true,
+                quote_websocket: true,
+                futures: true,
+                leverage: true,
+                can_convert: false,
             },
             ExchangeType::MEXC => ExchangeCapabilities {
                 place_order: true,
@@ -373,6 +412,23 @@ impl ExchangeFactory {
                 leverage: false,
                 can_convert: false,
             },
+            ExchangeType::Polymarket => ExchangeCapabilities {
+                // Read-only data source: the connector serves the public CLOB
+                // order book (get_market_data / get_order_book) but does not
+                // place orders yet. can_trade() is false, so it surfaces in the
+                // exchange catalog as a source, not a trading target.
+                place_order: false,
+                cancel_order: false,
+                get_order: false,
+                get_balances: false,
+                get_positions: false,
+                klines: false,
+                kline_websocket: false,
+                quote_websocket: false,
+                futures: false,
+                leverage: false,
+                can_convert: false,
+            },
         }
     }
 
@@ -380,7 +436,7 @@ impl ExchangeFactory {
     pub fn supports_futures(exchange_type: &ExchangeType) -> bool {
         matches!(
             exchange_type,
-            ExchangeType::BinanceFutures | ExchangeType::GmxV2
+            ExchangeType::BinanceFutures | ExchangeType::GmxV2 | ExchangeType::BloFin
         )
     }
 
@@ -393,6 +449,9 @@ impl ExchangeFactory {
     pub fn get_leverage_limits(exchange_type: &ExchangeType) -> Option<(u32, u32)> {
         match exchange_type {
             ExchangeType::BinanceFutures => Some((1, 125)),
+            // BloFin publishes maxLeverage per instrument (150x on BTC-USDT,
+            // lower on alts); 150 is the venue-wide ceiling.
+            ExchangeType::BloFin => Some((1, 150)),
             // GMX V2 leverage caps vary per market; 50x is the practical ceiling.
             ExchangeType::GmxV2 => Some((1, 50)),
             _ => None,
@@ -415,7 +474,10 @@ impl ExchangeFactory {
             | ExchangeType::Bybit
             | ExchangeType::MEXC
             | ExchangeType::CoinEx => format!("{base}{quote}"),
-            ExchangeType::KuCoin | ExchangeType::OKX | ExchangeType::Coinbase => {
+            ExchangeType::KuCoin
+            | ExchangeType::OKX
+            | ExchangeType::Coinbase
+            | ExchangeType::BloFin => {
                 format!("{base}-{quote}")
             }
             ExchangeType::CoinW => format!("{base}_{quote}"),
@@ -424,6 +486,9 @@ impl ExchangeFactory {
             | ExchangeType::SushiSwap
             | ExchangeType::OnChain
             | ExchangeType::GmxV2 => format!("{base}/{quote}"),
+            // Polymarket "symbols" are opaque CLOB token ids, not BASE/QUOTE
+            // pairs — pass them through unchanged.
+            ExchangeType::Polymarket => canonical.trim().to_string(),
         }
     }
 
@@ -452,6 +517,9 @@ impl ExchangeFactory {
                     return Err("RPC URL is required for DEX exchanges".to_string());
                 }
             }
+            ExchangeType::Polymarket => {
+                // Read-only public data source — no API key/secret required.
+            }
             _ => {
                 if config.api_key.is_empty() {
                     return Err("API key is required".to_string());
@@ -463,7 +531,10 @@ impl ExchangeFactory {
 
                 if matches!(
                     config.exchange_type,
-                    ExchangeType::Coinbase | ExchangeType::OKX | ExchangeType::KuCoin
+                    ExchangeType::Coinbase
+                        | ExchangeType::OKX
+                        | ExchangeType::KuCoin
+                        | ExchangeType::BloFin
                 ) {
                     if config.passphrase.is_none() || config.passphrase.as_ref().unwrap().is_empty()
                     {

@@ -393,6 +393,8 @@ pub fn default_taker_fee_bps(exchange_type: &ExchangeType) -> Decimal {
     let bps = match exchange_type {
         ExchangeType::BinanceSpot | ExchangeType::BinanceFutures => Decimal::new(75, 1),
         ExchangeType::OKX | ExchangeType::KuCoin | ExchangeType::GmxV2 => Decimal::new(8, 0),
+        // BloFin USDT-M perp taker: 6 bps.
+        ExchangeType::BloFin => Decimal::new(6, 0),
         ExchangeType::Bybit => Decimal::new(10, 0),
         ExchangeType::Coinbase => Decimal::new(25, 0),
         ExchangeType::MEXC => Decimal::new(5, 0),
@@ -660,6 +662,7 @@ fn exchange_type_label(exchange_type: &ExchangeType) -> &'static str {
         ExchangeType::Coinbase => "coinbase",
         ExchangeType::MEXC => "mexc",
         ExchangeType::OKX => "okx",
+        ExchangeType::BloFin => "blofin",
         ExchangeType::Kraken => "kraken",
         ExchangeType::KrakenFutures => "kraken_futures",
         ExchangeType::KuCoin => "kucoin",
@@ -669,6 +672,7 @@ fn exchange_type_label(exchange_type: &ExchangeType) -> &'static str {
         ExchangeType::SushiSwap => "sushiswap",
         ExchangeType::OnChain => "onchain",
         ExchangeType::GmxV2 => "gmx_v2",
+        ExchangeType::Polymarket => "polymarket",
     }
 }
 

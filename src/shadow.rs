@@ -192,6 +192,13 @@ impl Venue for ShadowVenue {
         self.inner.symbols()
     }
 
+    fn is_derivative(&self) -> bool {
+        // Market kind is a property of the wrapped venue, not of the fill
+        // simulation — pass through so paper mode gates perp legs exactly
+        // like live mode.
+        self.inner.is_derivative()
+    }
+
     async fn stream_quotes(&self, tx: mpsc::Sender<MarketEvent>) -> Result<()> {
         // Real market data flows through untouched — that's the whole point.
         self.inner.stream_quotes(tx).await

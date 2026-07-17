@@ -1841,7 +1841,8 @@ impl ExecutionEngine {
         price_scale: u32,
         symbol: &Symbol,
     ) -> Result<OrderAck> {
-        // Hedge crosses 50 bps into the book to guarantee a fill. The
+        // Hedge crosses a family-scaled distance into the book to guarantee
+        // a fill (see `aggressive_hedge_price`). The
         // multiplication can produce a price with many decimals (e.g.
         // 90.6500 * 0.995 = 90.196750), so the result MUST be rounded to
         // the venue's tickSize the same way primary orders are — otherwise
@@ -1952,9 +1953,19 @@ impl Gate {
 
 fn aggressive_hedge_price(price: Decimal, side: Side, price_scale: u32, symbol: &Symbol) -> Decimal {
     use rust_decimal::RoundingStrategy;
+    // How far to cross into the book scales with the symbol's liquidity
+    // family (3× its cushion floor, clamped to [10, 50] bps) instead of the
+    // old flat 50 bps. A forced hedge must fill, but on a tight stable/major
+    // book 50 bps is 5–15× the whole spread — a pure giveaway on every
+    // stranded-leg flatten. Family floors: stables 3 → 10 bps cross,
+    // BTC/ETH 8 → 24, liquid mid-caps 12 → 36, thin alts 20 → 50 (the old
+    // behaviour exactly where it's actually needed).
+    let cross_bps = (crate::config::min_slippage_cushion_bps(&symbol.0) * dec!(3))
+        .clamp(dec!(10), dec!(50));
+    let cross_factor = cross_bps / dec!(10_000);
     let unrounded = match side {
-        Side::Buy => price * dec!(1.005),
-        Side::Sell => price * dec!(0.995),
+        Side::Buy => price * (Decimal::ONE + cross_factor),
+        Side::Sell => price * (Decimal::ONE - cross_factor),
     };
     // Same rounding rationale as `with_slippage`. Direction: a hedge BUY
     // rounds UP (we want to cross higher), a hedge SELL rounds DOWN.
@@ -2283,6 +2294,30 @@ mod slippage_tests {
     use rust_decimal::Decimal;
     use rust_decimal_macros::dec;
     use std::str::FromStr;
+
+    #[test]
+    fn aggressive_hedge_cross_scales_with_liquidity_family() {
+        // Stables: 3 bps floor → 10 bps minimum cross (the old flat 50 bps
+        // gave away ~5× a whole stable spread on every forced flatten).
+        assert_eq!(
+            aggressive_hedge_price(dec!(1.0000), Side::Sell, 4, &Symbol::new("USDC/USDT")),
+            dec!(0.9990)
+        );
+        assert_eq!(
+            aggressive_hedge_price(dec!(1.0000), Side::Buy, 4, &Symbol::new("USDC/USDT")),
+            dec!(1.0010)
+        );
+        // Majors: 8 bps floor → 24 bps cross.
+        assert_eq!(
+            aggressive_hedge_price(dec!(100000), Side::Sell, 2, &Symbol::new("BTC/USDT")),
+            dec!(99760)
+        );
+        // Thin alts keep the old 50 bps worst case (20 × 3 = 60, clamped).
+        assert_eq!(
+            aggressive_hedge_price(dec!(10.00), Side::Sell, 2, &Symbol::new("TIA/USDT")),
+            dec!(9.95)
+        );
+    }
 
     #[test]
     fn maker_reprice_chases_buy_when_bid_runs_up_and_edge_holds() {

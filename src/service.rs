@@ -40,6 +40,19 @@ pub async fn run_from_env() -> Result<()> {
                 // a shared shutdown signal alongside the leader keepalive.
                 std::mem::forget(_sweep_shutdown_tx);
                 auto_sweep::spawn_worker(pg.clone(), sweep_shutdown_rx);
+
+                // Polymarket prediction-arb scanner — leader-only so
+                // opportunities aren't double-recorded. Opt-in via
+                // POLYMARKET_SCANNER_ENABLED; paper-only (never places orders).
+                let (_pred_shutdown_tx, pred_shutdown_rx) = watch::channel(false);
+                std::mem::forget(_pred_shutdown_tx);
+                crate::prediction::spawn_scanner(pg.clone(), pred_shutdown_rx);
+
+                // Per-user prediction bots (opt-in POLYMARKET_BOTS_ENABLED). Runs
+                // each active bot's engine over one shared market snapshot.
+                let (_pbot_shutdown_tx, pbot_shutdown_rx) = watch::channel(false);
+                std::mem::forget(_pbot_shutdown_tx);
+                crate::prediction::spawn_bot_manager(pg.clone(), pbot_shutdown_rx);
             }
             None => {
                 tracing::warn!(

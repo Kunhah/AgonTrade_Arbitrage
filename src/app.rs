@@ -173,11 +173,35 @@ async fn run_inner(
     let execution = Arc::new(engine);
     let execution_task = tokio::spawn(Arc::clone(&execution).run(opp_rx, feedback_tx));
 
+    // Venues trading a derivative market (perp/futures) are excluded from
+    // instant taker/maker pairing — their gap vs spot is basis, realized only
+    // at convergence, and pairing them repeatedly books unrealizable P&L
+    // (basis capture is the carry strategy's job). The per-profile
+    // `allow_derivative_instant_arb` escape hatch re-admits them by handing
+    // the aggregator an empty exclusion set.
+    let derivative_venues: std::collections::HashSet<_> =
+        if config.execution.allow_derivative_instant_arb {
+            Default::default()
+        } else {
+            exchanges
+                .iter()
+                .filter(|venue| venue.is_derivative())
+                .map(|venue| venue.id().clone())
+                .collect()
+        };
+    if !derivative_venues.is_empty() {
+        tracing::info!(
+            venues = ?derivative_venues,
+            "derivative venues excluded from instant cross-venue arbitrage (basis ≠ edge; carry strategy owns these)"
+        );
+    }
     let mut strategy =
         Aggregator::with_effective_filters(config.symbols.clone(), effective_filters)
             .with_maker_config(config.execution.execution_style, build_maker_fee_map(&exchanges))
             .with_maker_improve_ticks(config.execution.maker_improve_ticks)
+            .with_edge_sizing_max_multiplier(config.execution.edge_sizing_max_multiplier)
             .with_gas_costs(build_gas_cost_map(&config.exchange_venues))
+            .with_derivative_venues(derivative_venues)
             .with_triangles(
                 config.execution.execution_style,
                 config.execution.triangles.clone(),
@@ -270,6 +294,11 @@ async fn run_inner(
                 };
                 persist_execution(&sinks, &config.owner, &feedback).await;
                 survival.record(&feedback);
+                // Arm the detector's post-fill dwell: a path that actually
+                // filled can't re-fire until the dwell lapses and the touch
+                // moves off the filled prices (models market impact paper mode
+                // lacks). Must precede `scorer.record`, which moves `feedback`.
+                strategy.on_execution_feedback(&feedback);
                 scorer.record(feedback);
             }
             _ = shutdown_rx.changed() => {

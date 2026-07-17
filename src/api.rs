@@ -15,8 +15,8 @@ use uuid::Uuid;
 use crate::auto_sweep;
 use crate::database::models::StoredAutoSweepSettings;
 use crate::database::{
-    CarryPositionRow, ConversionFilter, ConversionRow, PgClient, RedisStateClient, TradeFilter,
-    TradeRow, now_ms,
+    CarryPositionRow, ConversionFilter, ConversionRow, PgClient, PredictionOpportunityRow,
+    RedisStateClient, TradeFilter, TradeRow, now_ms,
 };
 use crate::latency::LatencyMonitor;
 use crate::runtime::UserBotManager;
@@ -71,6 +71,19 @@ pub async fn serve(state: ApiState, bind_addr: &str) -> Result<()> {
         .route("/entitlement", get(get_entitlement))
         .route("/metrics", get(get_metrics))
         .route("/trades", get(list_trades))
+        .route(
+            "/prediction/opportunities",
+            get(list_prediction_opportunities),
+        )
+        .route(
+            "/prediction/bots",
+            get(list_prediction_bots).post(upsert_prediction_bot),
+        )
+        .route("/prediction/bots/:bot_id", delete(delete_prediction_bot))
+        .route(
+            "/prediction/bots/:bot_id/activation",
+            post(set_prediction_bot_activation),
+        )
         .route(
             "/auto-sweep/:account_id",
             get(get_auto_sweep).put(upsert_auto_sweep),
@@ -617,6 +630,129 @@ async fn list_trades(
 }
 
 #[derive(Debug, Deserialize)]
+pub struct PredictionQuery {
+    /// Only return opportunities whose net edge (after fee) clears this many
+    /// bps. Defaults to 0 (all recorded).
+    pub min_net_edge_bps: Option<rust_decimal::Decimal>,
+    pub limit: Option<i64>,
+}
+
+#[derive(Debug, Serialize)]
+struct PredictionPage {
+    opportunities: Vec<PredictionOpportunityRow>,
+}
+
+/// Latest Polymarket prediction-arb opportunities found by the background
+/// scanner. System-wide market observations (not user-scoped); read-only.
+async fn list_prediction_opportunities(
+    State(state): State<ApiState>,
+    Extension(user): Extension<AuthenticatedUser>,
+    Query(query): Query<PredictionQuery>,
+) -> ApiResponse<PredictionPage> {
+    enforce_limit(&state, &user, "list_prediction_opportunities", 120).await?;
+    let opportunities = state
+        .pg
+        .list_prediction_opportunities(
+            query.limit.unwrap_or(50),
+            query.min_net_edge_bps.unwrap_or(rust_decimal::Decimal::ZERO),
+        )
+        .await
+        .map_err(internal_error)?;
+    Ok(Json(PredictionPage { opportunities }))
+}
+
+async fn list_prediction_bots(
+    State(state): State<ApiState>,
+    Extension(user): Extension<AuthenticatedUser>,
+) -> ApiResponse<Vec<crate::prediction::PredictionBot>> {
+    enforce_limit(&state, &user, "list_prediction_bots", 120).await?;
+    let bots = state
+        .pg
+        .list_prediction_bots(&user.user_id)
+        .await
+        .map_err(internal_error)?;
+    Ok(Json(bots))
+}
+
+/// Create or update a prediction bot. On update the caller must own the bot
+/// (guards against overwriting someone else's by guessing its id).
+async fn upsert_prediction_bot(
+    State(state): State<ApiState>,
+    Extension(user): Extension<AuthenticatedUser>,
+    Json(req): Json<crate::prediction::PredictionBotRequest>,
+) -> ApiResponse<crate::prediction::PredictionBot> {
+    enforce_limit(&state, &user, "upsert_prediction_bot", 60).await?;
+    let name = req.name.trim();
+    if name.is_empty() {
+        return Err(bad_request(anyhow::anyhow!("name is required")));
+    }
+    let now = now_ms();
+    let (bot_id, created_at_ms) = match req.bot_id {
+        Some(id) => {
+            let existing = state
+                .pg
+                .get_prediction_bot(id, &user.user_id)
+                .await
+                .map_err(internal_error)?
+                .ok_or_else(|| not_found("prediction bot not found"))?;
+            (id, existing.created_at_ms)
+        }
+        None => (Uuid::new_v4(), now),
+    };
+    let bot = crate::prediction::PredictionBot {
+        bot_id,
+        user_id: user.user_id.clone(),
+        name: name.to_string(),
+        is_active: req.is_active,
+        paper: req.paper,
+        config: req.config,
+        created_at_ms,
+        updated_at_ms: now,
+    };
+    state
+        .pg
+        .upsert_prediction_bot(&bot)
+        .await
+        .map_err(internal_error)?;
+    Ok(Json(bot))
+}
+
+async fn set_prediction_bot_activation(
+    State(state): State<ApiState>,
+    Extension(user): Extension<AuthenticatedUser>,
+    Path(bot_id): Path<Uuid>,
+    Json(req): Json<ActivationRequest>,
+) -> ApiResponse<serde_json::Value> {
+    enforce_limit(&state, &user, "prediction_bot_activation", 60).await?;
+    let updated = state
+        .pg
+        .set_prediction_bot_active(bot_id, &user.user_id, req.is_active)
+        .await
+        .map_err(internal_error)?;
+    if !updated {
+        return Err(not_found("prediction bot not found"));
+    }
+    Ok(Json(json!({ "bot_id": bot_id, "is_active": req.is_active })))
+}
+
+async fn delete_prediction_bot(
+    State(state): State<ApiState>,
+    Extension(user): Extension<AuthenticatedUser>,
+    Path(bot_id): Path<Uuid>,
+) -> ApiResponse<serde_json::Value> {
+    enforce_limit(&state, &user, "delete_prediction_bot", 60).await?;
+    let deleted = state
+        .pg
+        .delete_prediction_bot(bot_id, &user.user_id)
+        .await
+        .map_err(internal_error)?;
+    if !deleted {
+        return Err(not_found("prediction bot not found"));
+    }
+    Ok(Json(json!({ "deleted": bot_id })))
+}
+
+#[derive(Debug, Deserialize)]
 pub struct CarryPositionsQuery {
     pub profile_id: Option<Uuid>,
     /// Filter by status: `"open"` or `"closed"`. Omit for both.
@@ -762,6 +898,9 @@ async fn get_latency(
             // When true, on-chain read calls are actively routed through the
             // optimizer's fastest healthy RPC per chain (ARB_AUTO_RPC).
             "auto_rpc": crate::latency::auto_rpc_enabled(),
+            // When true, CEX REST adapters adopt the optimizer's fastest
+            // measured base URL at construction (ARB_AUTO_CEX_ENDPOINT).
+            "auto_cex_endpoint": crate::latency::auto_cex_endpoint_enabled(),
         },
         "exchanges": exchanges,
         "blockchains": blockchains,

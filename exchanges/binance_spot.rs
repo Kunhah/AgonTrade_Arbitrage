@@ -72,7 +72,12 @@ impl BinanceSpotExchange {
             client: build_low_latency_client(),
             api_key,
             secret_key,
-            base_url: "https://api.binance.com".to_string(),
+            // Adopt the latency optimizer's fastest measured mirror when CEX
+            // endpoint auto-adoption is enabled; otherwise the canonical host.
+            base_url: crate::latency::resolve_cex_base_url(
+                "binance_spot",
+                "https://api.binance.com",
+            ),
             ws_api_url: "wss://ws-api.binance.com:443/ws-api/v3".to_string(),
             order_ws: Arc::new(Mutex::new(None)),
         }

@@ -660,6 +660,36 @@ pub fn auto_rpc_enabled() -> bool {
     })
 }
 
+/// Whether CEX REST adapters should adopt the optimizer's fastest measured base
+/// URL at construction (`ARB_AUTO_CEX_ENDPOINT=1|true|yes`). Off by default —
+/// when off, every adapter keeps its canonical hardcoded host, so the trading
+/// path is byte-for-byte unchanged. Kept a *separate* flag from
+/// [`auto_rpc_enabled`] because swapping a signed-request host is a different
+/// risk profile than an RPC read node. Cached: the env is read once.
+pub fn auto_cex_endpoint_enabled() -> bool {
+    static FLAG: OnceLock<bool> = OnceLock::new();
+    *FLAG.get_or_init(|| {
+        std::env::var("ARB_AUTO_CEX_ENDPOINT")
+            .map(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"))
+            .unwrap_or(false)
+    })
+}
+
+/// The base URL a CEX REST adapter should dial for `venue_id`: the optimizer's
+/// fastest measured healthy endpoint when CEX auto-adoption is enabled *and* a
+/// winner has been selected, else the caller's canonical `default`. Conservative
+/// and sticky by construction — before the first sweep populates the registry
+/// (e.g. at startup) `best_endpoint` returns `None`, so the adapter stays on its
+/// canonical host until a clearly-faster mirror is actually measured.
+pub fn resolve_cex_base_url(venue_id: &str, default: &str) -> String {
+    if auto_cex_endpoint_enabled() {
+        if let Some(url) = best_endpoint(venue_id) {
+            return url;
+        }
+    }
+    default.to_string()
+}
+
 // --- Catalog -----------------------------------------------------------------
 
 /// An endpoint whose probe URL is also its dial root (RPC nodes: we POST to the

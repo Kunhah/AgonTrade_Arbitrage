@@ -161,6 +161,29 @@ pub fn effective_slippage_cushion_bps(symbol: &str, configured: Decimal) -> Deci
     configured.max(min_slippage_cushion_bps(symbol))
 }
 
+/// Edge-proportional sizing multiplier. A detection that barely clears the
+/// entry bar trades the base notional (×1); a detection N× the bar trades up
+/// to `max_multiplier`× the base notional, linearly. Rationale: fat edges are
+/// both rarer and more robust to slippage than marginal ones, so equal-sizing
+/// them leaves most of the capturable P&L on the table — the depth clamp,
+/// venue MIN/MAX filters, and the risk controller's `max_trade_usd` all still
+/// bound the scaled size downstream.
+///
+/// `entry_floor_bps` is the *binding* entry bar for this opportunity style:
+/// `max(min_edge_bps, breakeven-multiple × slippage cushion)` — i.e. the
+/// smallest net edge that could have been emitted at all, so the ratio is ≥ 1
+/// by construction. `max_multiplier ≤ 1` disables scaling (legacy sizing).
+pub fn edge_size_multiplier(
+    net_edge_bps: i64,
+    entry_floor_bps: i64,
+    max_multiplier: Decimal,
+) -> Decimal {
+    if max_multiplier <= Decimal::ONE || entry_floor_bps <= 0 || net_edge_bps <= entry_floor_bps {
+        return Decimal::ONE;
+    }
+    (Decimal::from(net_edge_bps) / Decimal::from(entry_floor_bps)).min(max_multiplier)
+}
+
 /// Minimum `price_scale` a symbol needs given its live `price`, so tick
 /// rounding doesn't dominate the edge. Targets a tick ≤ ~1 bp of price. A
 /// floor: callers cap it by the venue/family ceiling. Majors are unaffected
@@ -605,6 +628,25 @@ pub struct ExecutionConfig {
     /// symbols must also be present in `BotConfig::symbols` so their books
     /// are streamed.
     pub triangles: Vec<TriangleConfig>,
+    /// Edge-proportional sizing cap: an opportunity whose net edge is N×
+    /// its entry bar trades up to `min(N, this)` × the base notional
+    /// (`trade_notional_usd` / `trade_size`). The scaled size is still
+    /// clamped to displayed top-of-book depth, venue filters, and the risk
+    /// controller's `max_trade_usd`, so this only *asks* for more when the
+    /// edge is fat — it never bypasses a safety bound. `1` (or less)
+    /// disables scaling — every trade uses the flat base size (legacy
+    /// behaviour). See [`edge_size_multiplier`].
+    pub edge_sizing_max_multiplier: Decimal,
+    /// Escape hatch: when true, derivative (perp/futures) venues may pair in
+    /// instant taker/maker arbitrage as if they were spot. **Default false**,
+    /// because a spot↔perp gap is the basis — funding-compensated and only
+    /// realized at convergence. A "buy" on a perp opens a position rather
+    /// than acquiring the asset, so booking the gap as completed round-trip
+    /// profit (and re-booking it every re-fire while the basis persists)
+    /// mints P&L that live trading can never realize. Basis capture belongs
+    /// to the carry strategy. Enable only for experiments where that
+    /// distortion is understood.
+    pub allow_derivative_instant_arb: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -701,6 +743,8 @@ impl BotConfig {
                 hold_stop_loss_bps: dec!(50),
                 hold_exit: HoldExitConfig::default(),
                 triangles: Vec::new(),
+                edge_sizing_max_multiplier: dec!(3),
+                allow_derivative_instant_arb: false,
             },
             scoring: ScoringConfig {
                 min_success_rate: dec!(0.40),
@@ -791,6 +835,8 @@ impl BotConfig {
                 hold_stop_loss_bps: dec!(50),
                 hold_exit: HoldExitConfig::default(),
                 triangles: Vec::new(),
+                edge_sizing_max_multiplier: dec!(3),
+                allow_derivative_instant_arb: false,
             },
             scoring: ScoringConfig {
                 min_success_rate: dec!(0.40),
@@ -971,6 +1017,8 @@ impl BotConfig {
                 hold_stop_loss_bps: dec!(50),
                 hold_exit: HoldExitConfig::default(),
                 triangles: Vec::new(),
+                edge_sizing_max_multiplier: dec!(2),
+                allow_derivative_instant_arb: false,
             },
             scoring: ScoringConfig {
                 min_success_rate: dec!(0.40),
@@ -1084,6 +1132,8 @@ impl BotConfig {
                 hold_stop_loss_bps: dec!(50),
                 hold_exit: HoldExitConfig::default(),
                 triangles: Vec::new(),
+                edge_sizing_max_multiplier: dec!(3),
+                allow_derivative_instant_arb: false,
             },
             scoring: ScoringConfig {
                 min_success_rate: dec!(0.40),
@@ -1190,6 +1240,8 @@ impl BotConfig {
                 hold_stop_loss_bps: dec!(50),
                 hold_exit: HoldExitConfig::default(),
                 triangles: Vec::new(),
+                edge_sizing_max_multiplier: dec!(3),
+                allow_derivative_instant_arb: false,
             },
             scoring: ScoringConfig {
                 min_success_rate: dec!(0.40),
@@ -1342,6 +1394,8 @@ impl BotConfig {
                 hold_stop_loss_bps: dec!(50),
                 hold_exit: HoldExitConfig::default(),
                 triangles: Vec::new(),
+                edge_sizing_max_multiplier: dec!(2),
+                allow_derivative_instant_arb: false,
             },
             scoring: ScoringConfig {
                 // Maker fills are less frequent than taker attempts, so don't
@@ -1392,6 +1446,12 @@ impl BotConfig {
                     "OKX_API_KEY",
                     "OKX_SECRET_KEY",
                     Some("OKX_PASSPHRASE"),
+                ),
+                "blofin" => fill_exchange_credentials(
+                    &mut exchange.exchange,
+                    "BLOFIN_API_KEY",
+                    "BLOFIN_SECRET_KEY",
+                    Some("BLOFIN_PASSPHRASE"),
                 ),
                 _ => Ok(()),
             };
@@ -1480,7 +1540,10 @@ impl BotConfig {
             }
             let passphrase = matches!(
                 exchange_type,
-                ExchangeType::Coinbase | ExchangeType::OKX | ExchangeType::KuCoin
+                ExchangeType::Coinbase
+                    | ExchangeType::OKX
+                    | ExchangeType::KuCoin
+                    | ExchangeType::BloFin
             )
             .then(|| "public".to_string());
 
@@ -1625,6 +1688,8 @@ impl BotConfig {
                 hold_stop_loss_bps: dec!(50),
                 hold_exit: HoldExitConfig::default(),
                 triangles: Vec::new(),
+                edge_sizing_max_multiplier: dec!(3),
+                allow_derivative_instant_arb: false,
             },
             scoring: default.scoring,
             risk: default.risk,
@@ -1668,6 +1733,12 @@ impl BotConfig {
                     "OKX_API_KEY",
                     "OKX_SECRET_KEY",
                     Some("OKX_PASSPHRASE"),
+                )?,
+                "blofin" => fill_exchange_credentials(
+                    &mut exchange.exchange,
+                    "BLOFIN_API_KEY",
+                    "BLOFIN_SECRET_KEY",
+                    Some("BLOFIN_PASSPHRASE"),
                 )?,
                 "coinw" => fill_exchange_credentials(
                     &mut exchange.exchange,
@@ -1906,6 +1977,8 @@ impl BotConfig {
                 hold_stop_loss_bps: dec!(50),
                 hold_exit: HoldExitConfig::default(),
                 triangles: Vec::new(),
+                edge_sizing_max_multiplier: dec!(2),
+                allow_derivative_instant_arb: false,
             },
             scoring: ScoringConfig {
                 min_success_rate: dec!(0.35),
@@ -2069,6 +2142,8 @@ impl BotConfig {
                 hold_stop_loss_bps: dec!(50),
                 hold_exit: HoldExitConfig::default(),
                 triangles: Vec::new(),
+                edge_sizing_max_multiplier: dec!(2),
+                allow_derivative_instant_arb: false,
             },
             scoring: ScoringConfig {
                 min_success_rate: dec!(0.35),
@@ -2154,6 +2229,20 @@ fn fill_exchange_credentials(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn edge_size_multiplier_scales_linearly_and_caps() {
+        // At (or below) the entry bar: base size.
+        assert_eq!(edge_size_multiplier(10, 10, dec!(3)), Decimal::ONE);
+        assert_eq!(edge_size_multiplier(8, 10, dec!(3)), Decimal::ONE);
+        // 2× the bar → 2× the size; capped at the configured max.
+        assert_eq!(edge_size_multiplier(20, 10, dec!(3)), dec!(2));
+        assert_eq!(edge_size_multiplier(100, 10, dec!(3)), dec!(3));
+        // Disabled (≤1 cap) or degenerate floor → always flat sizing.
+        assert_eq!(edge_size_multiplier(100, 10, Decimal::ONE), Decimal::ONE);
+        assert_eq!(edge_size_multiplier(100, 10, dec!(0)), Decimal::ONE);
+        assert_eq!(edge_size_multiplier(100, 0, dec!(3)), Decimal::ONE);
+    }
 
     #[test]
     fn slippage_cushion_floor_widens_thin_alts_but_not_majors_or_stables() {

@@ -58,7 +58,12 @@ impl BinanceFuturesExchange {
             client: build_low_latency_client(),
             api_key,
             secret_key,
-            base_url: "https://fapi.binance.com".to_string(),
+            // Adopt the latency optimizer's fastest measured mirror when CEX
+            // endpoint auto-adoption is enabled; otherwise the canonical host.
+            base_url: crate::latency::resolve_cex_base_url(
+                "binance_futures",
+                "https://fapi.binance.com",
+            ),
         }
     }
 

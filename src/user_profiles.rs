@@ -249,6 +249,18 @@ pub struct ProfileExecutionRequest {
     /// is `triangular`. Absent/empty for taker/maker profiles.
     #[serde(default)]
     pub triangles: Vec<ProfileTriangleRequest>,
+    /// Edge-proportional sizing cap: an opportunity whose net edge is N× its
+    /// entry bar trades up to `min(N, this)` × the base notional. Still
+    /// clamped by displayed depth, venue filters and `max_trade_usd`. `1`
+    /// (the default for profiles that don't set it) keeps the legacy flat
+    /// sizing.
+    #[serde(default = "default_edge_sizing_max_multiplier")]
+    pub edge_sizing_max_multiplier: Decimal,
+    /// Escape hatch: let derivative (perp/futures) venues pair in instant
+    /// taker/maker arb. Default **false** — a spot↔perp gap is basis, not
+    /// capturable-now edge (see `ExecutionConfig::allow_derivative_instant_arb`).
+    #[serde(default)]
+    pub allow_derivative_instant_arb: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -311,6 +323,10 @@ fn default_maker_edge_exit_grace_polls() -> u32 {
 
 fn default_maker_reprice_ticks() -> u32 {
     2
+}
+
+fn default_edge_sizing_max_multiplier() -> Decimal {
+    Decimal::ONE
 }
 
 fn default_true() -> bool {
@@ -660,6 +676,8 @@ impl StoredArbitrageProfile {
                         max_quote_age: Duration::from_millis(t.max_quote_age_ms),
                     })
                     .collect(),
+                edge_sizing_max_multiplier: execution.edge_sizing_max_multiplier,
+                allow_derivative_instant_arb: execution.allow_derivative_instant_arb,
             },
             scoring,
             risk,
@@ -681,6 +699,7 @@ pub fn exchange_type_name(exchange_type: &ExchangeType) -> &'static str {
         ExchangeType::Coinbase => "Coinbase",
         ExchangeType::MEXC => "MEXC",
         ExchangeType::OKX => "OKX",
+        ExchangeType::BloFin => "BloFin",
         ExchangeType::Kraken => "Kraken",
         ExchangeType::KrakenFutures => "KrakenFutures",
         ExchangeType::KuCoin => "KuCoin",
@@ -690,6 +709,7 @@ pub fn exchange_type_name(exchange_type: &ExchangeType) -> &'static str {
         ExchangeType::SushiSwap => "SushiSwap",
         ExchangeType::OnChain => "OnChain",
         ExchangeType::GmxV2 => "GmxV2",
+        ExchangeType::Polymarket => "Polymarket",
     }
 }
 
@@ -704,7 +724,9 @@ pub fn exchange_type_name(exchange_type: &ExchangeType) -> &'static str {
 /// connects through the standard Vault flow would list here but fail to parse —
 /// so this maps every known Vault slug (and the canonical name itself) onto the
 /// `ExchangeType` variant, falling back to the input unchanged when unknown
-/// (e.g. Bitget, which the arbitrage engine doesn't support).
+/// (e.g. Bitget, which the arbitrage engine doesn't support). A slug that lands
+/// in the fallback fails later in `parse_exchange_type`, so every supported
+/// venue must be listed here.
 pub fn canonical_exchange_type(raw: &str) -> String {
     let key = raw.trim().to_ascii_lowercase().replace(['-', ' '], "_");
     let canonical = match key.as_str() {
@@ -714,6 +736,7 @@ pub fn canonical_exchange_type(raw: &str) -> String {
         "coinbase" | "coinbase_pro" | "coinbase_advanced" => "Coinbase",
         "mexc" => "MEXC",
         "okx" => "OKX",
+        "blofin" => "BloFin",
         "kraken" | "kraken_spot" => "Kraken",
         "krakenfutures" | "kraken_futures" => "KrakenFutures",
         "kucoin" => "KuCoin",
@@ -723,6 +746,7 @@ pub fn canonical_exchange_type(raw: &str) -> String {
         "sushiswap" => "SushiSwap",
         "onchain" | "on_chain" => "OnChain",
         "gmxv2" | "gmx_v2" | "gmx" => "GmxV2",
+        "polymarket" | "poly_market" => "Polymarket",
         _ => return raw.to_string(),
     };
     canonical.to_string()
@@ -736,6 +760,7 @@ pub fn parse_exchange_type(value: &str) -> Result<ExchangeType> {
         "Coinbase" => Ok(ExchangeType::Coinbase),
         "MEXC" => Ok(ExchangeType::MEXC),
         "OKX" => Ok(ExchangeType::OKX),
+        "BloFin" => Ok(ExchangeType::BloFin),
         "Kraken" => Ok(ExchangeType::Kraken),
         "KrakenFutures" => Ok(ExchangeType::KrakenFutures),
         "KuCoin" => Ok(ExchangeType::KuCoin),
@@ -745,6 +770,7 @@ pub fn parse_exchange_type(value: &str) -> Result<ExchangeType> {
         "SushiSwap" => Ok(ExchangeType::SushiSwap),
         "OnChain" => Ok(ExchangeType::OnChain),
         "GmxV2" => Ok(ExchangeType::GmxV2),
+        "Polymarket" => Ok(ExchangeType::Polymarket),
         _ => Err(anyhow!("unsupported exchange type: {value}")),
     }
 }
