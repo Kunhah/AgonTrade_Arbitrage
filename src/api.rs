@@ -75,11 +75,20 @@ pub async fn serve(state: ApiState, bind_addr: &str) -> Result<()> {
             "/prediction/opportunities",
             get(list_prediction_opportunities),
         )
+        .route("/prediction/edge-summary", get(prediction_edge_summary))
         .route(
             "/prediction/bots",
             get(list_prediction_bots).post(upsert_prediction_bot),
         )
         .route("/prediction/bots/:bot_id", delete(delete_prediction_bot))
+        .route("/polymarket/events", get(list_polymarket_events))
+        .route("/polymarket/readiness", get(polymarket_readiness))
+        .route(
+            "/polymarket/delegation",
+            get(get_polymarket_delegation)
+                .post(upsert_polymarket_delegation)
+                .delete(delete_polymarket_delegation),
+        )
         .route(
             "/prediction/bots/:bot_id/activation",
             post(set_prediction_bot_activation),
@@ -635,6 +644,9 @@ pub struct PredictionQuery {
     /// bps. Defaults to 0 (all recorded).
     pub min_net_edge_bps: Option<rust_decimal::Decimal>,
     pub limit: Option<i64>,
+    /// Scope the feed to one of the caller's own bots. Omit for the whole feed
+    /// (including the system-wide env scanner's rows).
+    pub bot_id: Option<Uuid>,
 }
 
 #[derive(Debug, Serialize)]
@@ -642,8 +654,179 @@ struct PredictionPage {
     opportunities: Vec<PredictionOpportunityRow>,
 }
 
+#[derive(Debug, Deserialize)]
+pub struct StrategyEventQuery {
+    /// Narrow to one strategy: `dip_arb`, `smart_money` or `trend`.
+    pub strategy: Option<String>,
+    pub limit: Option<i64>,
+}
+
+/// Recent events from the non-arb Polymarket strategies (dip-arb legs,
+/// copy-trade decisions, trend entries/exits). Each row carries a `paper` flag
+/// — paper and live rows share the table, so any client aggregating PnL must
+/// filter on it.
+async fn list_polymarket_events(
+    State(state): State<ApiState>,
+    Extension(user): Extension<AuthenticatedUser>,
+    Query(query): Query<StrategyEventQuery>,
+) -> ApiResponse<Vec<serde_json::Value>> {
+    enforce_limit(&state, &user, "list_polymarket_events", 120).await?;
+    let events = state
+        .pg
+        .list_polymarket_events(query.strategy.as_deref(), query.limit.unwrap_or(100))
+        .await
+        .map_err(internal_error)?;
+    Ok(Json(events))
+}
+
+/// Operator-facing readiness check for the Polymarket live path: balances plus
+/// every ERC-20 allowance and ERC-1155 approval the venue needs.
+///
+/// Worth its own endpoint because the failure it catches is invisible
+/// otherwise: without approvals the CLOB accepts orders that then never
+/// settle, so the bot looks healthy while trading nothing.
+///
+/// Opt-in via `POLYMARKET_READINESS_ENDPOINT`. The Polymarket operator wallet
+/// is a single server-side account shared by the whole service, not a
+/// per-user one, and this service has no admin role to scope the response to —
+/// so exposing that wallet's address and balances to every authenticated
+/// caller is off unless an operator explicitly turns it on.
+async fn polymarket_readiness(
+    State(state): State<ApiState>,
+    Extension(user): Extension<AuthenticatedUser>,
+) -> ApiResponse<serde_json::Value> {
+    enforce_limit(&state, &user, "polymarket_readiness", 30).await?;
+    let exposed = std::env::var("POLYMARKET_READINESS_ENDPOINT")
+        .map(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"))
+        .unwrap_or(false);
+    if !exposed {
+        return Err((
+            StatusCode::NOT_FOUND,
+            Json(ApiErrorBody {
+                error: "not_found".into(),
+                message: "polymarket readiness endpoint disabled \
+                          (set POLYMARKET_READINESS_ENDPOINT=true to expose it)"
+                    .into(),
+            }),
+        ));
+    }
+    let Some(cfg) = crate::exchanges::polymarket_exec::PolymarketLiveConfig::from_env() else {
+        return Ok(Json(serde_json::json!({
+            "configured": false,
+            "reason": "operator credentials not configured (POLYMARKET_OPERATOR_KEY, \
+                       POLYMARKET_API_KEY/SECRET/PASSPHRASE, POLYMARKET_RPC_URL)",
+        })));
+    };
+    let live_enabled = cfg.live_enabled;
+    let onchain = crate::exchanges::polymarket_onchain::PolymarketOnchain::new(cfg);
+    let status = onchain
+        .check_ready(rust_decimal::Decimal::from(10u32))
+        .await
+        .map_err(|e| internal_error(anyhow::anyhow!("{e}")))?;
+    let allowances = onchain
+        .check_allowances()
+        .await
+        .map_err(|e| internal_error(anyhow::anyhow!("{e}")))?;
+    Ok(Json(serde_json::json!({
+        "configured": true,
+        "live_enabled": live_enabled,
+        "ready": status.ready,
+        "issues": status.issues,
+        "balances": status.balances,
+        "allowances": allowances,
+    })))
+}
+
+#[derive(Debug, Deserialize)]
+pub struct DelegationRequest {
+    /// The caller's Polymarket deposit wallet (funder) address.
+    pub deposit_wallet: String,
+}
+
+/// The user's non-custodial delegation status (custody model D3): which deposit
+/// wallet they've delegated, the platform **session-signer address** they must
+/// authorize on-chain, and whether the signing path is verified enough to arm.
+///
+/// This never exposes any key — the deposit wallet and session-signer address
+/// are public, and the authorization itself lives on-chain in the user's wallet.
+async fn get_polymarket_delegation(
+    State(state): State<ApiState>,
+    Extension(user): Extension<AuthenticatedUser>,
+) -> ApiResponse<serde_json::Value> {
+    enforce_limit(&state, &user, "get_polymarket_delegation", 60).await?;
+    let delegation = state
+        .pg
+        .active_polymarket_delegation(&user.user_id)
+        .await
+        .map_err(internal_error)?;
+    let house = crate::exchanges::polymarket_exec::PolymarketLiveConfig::from_env();
+    let session_signer = house
+        .as_ref()
+        .map(|c| format!("0x{}", hex::encode(c.operator_address)));
+    Ok(Json(serde_json::json!({
+        "delegated": delegation.is_some(),
+        "deposit_wallet": delegation.as_ref().map(|(w, _)| w.clone()),
+        "signature_type": delegation.as_ref().map(|(_, s)| *s),
+        // The address the user authorizes on-chain to trade (never withdraw).
+        "session_signer": session_signer,
+        // Live arb via this delegation is armed only when all are true.
+        "live_enabled": house.as_ref().map(|c| c.live_enabled).unwrap_or(false),
+        "delegation_verified": house.as_ref().map(|c| c.delegation_verified).unwrap_or(false),
+    })))
+}
+
+/// Record (or replace) the caller's non-custodial delegation. The user has
+/// authorized the platform session signer on-chain to trade against this
+/// deposit wallet; this stores the pointer so the per-user bot runner can
+/// resolve their live authority. Placing an order still requires the bot to be
+/// non-paper, live enabled, and the signing path verified.
+async fn upsert_polymarket_delegation(
+    State(state): State<ApiState>,
+    Extension(user): Extension<AuthenticatedUser>,
+    Json(req): Json<DelegationRequest>,
+) -> ApiResponse<serde_json::Value> {
+    enforce_limit(&state, &user, "upsert_polymarket_delegation", 20).await?;
+    // Reject anything that isn't a well-formed 20-byte address up front.
+    let deposit = crate::exchanges::polymarket_sign::parse_address(req.deposit_wallet.trim())
+        .map_err(|e| bad_request(anyhow::anyhow!("invalid deposit wallet: {e}")))?;
+    let deposit_hex = format!("0x{}", hex::encode(deposit));
+    let house = crate::exchanges::polymarket_exec::PolymarketLiveConfig::from_env();
+    let session_signer = house
+        .as_ref()
+        .map(|c| format!("0x{}", hex::encode(c.operator_address)))
+        .unwrap_or_default();
+    // POLY_1271 (deposit wallet) is the only supported per-user signature type.
+    state
+        .pg
+        .upsert_polymarket_delegation(&user.user_id, &deposit_hex, &session_signer, 3)
+        .await
+        .map_err(internal_error)?;
+    Ok(Json(serde_json::json!({
+        "delegated": true,
+        "deposit_wallet": deposit_hex,
+        "session_signer": session_signer,
+        "note": "Authorize this session_signer on-chain in your deposit wallet (trade-only). \
+                 It cannot withdraw your funds.",
+    })))
+}
+
+/// Soft-revoke the caller's delegation. They should also revoke on-chain.
+async fn delete_polymarket_delegation(
+    State(state): State<ApiState>,
+    Extension(user): Extension<AuthenticatedUser>,
+) -> ApiResponse<serde_json::Value> {
+    enforce_limit(&state, &user, "delete_polymarket_delegation", 20).await?;
+    let revoked = state
+        .pg
+        .revoke_polymarket_delegation(&user.user_id)
+        .await
+        .map_err(internal_error)?;
+    Ok(Json(serde_json::json!({ "revoked": revoked })))
+}
+
 /// Latest Polymarket prediction-arb opportunities found by the background
-/// scanner. System-wide market observations (not user-scoped); read-only.
+/// scanner. Market observations, so the unscoped feed is shared; passing
+/// `bot_id` narrows it to the caller's own bot (owner-checked in the query).
 async fn list_prediction_opportunities(
     State(state): State<ApiState>,
     Extension(user): Extension<AuthenticatedUser>,
@@ -655,10 +838,43 @@ async fn list_prediction_opportunities(
         .list_prediction_opportunities(
             query.limit.unwrap_or(50),
             query.min_net_edge_bps.unwrap_or(rust_decimal::Decimal::ZERO),
+            query.bot_id,
+            query.bot_id.map(|_| user.user_id.as_str()),
         )
         .await
         .map_err(internal_error)?;
     Ok(Json(PredictionPage { opportunities }))
+}
+
+#[derive(Debug, Deserialize)]
+pub struct EdgeSummaryQuery {
+    /// Look-back window in hours (default 168 = 7 days).
+    pub hours: Option<i64>,
+    /// Net depth edge (bps) an episode must clear to count as profitable
+    /// (default 0 — any positive fee-adjusted depth edge).
+    pub min_depth_edge_bps: Option<rust_decimal::Decimal>,
+}
+
+/// The Phase-0 verdict: does a fillable, fee-clearing arb actually exist in the
+/// recorded scanner data, and how often? Aggregates market-wide observations
+/// into episodes and reports depth edge (honest, real-sized) vs touch edge
+/// (optimistic, first-share) plus how long opportunities persist. Read-only —
+/// this is how you decide whether wiring live execution is worth the risk.
+async fn prediction_edge_summary(
+    State(state): State<ApiState>,
+    Extension(user): Extension<AuthenticatedUser>,
+    Query(query): Query<EdgeSummaryQuery>,
+) -> ApiResponse<serde_json::Value> {
+    enforce_limit(&state, &user, "prediction_edge_summary", 60).await?;
+    let summary = state
+        .pg
+        .prediction_edge_summary(
+            query.hours.unwrap_or(168),
+            query.min_depth_edge_bps.unwrap_or(rust_decimal::Decimal::ZERO),
+        )
+        .await
+        .map_err(internal_error)?;
+    Ok(Json(summary))
 }
 
 async fn list_prediction_bots(

@@ -43,6 +43,39 @@ Allocator + lifecycle knobs are reachable via `ARB_CARRY_*` env (see
 `CarryManagerConfig::from_env`). Live execution is **off by default**
 (`ARB_CARRY_LIVE=0`) — paper/shadow fills against the live book until opted in.
 
+## Polymarket prediction-market arbitrage
+
+A third engine (`src/prediction.rs` + `exchanges/polymarket*.rs`), surfaced in
+the dashboard's Arbitrage → Prediction tab. It trades one fact: a full set of a
+Polymarket market's outcome shares always redeems for exactly $1. Two shapes —
+a binary market whose YES+NO asks sum under $1 (buy the set and merge it) or
+whose bids sum over $1 (split $1 and sell the legs), and a "neg-risk"
+multi-candidate event whose group of YES legs sums under $1.
+
+Two leader-only workers, both opt-in and paper by default:
+
+- `POLYMARKET_SCANNER_ENABLED=true` — service-wide detector. Records to
+  `prediction_opportunities` with a NULL `bot_id`.
+- `POLYMARKET_BOTS_ENABLED=true` — per-user bots (`prediction_bots`, managed
+  from the dashboard). One shared market snapshot per cycle feeds every active
+  bot's own engine; rows are stamped with the finding bot + owner, and
+  `GET /prediction/opportunities?bot_id=…` is owner-checked so a user only ever
+  reads their own bot's feed.
+
+The env thresholds (`POLYMARKET_MIN_EDGE_BPS`, `_FEE_BPS`, `_GAS_CUSHION_USD`,
+`_MAX_NOTIONAL_USD`, `_MIN_LIQUIDITY_USD`, `_UNIVERSE_LIMIT`) configure the
+service-wide scanner only; each bot carries its own copy. `MIN_EDGE_BPS` is the
+edge required *after* the ~2% winner fee, so it must stay comfortably positive.
+
+Live execution is hard-gated behind `POLYMARKET_LIVE_ENABLED=true` **plus** the
+full operator credential set (`POLYMARKET_OPERATOR_KEY`, `_API_KEY`,
+`_API_SECRET`, `_API_PASSPHRASE`, `_RPC_URL`); miss any one and a bot marked
+live silently stays paper. `POLYMARKET_AUTO_EXECUTE=true` additionally arms the
+service-wide scanner. The EIP-712 signing path has never been verified against a
+real fill — validate with a tiny live order first. `cargo run --release
+--example polymarket_probe` checks live connectivity and prints the current edge
+distribution without touching the database.
+
 ## Subscription tier limits
 
 The API enforces EpochalQuant subscription tiers (`security/tiers.rs`). The tier

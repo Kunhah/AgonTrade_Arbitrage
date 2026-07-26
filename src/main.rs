@@ -1,5 +1,8 @@
 use anyhow::Result;
-use epochalquant_arbitrage::{app, backtest, config::BotConfig, import, record, service};
+use epochalquant_arbitrage::{
+    app, backtest, config::BotConfig, import, polymarket_deposit_probe, polymarket_verify,
+    record, service,
+};
 use tracing_subscriber::EnvFilter;
 
 #[tokio::main]
@@ -51,6 +54,14 @@ async fn main() -> Result<()> {
         }
         // Pure file transform — needs no profile/venues, just the CSV paths.
         "import" => import::run(),
+        // Phase-1 live-path verification: one tiny order through a throwaway
+        // wallet to prove signing + settlement against the real venue. Hard-
+        // gated (POLYMARKET_VERIFY_LIVE + ack phrase); spends real funds.
+        "verify-polymarket" => polymarket_verify::run_from_env().await,
+        // Phase-2 custody forensics: read a deposit wallet's Safe config
+        // (fallback handler, owners, guard) to resolve whether withdraw-safe
+        // non-owner order-signer delegation is possible. Read-only, no funds.
+        "probe-deposit-wallet" => polymarket_deposit_probe::run_from_env().await,
         _ => service::run_from_env().await,
     }
 }

@@ -200,6 +200,8 @@ pub struct PredictionOpportunityRow {
     pub sets: Decimal,
     pub notional_usd: Decimal,
     pub est_profit_usd: Decimal,
+    /// Bot that found it — `None` for the system-wide env scanner.
+    pub bot_id: Option<Uuid>,
     pub detected_at_ms: i64,
     pub recorded_at_ms: i64,
 }
@@ -478,6 +480,18 @@ impl PgClient {
                 "0011_prediction_bots.sql",
                 include_str!("../migrations/0011_prediction_bots.sql"),
             ),
+            (
+                "0012_polymarket_strategy_events.sql",
+                include_str!("../migrations/0012_polymarket_strategy_events.sql"),
+            ),
+            (
+                "0013_prediction_edge_quality.sql",
+                include_str!("../migrations/0013_prediction_edge_quality.sql"),
+            ),
+            (
+                "0014_polymarket_delegations.sql",
+                include_str!("../migrations/0014_polymarket_delegations.sql"),
+            ),
         ];
         for (name, sql) in migrations {
             let statements = split_sql_statements(sql);
@@ -511,6 +525,7 @@ impl PgClient {
             "trades",
             "conversions",
             "prediction_opportunities",
+            "polymarket_strategy_events",
         ] {
             for anchor in [now, next_month] {
                 sqlx::query("SELECT ensure_monthly_partition($1, $2)")
@@ -938,20 +953,30 @@ impl PgClient {
         opp: &crate::prediction::PredictionOpportunity,
         bot_id: Option<Uuid>,
         user_id: Option<&str>,
+        persistence: Option<&crate::prediction::OppPersistence>,
     ) -> Result<i64> {
         let side = match opp.side {
             crate::prediction::PredictionSide::Buy => "buy",
             crate::prediction::PredictionSide::Sell => "sell",
         };
         let legs = serde_json::to_value(&opp.legs).context("failed to serialize legs")?;
+        // Persistence is only tracked on the market-wide scanner feed; per-bot
+        // rows record a fresh single-scan episode.
+        let first_seen_at = persistence.map(|p| {
+            chrono::DateTime::<Utc>::from_timestamp_millis(p.first_seen_ms).unwrap_or_else(Utc::now)
+        });
+        let scans_seen = persistence.map(|p| p.scans_seen).unwrap_or(1);
         let row = sqlx::query(
             r#"
             INSERT INTO prediction_opportunities (
                 strategy, side, market_id, question, neg_risk, legs,
                 cost_per_set, gross_edge_bps, net_edge_bps, sets,
-                notional_usd, est_profit_usd, bot_id, user_id
+                notional_usd, est_profit_usd, bot_id, user_id,
+                depth_sets, depth_avg_price, depth_net_edge_bps,
+                first_seen_at, scans_seen
             ) VALUES (
-                $1, $2, $3, $4, $5, $6::jsonb, $7, $8, $9, $10, $11, $12, $13, $14
+                $1, $2, $3, $4, $5, $6::jsonb, $7, $8, $9, $10, $11, $12, $13, $14,
+                $15, $16, $17, $18, $19
             )
             RETURNING opportunity_id
             "#,
@@ -970,10 +995,293 @@ impl PgClient {
         .bind(opp.est_profit_usd)
         .bind(bot_id)
         .bind(user_id)
+        .bind(opp.depth_sets)
+        .bind(opp.depth_avg_price)
+        .bind(opp.depth_net_edge_bps)
+        .bind(first_seen_at)
+        .bind(scans_seen)
         .fetch_one(&self.pool)
         .await
         .context("failed to insert prediction opportunity")?;
         Ok(row.try_get::<i64, _>("opportunity_id")?)
+    }
+
+    /// Aggregate the recorded market-wide arb observations into a plain
+    /// verdict on whether a fillable, fee-clearing edge actually exists.
+    ///
+    /// Rows are grouped into *episodes* — a continuous run of scans on the same
+    /// (market, strategy) — so persistence is measured per real opportunity,
+    /// not per recorded snapshot. Only the scanner feed (`bot_id IS NULL`) is
+    /// counted; per-bot rows are user-config noise for this question.
+    ///
+    /// `hours` bounds the window; `min_depth_edge_bps` is the net depth edge an
+    /// episode must reach to count as "genuinely profitable".
+    pub async fn prediction_edge_summary(
+        &self,
+        hours: i64,
+        min_depth_edge_bps: rust_decimal::Decimal,
+    ) -> Result<serde_json::Value> {
+        let hours = hours.clamp(1, 24 * 90);
+        let row = sqlx::query(
+            r#"
+            WITH episodes AS (
+                SELECT
+                    market_id,
+                    strategy,
+                    first_seen_at,
+                    max(scans_seen)          AS persistence,
+                    max(net_edge_bps)        AS best_touch_edge_bps,
+                    max(depth_net_edge_bps)  AS best_depth_edge_bps,
+                    max(depth_sets)          AS best_depth_sets,
+                    max(est_profit_usd)      AS best_est_profit_usd
+                FROM prediction_opportunities
+                WHERE bot_id IS NULL
+                  AND recorded_at > now() - make_interval(hours => $1)
+                GROUP BY market_id, strategy, first_seen_at
+            )
+            SELECT
+                count(*)                                                          AS episodes,
+                count(DISTINCT market_id)                                         AS markets,
+                coalesce(percentile_cont(0.5) WITHIN GROUP (ORDER BY persistence), 0)          AS median_persistence,
+                coalesce(max(persistence), 0)                                     AS max_persistence,
+                coalesce(percentile_cont(0.5) WITHIN GROUP (ORDER BY best_touch_edge_bps), 0)  AS median_touch_edge_bps,
+                coalesce(percentile_cont(0.5) WITHIN GROUP (ORDER BY best_depth_edge_bps), 0)  AS median_depth_edge_bps,
+                coalesce(percentile_cont(0.9) WITHIN GROUP (ORDER BY best_depth_edge_bps), 0)  AS p90_depth_edge_bps,
+                coalesce(percentile_cont(0.5) WITHIN GROUP (ORDER BY best_depth_sets), 0)      AS median_depth_sets,
+                count(*) FILTER (WHERE best_depth_edge_bps >= $2)                 AS depth_profitable_episodes,
+                count(*) FILTER (WHERE best_depth_edge_bps >= $2 AND persistence >= 2)         AS fillable_episodes,
+                coalesce(sum(best_est_profit_usd) FILTER (WHERE best_depth_edge_bps >= $2), 0) AS theoretical_profit_usd
+            FROM episodes
+            "#,
+        )
+        .bind(hours)
+        .bind(min_depth_edge_bps)
+        .fetch_one(&self.pool)
+        .await
+        .context("failed to summarize prediction edge")?;
+
+        let episodes: i64 = row.try_get("episodes").unwrap_or(0);
+        let depth_profitable: i64 = row.try_get("depth_profitable_episodes").unwrap_or(0);
+        let fillable: i64 = row.try_get("fillable_episodes").unwrap_or(0);
+        let dec = |name: &str| -> rust_decimal::Decimal {
+            row.try_get::<rust_decimal::Decimal, _>(name).unwrap_or_default()
+        };
+
+        // A blunt, honest verdict. "fillable" = clears the depth edge AND stood
+        // for at least two scans (long enough to actually work both legs).
+        let verdict = if episodes == 0 {
+            "no_data"
+        } else if fillable == 0 {
+            "no_fillable_edge"
+        } else if fillable * 5 >= episodes {
+            "edge_present"
+        } else {
+            "marginal"
+        };
+
+        Ok(serde_json::json!({
+            "window_hours": hours,
+            "min_depth_edge_bps": min_depth_edge_bps,
+            "verdict": verdict,
+            "episodes": episodes,
+            "markets": row.try_get::<i64, _>("markets").unwrap_or(0),
+            "depth_profitable_episodes": depth_profitable,
+            "fillable_episodes": fillable,
+            "median_persistence_scans": dec("median_persistence"),
+            "max_persistence_scans": row.try_get::<i32, _>("max_persistence").unwrap_or(0),
+            "median_touch_edge_bps": dec("median_touch_edge_bps"),
+            "median_depth_edge_bps": dec("median_depth_edge_bps"),
+            "p90_depth_edge_bps": dec("p90_depth_edge_bps"),
+            "median_depth_sets": dec("median_depth_sets"),
+            "theoretical_profit_usd": dec("theoretical_profit_usd"),
+        }))
+    }
+
+    // --- Polymarket strategy events (dip-arb / copy-trading / trend) -------
+
+    /// Append one strategy event to the shared journal.
+    ///
+    /// `paper` is not optional by accident: a paper row and a live row are
+    /// indistinguishable once written unless the flag is recorded, and every
+    /// PnL rollup filters on it.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn record_polymarket_event(
+        &self,
+        strategy: &str,
+        event_type: &str,
+        market_id: &str,
+        market_slug: Option<&str>,
+        side: Option<&str>,
+        price: Option<rust_decimal::Decimal>,
+        size: Option<rust_decimal::Decimal>,
+        notional_usd: Option<rust_decimal::Decimal>,
+        paper: bool,
+        detail: &serde_json::Value,
+    ) -> Result<i64> {
+        let row = sqlx::query(
+            r#"
+            INSERT INTO polymarket_strategy_events (
+                strategy, event_type, market_id, market_slug, side,
+                price, size, notional_usd, paper, detail
+            ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10::jsonb)
+            RETURNING event_id
+            "#,
+        )
+        .bind(strategy)
+        .bind(event_type)
+        .bind(market_id)
+        .bind(market_slug)
+        .bind(side)
+        .bind(price)
+        .bind(size)
+        .bind(notional_usd)
+        .bind(paper)
+        .bind(detail)
+        .fetch_one(&self.pool)
+        .await
+        .context("failed to insert polymarket strategy event")?;
+        Ok(row.try_get::<i64, _>("event_id")?)
+    }
+
+    /// Convenience wrapper for [`crate::dip_arb`]'s leg signals.
+    pub async fn record_dip_arb_event(
+        &self,
+        event_type: &str,
+        market: &crate::exchanges::polymarket_data::UpDownMarket,
+        detail: &serde_json::Value,
+        paper: bool,
+    ) -> Result<i64> {
+        self.record_polymarket_event(
+            "dip_arb",
+            event_type,
+            &market.condition_id,
+            Some(&market.slug),
+            detail.get("side").and_then(|v| v.as_str()),
+            detail
+                .get("target_price")
+                .and_then(|v| v.as_str().and_then(|s| s.parse().ok())),
+            detail
+                .get("shares")
+                .and_then(|v| v.as_str().and_then(|s| s.parse().ok())),
+            None,
+            paper,
+            detail,
+        )
+        .await
+    }
+
+    /// Most recent strategy events, newest first. `strategy` filters to one
+    /// strategy when supplied.
+    pub async fn list_polymarket_events(
+        &self,
+        strategy: Option<&str>,
+        limit: i64,
+    ) -> Result<Vec<serde_json::Value>> {
+        let rows = sqlx::query(
+            r#"
+            SELECT event_id, strategy, event_type, market_id, market_slug, side,
+                   price, size, notional_usd, paper, detail, recorded_at
+            FROM polymarket_strategy_events
+            WHERE ($1::text IS NULL OR strategy = $1)
+            ORDER BY recorded_at DESC
+            LIMIT $2
+            "#,
+        )
+        .bind(strategy)
+        .bind(limit.clamp(1, 500))
+        .fetch_all(&self.pool)
+        .await
+        .context("failed to list polymarket strategy events")?;
+
+        Ok(rows
+            .into_iter()
+            .map(|row| {
+                serde_json::json!({
+                    "event_id": row.try_get::<i64, _>("event_id").unwrap_or_default(),
+                    "strategy": row.try_get::<String, _>("strategy").unwrap_or_default(),
+                    "event_type": row.try_get::<String, _>("event_type").unwrap_or_default(),
+                    "market_id": row.try_get::<String, _>("market_id").unwrap_or_default(),
+                    "market_slug": row.try_get::<Option<String>, _>("market_slug").unwrap_or_default(),
+                    "side": row.try_get::<Option<String>, _>("side").unwrap_or_default(),
+                    "price": row.try_get::<Option<rust_decimal::Decimal>, _>("price").unwrap_or_default(),
+                    "size": row.try_get::<Option<rust_decimal::Decimal>, _>("size").unwrap_or_default(),
+                    "notional_usd": row.try_get::<Option<rust_decimal::Decimal>, _>("notional_usd").unwrap_or_default(),
+                    "paper": row.try_get::<bool, _>("paper").unwrap_or(true),
+                    "detail": row.try_get::<serde_json::Value, _>("detail").unwrap_or(serde_json::Value::Null),
+                    "recorded_at": row.try_get::<chrono::DateTime<Utc>, _>("recorded_at").ok(),
+                })
+            })
+            .collect())
+    }
+
+    // --- Polymarket per-user delegations (non-custodial D3) ----------------
+
+    /// A recorded non-custodial delegation: the user authorised the platform's
+    /// session signer to trade against their deposit wallet.
+    pub async fn upsert_polymarket_delegation(
+        &self,
+        user_id: &str,
+        deposit_wallet: &str,
+        session_signer: &str,
+        signature_type: i16,
+    ) -> Result<()> {
+        sqlx::query(
+            r#"
+            INSERT INTO polymarket_delegations
+                (user_id, deposit_wallet, session_signer, signature_type, revoked, updated_at)
+            VALUES ($1, $2, $3, $4, FALSE, now())
+            ON CONFLICT (user_id) DO UPDATE SET
+                deposit_wallet = EXCLUDED.deposit_wallet,
+                session_signer = EXCLUDED.session_signer,
+                signature_type = EXCLUDED.signature_type,
+                revoked = FALSE,
+                updated_at = now()
+            "#,
+        )
+        .bind(user_id)
+        .bind(deposit_wallet)
+        .bind(session_signer)
+        .bind(signature_type)
+        .execute(&self.pool)
+        .await
+        .context("failed to upsert polymarket delegation")?;
+        Ok(())
+    }
+
+    /// Soft-revoke a user's delegation (they should also revoke on-chain).
+    /// Returns whether a row was affected.
+    pub async fn revoke_polymarket_delegation(&self, user_id: &str) -> Result<bool> {
+        let res = sqlx::query(
+            "UPDATE polymarket_delegations SET revoked = TRUE, updated_at = now() \
+             WHERE user_id = $1 AND revoked = FALSE",
+        )
+        .bind(user_id)
+        .execute(&self.pool)
+        .await
+        .context("failed to revoke polymarket delegation")?;
+        Ok(res.rows_affected() > 0)
+    }
+
+    /// The active (non-revoked) deposit wallet + signature type for a user, if
+    /// they have completed the delegation flow.
+    pub async fn active_polymarket_delegation(
+        &self,
+        user_id: &str,
+    ) -> Result<Option<(String, i16)>> {
+        let row = sqlx::query(
+            "SELECT deposit_wallet, signature_type FROM polymarket_delegations \
+             WHERE user_id = $1 AND revoked = FALSE",
+        )
+        .bind(user_id)
+        .fetch_optional(&self.pool)
+        .await
+        .context("failed to load polymarket delegation")?;
+        Ok(row.map(|r| {
+            (
+                r.try_get::<String, _>("deposit_wallet").unwrap_or_default(),
+                r.try_get::<i16, _>("signature_type").unwrap_or(3),
+            )
+        }))
     }
 
     // --- Prediction bots (per-user Polymarket prediction-arb bots) ---------
@@ -1091,25 +1399,35 @@ impl PgClient {
 
     /// The most recent prediction-arb opportunities, newest first, filtered to
     /// those clearing `min_net_edge_bps`. `limit` is clamped to [1, 200].
+    ///
+    /// `bot_id` scopes the feed to one bot's own detections; `None` returns the
+    /// whole feed (system scanner rows included). `user_id` is an authorization
+    /// guard for the scoped form — a bot filter only ever matches rows stamped
+    /// with that same owner, so one user can't read another's bot feed.
     pub async fn list_prediction_opportunities(
         &self,
         limit: i64,
         min_net_edge_bps: Decimal,
+        bot_id: Option<Uuid>,
+        user_id: Option<&str>,
     ) -> Result<Vec<PredictionOpportunityRow>> {
         let limit = limit.clamp(1, 200);
         let rows = sqlx::query(
             r#"
             SELECT opportunity_id, strategy, side, market_id, question, neg_risk,
                    legs, cost_per_set, gross_edge_bps, net_edge_bps, sets,
-                   notional_usd, est_profit_usd, detected_at, recorded_at
+                   notional_usd, est_profit_usd, bot_id, detected_at, recorded_at
             FROM prediction_opportunities
             WHERE net_edge_bps >= $1
+              AND ($3::uuid IS NULL OR (bot_id = $3 AND user_id = $4))
             ORDER BY recorded_at DESC
             LIMIT $2
             "#,
         )
         .bind(min_net_edge_bps)
         .bind(limit)
+        .bind(bot_id)
+        .bind(user_id)
         .fetch_all(&self.pool)
         .await
         .context("failed to list prediction opportunities")?;
@@ -1130,6 +1448,7 @@ impl PgClient {
                     sets: row.try_get("sets")?,
                     notional_usd: row.try_get("notional_usd")?,
                     est_profit_usd: row.try_get("est_profit_usd")?,
+                    bot_id: row.try_get("bot_id")?,
                     detected_at_ms: row
                         .try_get::<DateTime<Utc>, _>("detected_at")?
                         .timestamp_millis(),

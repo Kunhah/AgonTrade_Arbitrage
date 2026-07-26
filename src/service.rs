@@ -53,6 +53,23 @@ pub async fn run_from_env() -> Result<()> {
                 let (_pbot_shutdown_tx, pbot_shutdown_rx) = watch::channel(false);
                 std::mem::forget(_pbot_shutdown_tx);
                 crate::prediction::spawn_bot_manager(pg.clone(), pbot_shutdown_rx);
+
+                // The three non-arb Polymarket strategies. Each is separately
+                // opt-in and paper by default; each additionally needs its own
+                // *_LIVE_ENABLED switch on top of POLYMARKET_LIVE_ENABLED, so
+                // turning on live arb execution can never silently turn on a
+                // strategy that carries directional risk.
+                let (_dip_shutdown_tx, dip_shutdown_rx) = watch::channel(false);
+                std::mem::forget(_dip_shutdown_tx);
+                crate::dip_arb::spawn_dip_arb(pg.clone(), dip_shutdown_rx);
+
+                let (_copy_shutdown_tx, copy_shutdown_rx) = watch::channel(false);
+                std::mem::forget(_copy_shutdown_tx);
+                crate::smart_money::spawn_copy_trader(pg.clone(), copy_shutdown_rx);
+
+                let (_direct_shutdown_tx, direct_shutdown_rx) = watch::channel(false);
+                std::mem::forget(_direct_shutdown_tx);
+                crate::polymarket_direct::spawn_direct_trader(pg.clone(), direct_shutdown_rx);
             }
             None => {
                 tracing::warn!(
