@@ -165,6 +165,18 @@ impl Default for PolymarketExchange {
     }
 }
 
+/// [`parse_gamma_market`] for other modules that page the same catalog with
+/// different filters (see [`crate::exchanges::polymarket_data`]).
+pub fn parse_gamma_market_public(row: &Value) -> Option<PredictionMarket> {
+    parse_gamma_market(row)
+}
+
+/// [`decode_string_array`] for other Gamma readers — the JSON-encoded-string
+/// array convention is catalog-wide, not specific to this module.
+pub fn decode_string_array_public(node: Option<&Value>) -> Option<Vec<String>> {
+    decode_string_array(node)
+}
+
 /// Parse one Gamma `/markets` entry into a [`PredictionMarket`]. Returns `None`
 /// for markets we can't trade the arb on (no order book, not exactly two
 /// outcome tokens, missing ids).

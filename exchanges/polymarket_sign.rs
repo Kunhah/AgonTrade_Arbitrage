@@ -262,6 +262,157 @@ pub fn sign_order(order: &ClobOrder, domain: &ExchangeDomain, key: &SecretKey) -
     Ok(format!("0x{}", hex::encode(sig)))
 }
 
+// ---------------------------------------------------------------------------
+// POLY_1271 (signature type 3) — deposit-wallet delegated signing (D3)
+//
+// This is the *non-custodial* path: the maker/funder is the user's deposit
+// wallet (a Safe with a custom EIP-1271 handler, domain name="DepositWallet"),
+// and the SIGNER is the platform's session-signer key — which the user
+// authorised once and which cannot move funds. The CLOB validates the order via
+// IERC1271(depositWallet).isValidSignature(hash, sig), so the signature must be
+// wrapped per ERC-7739 TypedDataSign rather than a bare 65-byte ECDSA sig.
+//
+// ⚠️ UNVERIFIED BYTE LAYOUT. ERC-7739 is spec-sensitive and this wrapping has
+// NOT been checked against a real deposit-wallet isValidSignature or a captured
+// reference. It is implemented to the spec's shape and HARD-GATED: the live
+// executor refuses signatureType 3 unless POLYMARKET_DELEGATION_VERIFIED=true,
+// which an operator sets only after confirming the wrapping with a real deposit
+// wallet (see the D3 probe + POLYMARKET_CUSTODY.md). Treat as scaffolding whose
+// structure is right and whose exact bytes need a KAT before real funds.
+// ---------------------------------------------------------------------------
+
+/// EIP-712 signer types the CLOB understands.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SignatureType {
+    /// The signer *is* the maker (an EOA). The house path.
+    Eoa,
+    /// Polymarket email/Magic proxy wallet.
+    PolyProxy,
+    /// Polymarket browser-wallet Gnosis Safe.
+    PolyGnosisSafe,
+    /// Deposit wallet validated via EIP-1271 / ERC-7739 (the D3 path).
+    Poly1271,
+}
+
+impl SignatureType {
+    pub fn as_u8(self) -> u8 {
+        match self {
+            SignatureType::Eoa => 0,
+            SignatureType::PolyProxy => 1,
+            SignatureType::PolyGnosisSafe => 2,
+            SignatureType::Poly1271 => 3,
+        }
+    }
+
+    pub fn from_u8(v: u8) -> Option<Self> {
+        Some(match v {
+            0 => SignatureType::Eoa,
+            1 => SignatureType::PolyProxy,
+            2 => SignatureType::PolyGnosisSafe,
+            3 => SignatureType::Poly1271,
+            _ => return None,
+        })
+    }
+}
+
+/// The account (deposit-wallet) EIP-712 domain the ERC-7739 wrapper commits to.
+/// Distinct from [`ExchangeDomain`] (the app/CLOB domain the order lives under).
+#[derive(Debug, Clone)]
+pub struct DepositWalletDomain {
+    pub name: String,
+    pub version: String,
+    pub verifying_contract: [u8; 20],
+}
+
+impl DepositWalletDomain {
+    /// The observed Polymarket deposit-wallet domain: name="DepositWallet",
+    /// version="1", verifyingContract = the deposit wallet itself.
+    pub fn for_wallet(deposit_wallet: [u8; 20]) -> Self {
+        Self {
+            name: "DepositWallet".to_string(),
+            version: "1".to_string(),
+            verifying_contract: deposit_wallet,
+        }
+    }
+}
+
+/// The ERC-7739 `TypedDataSign` type string: the `contents` (our Order) plus
+/// the account domain fields, then the Order type appended (ERC-712 nested-type
+/// rule). The contents type name is `Order`.
+fn typed_data_sign_type() -> String {
+    format!(
+        "TypedDataSign(Order contents,string name,string version,uint256 chainId,address verifyingContract){ORDER_TYPE}"
+    )
+}
+
+fn deposit_domain_separator(domain: &DepositWalletDomain) -> [u8; 32] {
+    let mut buf = Vec::with_capacity(160);
+    buf.extend_from_slice(&keccak(EIP712_DOMAIN_TYPE.as_bytes()));
+    buf.extend_from_slice(&keccak(domain.name.as_bytes()));
+    buf.extend_from_slice(&keccak(domain.version.as_bytes()));
+    buf.extend_from_slice(&u128_word(CHAIN_ID as u128));
+    buf.extend_from_slice(&address_word(&domain.verifying_contract));
+    keccak(&buf)
+}
+
+/// ERC-7739 defensively-nested signing hash: the account signs over the *app*
+/// (CLOB) domain separator but a struct that also commits to the account's own
+/// domain, so a signature can't be replayed to a different account.
+fn typed_data_sign_digest(
+    order: &ClobOrder,
+    exchange_domain: &ExchangeDomain,
+    deposit_domain: &DepositWalletDomain,
+) -> ExchangeResult<([u8; 32], [u8; 32], [u8; 32])> {
+    let app_domain_sep = exchange_domain_separator(exchange_domain)?;
+    let contents_hash = order_struct_hash(order)?;
+
+    // hashStruct(TypedDataSign)
+    let mut st = Vec::with_capacity(32 * 6);
+    st.extend_from_slice(&keccak(typed_data_sign_type().as_bytes()));
+    st.extend_from_slice(&contents_hash);
+    st.extend_from_slice(&keccak(deposit_domain.name.as_bytes()));
+    st.extend_from_slice(&keccak(deposit_domain.version.as_bytes()));
+    st.extend_from_slice(&u128_word(CHAIN_ID as u128));
+    st.extend_from_slice(&address_word(&deposit_domain.verifying_contract));
+    let struct_hash = keccak(&st);
+
+    // keccak(0x1901 || APP_DOMAIN_SEPARATOR || struct_hash)
+    let mut buf = Vec::with_capacity(66);
+    buf.extend_from_slice(&[0x19, 0x01]);
+    buf.extend_from_slice(&app_domain_sep);
+    buf.extend_from_slice(&struct_hash);
+    Ok((keccak(&buf), app_domain_sep, contents_hash))
+}
+
+/// Sign an order for a POLY_1271 deposit wallet and return the ERC-7739-wrapped
+/// signature bytes as `0x…` hex, ready for `isValidSignature`.
+///
+/// Wrapped layout: `ecdsaSig(65) ‖ appDomainSeparator(32) ‖ contentsHash(32) ‖
+/// contentsType ‖ uint16(contentsType.len)`.
+pub fn sign_order_poly1271(
+    order: &ClobOrder,
+    exchange_domain: &ExchangeDomain,
+    deposit_domain: &DepositWalletDomain,
+    session_key: &SecretKey,
+) -> ExchangeResult<String> {
+    let (digest, app_domain_sep, contents_hash) =
+        typed_data_sign_digest(order, exchange_domain, deposit_domain)?;
+    let sig = sign_digest(&digest, session_key)?;
+
+    // The contents type descriptor: the Order type string (implicit-name form).
+    let contents_type = ORDER_TYPE.as_bytes();
+    let len = u16::try_from(contents_type.len())
+        .map_err(|_| "polymarket: contents type too long for uint16 length")?;
+
+    let mut wrapped = Vec::with_capacity(65 + 32 + 32 + contents_type.len() + 2);
+    wrapped.extend_from_slice(&sig);
+    wrapped.extend_from_slice(&app_domain_sep);
+    wrapped.extend_from_slice(&contents_hash);
+    wrapped.extend_from_slice(contents_type);
+    wrapped.extend_from_slice(&len.to_be_bytes());
+    Ok(format!("0x{}", hex::encode(wrapped)))
+}
+
 /// The JSON envelope `POST /order` expects: the order dict (with `side` as
 /// `"BUY"`/`"SELL"` and the signature attached), the owning `api_key`, and the
 /// order type (e.g. `"FOK"`, `"GTC"`).
@@ -507,6 +658,97 @@ mod tests {
         assert_eq!(sig1.len(), 132);
         let v = &sig1[sig1.len() - 2..];
         assert!(v == "1b" || v == "1c", "recovery id must be 27/28, got {v}");
+    }
+
+    #[test]
+    fn signature_type_round_trips() {
+        for (v, t) in [
+            (0u8, SignatureType::Eoa),
+            (1, SignatureType::PolyProxy),
+            (2, SignatureType::PolyGnosisSafe),
+            (3, SignatureType::Poly1271),
+        ] {
+            assert_eq!(t.as_u8(), v);
+            assert_eq!(SignatureType::from_u8(v), Some(t));
+        }
+        assert_eq!(SignatureType::from_u8(9), None);
+    }
+
+    #[test]
+    fn poly1271_wrapping_has_the_erc7739_layout_and_is_deterministic() {
+        let key = parse_private_key(
+            "0x3333333333333333333333333333333333333333333333333333333333333333",
+        )
+        .unwrap();
+        let deposit = parse_address("0x000000000000000000000000000000000000bEEF").unwrap();
+        let order = ClobOrder {
+            salt: 5,
+            maker: deposit, // funder = the deposit wallet
+            signer: address_from_key(&key), // session signer
+            taker: [0u8; 20],
+            token_id: "1".to_string(),
+            maker_amount: 1_000_000,
+            taker_amount: 2_000_000,
+            expiration: 0,
+            nonce: 0,
+            fee_rate_bps: 0,
+            side: ClobSide::Buy,
+            signature_type: 3,
+        };
+        let exchange = ExchangeDomain::binary();
+        let domain = DepositWalletDomain::for_wallet(deposit);
+        let a = sign_order_poly1271(&order, &exchange, &domain, &key).unwrap();
+        let b = sign_order_poly1271(&order, &exchange, &domain, &key).unwrap();
+        assert_eq!(a, b, "wrapping is deterministic");
+
+        // Layout: 0x + 65 (sig) + 32 (appDomainSep) + 32 (contentsHash) +
+        // len(ORDER_TYPE) + 2 (uint16 length), all in hex.
+        let raw = hex::decode(a.strip_prefix("0x").unwrap()).unwrap();
+        let expected = 65 + 32 + 32 + ORDER_TYPE.len() + 2;
+        assert_eq!(raw.len(), expected);
+        // The trailing uint16 must equal the contents-type length.
+        let tail = &raw[raw.len() - 2..];
+        assert_eq!(u16::from_be_bytes([tail[0], tail[1]]) as usize, ORDER_TYPE.len());
+    }
+
+    #[test]
+    fn poly1271_binds_the_deposit_wallet_and_app_domain() {
+        let key = parse_private_key(
+            "0x4444444444444444444444444444444444444444444444444444444444444444",
+        )
+        .unwrap();
+        let order = ClobOrder {
+            salt: 5,
+            maker: [0u8; 20],
+            signer: address_from_key(&key),
+            taker: [0u8; 20],
+            token_id: "1".to_string(),
+            maker_amount: 1_000_000,
+            taker_amount: 2_000_000,
+            expiration: 0,
+            nonce: 0,
+            fee_rate_bps: 0,
+            side: ClobSide::Buy,
+            signature_type: 3,
+        };
+        let exchange = ExchangeDomain::binary();
+        let wallet_a = parse_address("0x00000000000000000000000000000000000000Aa").unwrap();
+        let wallet_b = parse_address("0x00000000000000000000000000000000000000bB").unwrap();
+        let sig_a = sign_order_poly1271(
+            &order, &exchange, &DepositWalletDomain::for_wallet(wallet_a), &key,
+        )
+        .unwrap();
+        let sig_b = sign_order_poly1271(
+            &order, &exchange, &DepositWalletDomain::for_wallet(wallet_b), &key,
+        )
+        .unwrap();
+        assert_ne!(sig_a, sig_b, "different deposit wallets must not share a signature");
+        // The app-domain differing also changes the wrapping.
+        let neg = sign_order_poly1271(
+            &order, &ExchangeDomain::neg_risk(), &DepositWalletDomain::for_wallet(wallet_a), &key,
+        )
+        .unwrap();
+        assert_ne!(sig_a, neg, "the app (exchange) domain is committed too");
     }
 
     #[test]

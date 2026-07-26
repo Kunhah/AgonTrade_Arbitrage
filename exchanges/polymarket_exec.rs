@@ -52,6 +52,20 @@ pub struct PolymarketLiveConfig {
     pub collateral: String,
     /// Hard master switch. Must be true or nothing executes.
     pub live_enabled: bool,
+    /// The order **maker/funder** — the wallet whose balance settles the order.
+    /// For the house EOA path this equals `operator_address`; for a D3 deposit
+    /// wallet it is the user's deposit wallet (funds never leave it), while
+    /// `operator_address` remains the session *signer*.
+    pub funder: [u8; 20],
+    /// How the CLOB verifies the signature. `Eoa` = house path; `Poly1271` =
+    /// deposit-wallet delegated signing (D3).
+    pub signature_type: sign::SignatureType,
+    /// Gate for the D3 signing path specifically. The ERC-7739 wrapping in
+    /// [`sign_order_poly1271`](sign::sign_order_poly1271) is NOT byte-verified
+    /// against a real deposit wallet, so a `Poly1271` order refuses to submit
+    /// unless an operator has set `POLYMARKET_DELEGATION_VERIFIED=true` after
+    /// confirming the path (probe + KAT). `Eoa` orders ignore this.
+    pub delegation_verified: bool,
 }
 
 impl std::fmt::Debug for PolymarketLiveConfig {
@@ -82,6 +96,9 @@ impl PolymarketLiveConfig {
         let live_enabled = std::env::var("POLYMARKET_LIVE_ENABLED")
             .map(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"))
             .unwrap_or(false);
+        let delegation_verified = std::env::var("POLYMARKET_DELEGATION_VERIFIED")
+            .map(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"))
+            .unwrap_or(false);
         Some(Self {
             operator_key,
             operator_address,
@@ -91,7 +108,23 @@ impl PolymarketLiveConfig {
             rpc_url,
             collateral,
             live_enabled,
+            // House path by default: the operator IS the funder, EOA signing.
+            funder: operator_address,
+            signature_type: sign::SignatureType::Eoa,
+            delegation_verified,
         })
+    }
+
+    /// Derive a per-user delegated (D3) config from this house/operator config:
+    /// same session-signer key + API creds, but the maker/funder becomes the
+    /// user's deposit wallet and signing switches to POLY_1271. Funds settle
+    /// against the deposit wallet; the session signer can only trade.
+    pub fn delegated_for(&self, deposit_wallet: [u8; 20]) -> Self {
+        Self {
+            funder: deposit_wallet,
+            signature_type: sign::SignatureType::Poly1271,
+            ..self.clone()
+        }
     }
 }
 
@@ -152,10 +185,21 @@ pub async fn submit_clob_order(
     order_type: &str,
 ) -> ExchangeResult<ClobFill> {
     let (maker_amount, taker_amount) = sign::amounts_for(side, price, size)?;
+    // The order's `signer` field:
+    //   * EOA        — the operator EOA (which equals the funder).
+    //   * POLY_1271  — the DEPOSIT WALLET itself. The CLOB validates the wrapped
+    //                  signature via isValidSignature on the maker/signer, and
+    //                  rejects "signer address has to be the address of the API
+    //                  KEY" when it isn't the funder (py-clob-client-v2 #77). The
+    //                  ECDSA inside the wrapper is still the session key's.
+    let order_signer = match cfg.signature_type {
+        sign::SignatureType::Poly1271 => cfg.funder,
+        _ => cfg.operator_address,
+    };
     let order = ClobOrder {
         salt: random_salt(),
-        maker: cfg.operator_address,
-        signer: cfg.operator_address,
+        maker: cfg.funder,
+        signer: order_signer,
         taker: [0u8; 20],
         token_id: token_id.to_string(),
         maker_amount,
@@ -164,16 +208,39 @@ pub async fn submit_clob_order(
         nonce: 0,
         fee_rate_bps: 0,
         side,
-        signature_type: 0,
+        signature_type: cfg.signature_type.as_u8(),
     };
     let domain = ExchangeDomain::for_market(neg_risk);
-    let signature = sign::sign_order(&order, &domain, &cfg.operator_key)?;
+    let signature = match cfg.signature_type {
+        sign::SignatureType::Eoa => sign::sign_order(&order, &domain, &cfg.operator_key)?,
+        sign::SignatureType::Poly1271 => {
+            // Hard gate: the ERC-7739 wrapping is not byte-verified, so a
+            // delegated order refuses to submit until an operator confirms it.
+            if !cfg.delegation_verified {
+                return Err("polymarket: POLY_1271 delegated signing is not verified \
+                     (set POLYMARKET_DELEGATION_VERIFIED=true only after confirming the \
+                     ERC-7739 wrapping against a real deposit wallet)"
+                    .into());
+            }
+            let deposit_domain = sign::DepositWalletDomain::for_wallet(cfg.funder);
+            sign::sign_order_poly1271(&order, &domain, &deposit_domain, &cfg.operator_key)?
+        }
+        other => {
+            return Err(format!(
+                "polymarket: signature type {:?} not supported by this executor",
+                other
+            )
+            .into());
+        }
+    };
     let body = sign::order_post_body(&order, &signature, &cfg.api_key, order_type);
     let body_str = serde_json::to_string(&body).map_err(|e| format!("serialize order: {e}"))?;
 
+    // The API-key/L2 identity is the maker/funder — for a deposit wallet that is
+    // the wallet, not the session signer (the SDK-bug fix, see POLYMARKET_CUSTODY.md).
     let timestamp = chrono::Utc::now().timestamp();
     let headers = L2Headers::build(
-        &cfg.operator_address,
+        &cfg.funder,
         &cfg.api_key,
         &cfg.api_secret,
         &cfg.api_passphrase,
