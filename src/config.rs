@@ -732,7 +732,11 @@ impl BotConfig {
                 maker_improve_ticks: 1,
                 maker_edge_exit_buffer_bps: dec!(0.5),
                 maker_edge_exit_grace_polls: 2,
-                maker_reprice_ticks: 2,
+                // Repricing forfeits queue priority every time. For sparse
+                // stablecoin edges, quote once and let the route qualifier
+                // decide whether its passive fills are real; operators can
+                // explicitly re-enable chasing for a proven route.
+                maker_reprice_ticks: 0,
                 hold_on_failed_sell: true,
                 auto_resell_held_breakeven: true,
                 breakeven_safety_bps: dec!(3),
@@ -1024,7 +1028,9 @@ impl BotConfig {
                 min_success_rate: dec!(0.40),
                 min_expected_edge_bps: dec!(1),
                 miss_penalty_bps: dec!(4),
-                warmup_attempts: 5,
+                // Require a meaningful maker fill sample before this route
+                // is trusted with more stablecoin executions.
+                warmup_attempts: 50,
                 require_breakeven_edge: true,
             },
             risk: RiskConfig::default(),

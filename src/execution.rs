@@ -1,6 +1,6 @@
 use crate::domain::{
     ArbOpportunity, ExchangeId, ExecutionFeedback, ExecutionPlan, ExecutionReport, ExecutionStatus,
-    OrderAck, OrderLifecycle, OrderRequest, PathKey, Side, Symbol, TradeDetails,
+    OrderAck, OrderLifecycle, OrderRequest, OrderState, PathKey, Side, Symbol, TradeDetails,
 };
 use crate::exchanges::AtomicArbExecutor;
 use crate::venue::Venue;
@@ -1031,83 +1031,46 @@ impl ExecutionEngine {
             limit_price: buy_limit,
         };
 
-        // Sequential execution: fire the buy leg first and only commit to the
-        // sell leg once the buy is confirmed. Firing both in parallel was
-        // cheaper in latency but routinely produced half-fills that had to be
-        // hedged out at a loss. Aborting before the second leg when the first
-        // is rejected leaves us with no exposure and no hedge cost.
-        let buy = match buy_exchange.place_order(buy_order).await {
-            Ok(ack) => ack,
-            Err(error) => {
-                // Testnet matching engines sometimes accept an IOC, leave
-                // it sitting at NEW, and never resolve — exchange_adapter
-                // cancels these and tags the error with `STUCK_NEW:`.
-                // Treat as a stale-skip (no feedback, no scorer penalty,
-                // no dashboard row) so testnet-only matching-engine
-                // quirks don't show up as bot failures.
-                if error.to_string().starts_with("STUCK_NEW: ") {
-                    warn!(
-                        symbol = %opportunity.symbol,
-                        buy_exchange = %opportunity.buy_exchange,
-                        sell_exchange = %opportunity.sell_exchange,
-                        ?error,
-                        "buy leg stuck in NEW on venue; treating as stale skip"
-                    );
-                    return Ok(ExecuteOutcome::Stale);
-                }
-                // A buy-leg zero-fill on Canceled/Expired is a real IOC
-                // miss: the order was placed and accepted, the venue's
-                // matching engine ran, no counterparty matched at our
-                // limit. No position was opened, no money was risked.
-                // That's not a *failure* of the bot — it's the market
-                // moving away. Surface as `Skipped` so the dashboard
-                // shows it plainly without polluting the failure rate
-                // or success-rate metrics.
-                let msg = error.to_string();
-                if is_iocs_zero_fill_miss(&msg) {
-                    return Ok(ExecuteOutcome::Skipped {
-                        opportunity: opportunity.clone(),
-                        reason: msg,
-                    });
-                }
-                // Snapshot balances on both venues so the dashboard can show
-                // exactly what inventory the venue had at the moment it
-                // rejected — turns "insufficient balance" from a hypothesis
-                // into a verifiable fact.
-                let snapshot = dual_balance_snapshot(
-                    &buy_exchange,
-                    &sell_exchange,
-                    &opportunity.symbol,
-                    &opportunity.buy_exchange,
-                    &opportunity.sell_exchange,
-                )
-                .await;
-                return Err(anyhow!("{error}{snapshot}"));
-            }
-        };
-
-        // Size the sell leg from what the buy leg ACTUALLY filled, not the
-        // originally-requested quantity. IOC buys partially fill routinely; if
-        // we sold `opportunity.quantity` after a partial buy we'd be selling
-        // base we never acquired, opening a naked short of the difference.
-        // (The hedge and maker/triangular paths already key off the real fill.)
-        let sell_qty = buy.quantity;
-        if sell_qty <= Decimal::ZERO {
-            return Err(anyhow!(
-                "buy leg reported zero fill on {}; aborting sell leg",
-                opportunity.buy_exchange
-            ));
-        }
         let sell_order = OrderRequest {
             symbol: opportunity.symbol.clone(),
             side: Side::Sell,
-            quantity: sell_qty,
+            quantity: opportunity.quantity,
             limit_price: sell_limit,
         };
 
-        let (sell, status, failure_reason) = match sell_exchange.place_order(sell_order).await {
-            Ok(sell) => (sell, ExecutionStatus::Success, None),
-            Err(error) => {
+        // Cross-venue IOC legs must be submitted concurrently. Serializing them adds the
+        // buy venue's round trip to the sell leg's arrival time, which makes paper trading
+        // model two latency windows while a real arb router sends both prepared orders at once.
+        let (buy_result, sell_result) = tokio::join!(
+            buy_exchange.place_order(buy_order),
+            sell_exchange.place_order(sell_order),
+        );
+
+        let (buy, sell, status, failure_reason) = match (buy_result, sell_result) {
+            (Ok(buy), Ok(sell)) if buy.quantity == sell.quantity => {
+                (buy, sell, ExecutionStatus::Success, None)
+            }
+            (Ok(buy), Ok(sell)) if buy.quantity > sell.quantity => {
+                let excess = OrderAck { quantity: buy.quantity - sell.quantity, ..buy.clone() };
+                let hedge = self.hedge_failed_leg(
+                    &buy_exchange, &excess, Side::Sell, opportunity.price_scale, &opportunity.symbol,
+                ).await?;
+                return Err(anyhow!(
+                    "concurrent IOC legs filled unequal quantities (buy={}, sell={}); excess buy {} was flattened on {} at {}. Three-leg execution is flat but cannot be represented as a two-leg report",
+                    buy.quantity, sell.quantity, hedge.quantity, hedge.exchange, hedge.executed_price,
+                ));
+            }
+            (Ok(buy), Ok(sell)) => {
+                let excess = OrderAck { quantity: sell.quantity - buy.quantity, ..sell.clone() };
+                let hedge = self.hedge_failed_leg(
+                    &sell_exchange, &excess, Side::Buy, opportunity.price_scale, &opportunity.symbol,
+                ).await?;
+                return Err(anyhow!(
+                    "concurrent IOC legs filled unequal quantities (buy={}, sell={}); excess sell {} was flattened on {} at {}. Three-leg execution is flat but cannot be represented as a two-leg report",
+                    buy.quantity, sell.quantity, hedge.quantity, hedge.exchange, hedge.executed_price,
+                ));
+            }
+            (Ok(buy), Err(error)) => {
                 // Capture the venue's rejection message + a fresh balance
                 // snapshot of both venues. The snapshot is taken right
                 // after the rejection so it reflects the state the venue
@@ -1171,7 +1134,56 @@ impl ExecutionEngine {
                         &opportunity.symbol,
                     )
                     .await?;
-                (hedged, ExecutionStatus::BuyOnlyHedged, Some(reason))
+                (buy, hedged, ExecutionStatus::BuyOnlyHedged, Some(reason))
+            }
+            (Err(error), Ok(sell)) => {
+                // The sell was already in flight when the buy missed. Shorts cannot use the
+                // long-only hold queue, so flatten the filled sell immediately on its venue.
+                let snapshot = dual_balance_snapshot(
+                    &buy_exchange,
+                    &sell_exchange,
+                    &opportunity.symbol,
+                    &opportunity.buy_exchange,
+                    &opportunity.sell_exchange,
+                )
+                .await;
+                let reason = format!("buy leg missed while concurrent sell filled: {error}{snapshot}");
+                let hedged = self
+                    .hedge_failed_leg(
+                        &sell_exchange,
+                        &sell,
+                        Side::Buy,
+                        opportunity.price_scale,
+                        &opportunity.symbol,
+                    )
+                    .await?;
+                (hedged, sell, ExecutionStatus::SellOnlyHedged, Some(reason))
+            }
+            (Err(buy_error), Err(sell_error)) => {
+                let buy_reason = buy_error.to_string();
+                let sell_reason = sell_error.to_string();
+                if buy_reason.starts_with("STUCK_NEW: ") || sell_reason.starts_with("STUCK_NEW: ") {
+                    return Ok(ExecuteOutcome::Stale);
+                }
+                if is_iocs_zero_fill_miss(&buy_reason) && is_iocs_zero_fill_miss(&sell_reason) {
+                    return Ok(ExecuteOutcome::Skipped {
+                        opportunity,
+                        reason: format!(
+                            "both concurrent IOC legs missed: buy={buy_reason} | sell={sell_reason}"
+                        ),
+                    });
+                }
+                let snapshot = dual_balance_snapshot(
+                    &buy_exchange,
+                    &sell_exchange,
+                    &opportunity.symbol,
+                    &opportunity.buy_exchange,
+                    &opportunity.sell_exchange,
+                )
+                .await;
+                return Err(anyhow!(
+                    "both concurrent IOC legs failed: buy={buy_reason} | sell={sell_reason}{snapshot}"
+                ));
             }
         };
         // Net of fees: the gross price spread overstates profit because every
@@ -1183,8 +1195,14 @@ impl ExecutionEngine {
         let gross_edge_bps = ((sell.executed_price - buy.executed_price)
             / buy.executed_price)
             * rust_decimal_macros::dec!(10000);
+        let (realized_buy_fee_bps, realized_sell_fee_bps) = match status {
+            ExecutionStatus::Success => (opportunity.buy_fee_bps, opportunity.sell_fee_bps),
+            ExecutionStatus::BuyOnlyHedged => (opportunity.buy_fee_bps, opportunity.buy_fee_bps),
+            ExecutionStatus::SellOnlyHedged => (opportunity.sell_fee_bps, opportunity.sell_fee_bps),
+            _ => unreachable!("reports only contain completed or hedged executions"),
+        };
         let realized_edge_bps =
-            gross_edge_bps - opportunity.buy_fee_bps - opportunity.sell_fee_bps;
+            gross_edge_bps - realized_buy_fee_bps - realized_sell_fee_bps;
 
         Ok(ExecuteOutcome::Report(ExecutionReport {
             opportunity,
@@ -1249,6 +1267,38 @@ impl ExecutionEngine {
             .ok_or_else(|| anyhow!("missing hedge exchange adapter: {hedge_id}"))?
             .clone();
 
+        let maker_fee_factor = maker_exchange.fees().maker_bps / dec!(10000);
+        let hedge_fee_factor = hedge_exchange.fees().taker_bps / dec!(10000);
+        let maker_price = round_maker_price(
+            maker_price,
+            maker_leg,
+            opportunity.price_scale,
+            &opportunity.symbol,
+        );
+        let (maker_quote, hedge_quote) = match (
+            fresh_quote(&maker_exchange, &opportunity.symbol, opportunity.max_quote_age),
+            fresh_quote(&hedge_exchange, &opportunity.symbol, opportunity.max_quote_age),
+        ) {
+            (Some(maker_quote), Some(hedge_quote)) => (maker_quote, hedge_quote),
+            _ => return Ok(ExecuteOutcome::Stale),
+        };
+        let would_cross = match maker_leg {
+            Side::Buy => maker_price >= maker_quote.best_ask,
+            Side::Sell => maker_price <= maker_quote.best_bid,
+        };
+        if would_cross
+            || !maker_hedge_clears_edge(
+                maker_leg,
+                maker_price,
+                hedge_touch(maker_leg, &hedge_quote),
+                maker_fee_factor,
+                hedge_fee_factor,
+                Decimal::ZERO,
+            )
+        {
+            return Ok(ExecuteOutcome::Stale);
+        }
+
         // Post the resting post-only order and, while it rests, *chase the
         // book*: if the maker venue's own touch runs `maker_reprice_ticks` past
         // our resting price (and the edge still clears at the improved fresh
@@ -1260,12 +1310,10 @@ impl ExecutionEngine {
         let mut ticker = tokio::time::interval(Duration::from_millis(200));
         ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         let tick = crate::aggregator::tick_size(opportunity.price_scale);
-        // Combined cost (maker entry + taker hedge) the hedge price must still
-        // beat for the round trip to stay above breakeven. We abandon the
-        // resting order as soon as the hedge touch can no longer clear THIS
-        // (within the hysteresis buffer), not merely when the raw gap hits zero.
-        let total_fee_factor =
-            (opportunity.buy_fee_bps + opportunity.sell_fee_bps) / dec!(10000);
+        // Keep the resting maker fee separate from the hedge taker fee. This
+        // is essential for stablecoin routes that have a maker rebate or a
+        // zero-maker tier: replacing it with two taker fees rejects viable
+        // routes before their order can fill.
         let edge_buffer = self.maker_edge_exit_buffer_bps / dec!(10000);
         let grace = self.maker_edge_exit_grace_polls.max(1);
 
@@ -1336,6 +1384,12 @@ impl ExecutionEngine {
                                 action = "stop";
                                 break;
                             }
+                            OrderLifecycle::Open if order_filled > Decimal::ZERO => {
+                                // A partial maker fill is real inventory. Stop
+                                // exposing the remainder and hedge it now.
+                                action = "stop";
+                                break;
+                            }
                             OrderLifecycle::Open => {}
                         }
                     }
@@ -1357,27 +1411,25 @@ impl ExecutionEngine {
                 // iteration with no intervening await that reaches the reprice
                 // path, so a single read avoids a redundant lock+clone and keeps
                 // the two decisions reading the same hedge price.
-                let hedge_quote = hedge_exchange.latest_quote(&opportunity.symbol);
+                let hedge_quote = fresh_quote(
+                    &hedge_exchange,
+                    &opportunity.symbol,
+                    opportunity.max_quote_age,
+                );
 
                 // Edge re-check with hysteresis: tolerate a small bps buffer
                 // (every maker edge is marginal by construction) and require the
                 // edge to read gone for `grace` consecutive polls — a recovering
                 // tick resets the streak — before abandoning.
                 if let Some(fresh) = &hedge_quote {
-                    let edge_gone = match maker_leg {
-                        Side::Buy => {
-                            fresh.best_bid
-                                < order_avg
-                                    * (Decimal::ONE + total_fee_factor)
-                                    * (Decimal::ONE - edge_buffer)
-                        }
-                        Side::Sell => {
-                            fresh.best_ask
-                                > order_avg
-                                    * (Decimal::ONE - total_fee_factor)
-                                    * (Decimal::ONE + edge_buffer)
-                        }
-                    };
+                    let edge_gone = !maker_hedge_clears_edge(
+                        maker_leg,
+                        order_avg,
+                        hedge_touch(maker_leg, fresh),
+                        maker_fee_factor,
+                        hedge_fee_factor,
+                        -edge_buffer,
+                    );
                     if edge_gone {
                         edge_gone_streak += 1;
                     } else {
@@ -1400,7 +1452,11 @@ impl ExecutionEngine {
                 // clears at the improved fresh price, repost there.
                 if self.maker_reprice_ticks > 0 && reposts < MAX_REPOSTS {
                     if let (Some(maker_fresh), Some(hedge_fresh)) = (
-                        maker_exchange.latest_quote(&opportunity.symbol),
+                        fresh_quote(
+                            &maker_exchange,
+                            &opportunity.symbol,
+                            opportunity.max_quote_age,
+                        ),
                         hedge_quote.as_ref(),
                     ) {
                         let hedge_ref = match maker_leg {
@@ -1413,7 +1469,8 @@ impl ExecutionEngine {
                             maker_fresh.best_bid,
                             maker_fresh.best_ask,
                             hedge_ref,
-                            total_fee_factor,
+                            maker_fee_factor,
+                            hedge_fee_factor,
                             self.maker_reprice_ticks,
                             self.maker_improve_ticks,
                             tick,
@@ -1433,15 +1490,14 @@ impl ExecutionEngine {
 
             // Cancel any unfilled remainder of this sub-order and reconcile a
             // last-instant fill, then fold its fills into the running totals.
-            let _ = maker_exchange
-                .cancel_resting_order(&opportunity.symbol, &resting.order_id)
-                .await;
-            if let Some(final_state) = maker_exchange
-                .poll_order(&opportunity.symbol, &resting.order_id)
-                .await
-                .ok()
-                .filter(|s| s.filled_quantity > order_filled)
-            {
+            let final_state = self
+                .cancel_and_reconcile_maker_order(
+                    &maker_exchange,
+                    &opportunity.symbol,
+                    &resting.order_id,
+                )
+                .await?;
+            if final_state.filled_quantity > order_filled {
                 order_filled = final_state.filled_quantity;
                 if final_state.avg_price > Decimal::ZERO {
                     order_avg = final_state.avg_price;
@@ -1458,7 +1514,7 @@ impl ExecutionEngine {
                     reposts += 1;
                     continue 'chase;
                 }
-                "skip" => {
+                "skip" if filled_qty <= Decimal::ZERO => {
                     return Ok(ExecuteOutcome::Skipped {
                         opportunity,
                         reason: "maker resting order cancelled: cross-venue edge evaporated before fill".to_string(),
@@ -1493,23 +1549,44 @@ impl ExecutionEngine {
         // Hedge the filled quantity aggressively (cross the book) — once the
         // maker leg fills we hold one-sided inventory and must flatten now,
         // so we can't risk a passive IOC that might miss.
-        let hedge_price = aggressive_hedge_price(
-            hedge_ref_price,
-            hedge_side,
-            opportunity.price_scale,
-            &opportunity.symbol,
+        // A resting maker order can fill long after detection. Hedge from the
+        // current cached touch, not the stale detection-time price.
+        let hedge_guard = maker_hedge_breakeven_price(
+            maker_leg,
+            avg_fill_price,
+            maker_fee_factor,
+            hedge_fee_factor,
         );
-        let hedge_result = hedge_exchange
-            .place_order(OrderRequest {
-                symbol: opportunity.symbol.clone(),
-                side: hedge_side,
-                quantity: filled_qty,
-                limit_price: hedge_price,
-            })
+        let hedge_price = clamp_hedge_to_maker_guard(
+            aggressive_hedge_price(
+                fresh_quote(
+                    &hedge_exchange,
+                    &opportunity.symbol,
+                    opportunity.max_quote_age,
+                )
+                .map(|quote| hedge_touch(maker_leg, &quote))
+                .unwrap_or(hedge_ref_price),
+                hedge_side,
+                opportunity.price_scale,
+                &opportunity.symbol,
+            ),
+            hedge_side,
+            hedge_guard,
+        );
+        let hedge_result = self
+            .hedge_maker_fill(
+                &hedge_exchange,
+                &opportunity.symbol,
+                hedge_side,
+                filled_qty,
+                hedge_price,
+                opportunity.price_scale,
+                hedge_guard,
+            )
             .await;
 
         match hedge_result {
-            Ok(hedge_ack) => {
+            MakerHedgeResult::Complete(hedge_ack) => {
                 // Reframe into the (buy, sell) ordering the report expects.
                 let (buy_ack, sell_ack) = match maker_leg {
                     Side::Buy => (maker_ack, hedge_ack),
@@ -1518,12 +1595,11 @@ impl ExecutionEngine {
                 // Net of fees, with the right rate per leg: the resting leg pays
                 // the maker fee (often ~0 or a rebate — the whole reason this
                 // path clears tighter spreads), the hedge leg pays the taker fee.
-                let gross_edge_bps = ((sell_ack.executed_price - buy_ack.executed_price)
-                    / buy_ack.executed_price)
-                    * dec!(10000);
-                let realized_edge_bps = gross_edge_bps
-                    - maker_exchange.fees().maker_bps
-                    - hedge_exchange.fees().taker_bps;
+                let buy_cost = buy_ack.executed_price
+                    * (Decimal::ONE + buy_exchange_fee(maker_leg, maker_fee_factor, hedge_fee_factor));
+                let sell_proceeds = sell_ack.executed_price
+                    * (Decimal::ONE - sell_exchange_fee(maker_leg, maker_fee_factor, hedge_fee_factor));
+                let realized_edge_bps = ((sell_proceeds / buy_cost) - Decimal::ONE) * dec!(10000);
                 info!(
                     symbol = %opportunity.symbol,
                     maker_venue = %maker_id,
@@ -1542,25 +1618,29 @@ impl ExecutionEngine {
                     failure_reason: None,
                 }))
             }
-            Err(error) => match maker_leg {
+            MakerHedgeResult::Partial { hedged, reason } => match maker_leg {
                 // Long inventory on the maker (buy) venue: hand it to the
                 // held / resell path, exactly like a taker half-fill. Honour
                 // the held cap — past it, the loss-free resell can't keep up,
                 // so report the miss instead of accumulating inventory.
                 Side::Buy => {
+                    let residual = maker_ack.quantity - hedged.quantity;
+                    if residual <= Decimal::ZERO {
+                        return Err(anyhow!("CRITICAL: maker hedge reconciliation returned no residual: {reason}"));
+                    }
                     if self.held_cap_reached(&opportunity.symbol, maker_id) {
                         let snapshot =
                             balance_snapshot_for(&maker_exchange, &opportunity.symbol)
                                 .await
                                 .unwrap_or_else(|| "unavailable".to_string());
                         return Err(anyhow!(
-                            "maker-buy filled on {maker_id} but taker-sell hedge missed and held cap reached: {error} | {snapshot}"
+                            "maker-buy filled on {maker_id} but taker-sell hedge covered only {}/{} and held cap reached: {reason} | {snapshot}", hedged.quantity, maker_ack.quantity
                         ));
                     }
                     Ok(ExecuteOutcome::Held {
                         opportunity,
-                        buy: maker_ack,
-                        reason: format!("maker-buy filled but taker-sell hedge missed: {error}"),
+                        buy: OrderAck { quantity: residual, ..maker_ack },
+                        reason: format!("maker-buy filled; hedge covered {}/{} and {} remains held: {reason}", hedged.quantity, hedged.quantity + residual, residual),
                     })
                 }
                 // Short inventory: the resell loop only flattens longs, so we
@@ -1570,7 +1650,7 @@ impl ExecutionEngine {
                         .await
                         .unwrap_or_else(|| "unavailable".to_string());
                     Err(anyhow!(
-                        "CRITICAL: maker-sell filled on {maker_id} but taker-buy hedge missed — short inventory is NOT auto-flattened: {error} | hedge venue ({hedge_id}): {snapshot}"
+                        "CRITICAL: maker-sell filled on {maker_id} but taker-buy hedge covered only {}/{} — short inventory is NOT auto-flattened: {reason} | hedge venue ({hedge_id}): {snapshot}", hedged.quantity, maker_ack.quantity
                     ))
                 }
             },
@@ -1855,15 +1935,107 @@ impl ExecutionEngine {
             price_scale,
             symbol,
         );
-        exchange
-            .place_order(OrderRequest {
-                symbol: filled.symbol.clone(),
-                side: hedge_side,
-                quantity: filled.quantity,
-                limit_price: hedge_price,
-            })
+        match self
+            .hedge_maker_fill(
+                exchange,
+                &filled.symbol,
+                hedge_side,
+                filled.quantity,
+                hedge_price,
+                price_scale,
+                Decimal::ZERO,
+            )
             .await
+        {
+            MakerHedgeResult::Complete(ack) => Ok(ack),
+            MakerHedgeResult::Partial { hedged, reason } => Err(anyhow!(
+                "CRITICAL: emergency hedge covered only {}/{}: {reason}",
+                hedged.quantity,
+                filled.quantity,
+            )),
+        }
     }
+
+    async fn cancel_and_reconcile_maker_order(
+        &self,
+        exchange: &Arc<dyn Venue>,
+        symbol: &Symbol,
+        order_id: &str,
+    ) -> Result<OrderState> {
+        for attempt in 1..=5 {
+            if let Err(error) = exchange.cancel_resting_order(symbol, order_id).await {
+                warn!(%symbol, %order_id, attempt, ?error, "maker cancel failed; reconciling before proceeding");
+            }
+            match exchange.poll_order(symbol, order_id).await {
+                Ok(state) if state.lifecycle != OrderLifecycle::Open => return Ok(state),
+                Ok(_) => tokio::time::sleep(Duration::from_millis(50)).await,
+                Err(error) => {
+                    warn!(%symbol, %order_id, attempt, ?error, "maker state reconciliation failed");
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                }
+            }
+        }
+        Err(anyhow!("CRITICAL: could not confirm maker order {order_id} is closed"))
+    }
+
+    async fn hedge_maker_fill(
+        &self,
+        exchange: &Arc<dyn Venue>,
+        symbol: &Symbol,
+        side: Side,
+        quantity: Decimal,
+        first_price: Decimal,
+        price_scale: u32,
+        price_guard: Decimal,
+    ) -> MakerHedgeResult {
+        let mut hedged = Decimal::ZERO;
+        let mut notional = Decimal::ZERO;
+        let mut price = first_price;
+        for attempt in 1..=3 {
+            let remaining = quantity - hedged;
+            match exchange.place_order(OrderRequest {
+                symbol: symbol.clone(), side, quantity: remaining, limit_price: price,
+            }).await {
+                Ok(ack) if ack.quantity > Decimal::ZERO && ack.quantity <= remaining => {
+                    hedged += ack.quantity;
+                    notional += ack.quantity * ack.executed_price;
+                    if hedged >= quantity {
+                        return MakerHedgeResult::Complete(OrderAck {
+                            exchange: ack.exchange, symbol: symbol.clone(), side, quantity: hedged,
+                            executed_price: notional / hedged,
+                        });
+                    }
+                    let touch = fresh_quote(exchange, symbol, Duration::from_secs(2))
+                        .map(|q| hedge_touch_for_side(side, &q))
+                        .unwrap_or(ack.executed_price);
+                    price = clamp_hedge_to_maker_guard(
+                        aggressive_hedge_price(touch, side, price_scale, symbol), side, price_guard,
+                    );
+                    warn!(%symbol, attempt, filled = %hedged, target = %quantity, "maker hedge partially filled; retrying residual");
+                }
+                Ok(ack) => return MakerHedgeResult::Partial {
+                    hedged: OrderAck { exchange: ack.exchange, symbol: symbol.clone(), side, quantity: hedged,
+                        executed_price: if hedged > Decimal::ZERO { notional / hedged } else { Decimal::ZERO } },
+                    reason: format!("invalid hedge acknowledgement quantity {}", ack.quantity),
+                },
+                Err(error) => return MakerHedgeResult::Partial {
+                    hedged: OrderAck { exchange: exchange.id().clone(), symbol: symbol.clone(), side, quantity: hedged,
+                        executed_price: if hedged > Decimal::ZERO { notional / hedged } else { Decimal::ZERO } },
+                    reason: error.to_string(),
+                },
+            }
+        }
+        MakerHedgeResult::Partial {
+            hedged: OrderAck { exchange: exchange.id().clone(), symbol: symbol.clone(), side, quantity: hedged,
+                executed_price: if hedged > Decimal::ZERO { notional / hedged } else { Decimal::ZERO } },
+            reason: format!("hedge remained partial: {hedged}/{quantity}"),
+        }
+    }
+}
+
+enum MakerHedgeResult {
+    Complete(OrderAck),
+    Partial { hedged: OrderAck, reason: String },
 }
 
 struct ExecutionOutcome {
@@ -1977,6 +2149,50 @@ fn aggressive_hedge_price(price: Decimal, side: Side, price_scale: u32, symbol: 
     unrounded.round_dp_with_strategy(effective_scale, strategy)
 }
 
+fn round_maker_price(price: Decimal, side: Side, price_scale: u32, symbol: &Symbol) -> Decimal {
+    use rust_decimal::RoundingStrategy;
+    let scale = price_scale.min(crate::config::venue_max_price_scale(&symbol.0));
+    price.round_dp_with_strategy(
+        scale,
+        match side {
+            Side::Buy => RoundingStrategy::ToNegativeInfinity,
+            Side::Sell => RoundingStrategy::ToPositiveInfinity,
+        },
+    )
+}
+
+fn fresh_quote(exchange: &Arc<dyn Venue>, symbol: &Symbol, max_age: Duration) -> Option<crate::domain::Quote> {
+    let quote = exchange.latest_quote(symbol)?;
+    (quote.observed_at.elapsed() <= max_age
+        && quote.best_bid > Decimal::ZERO
+        && quote.best_ask > quote.best_bid)
+        .then_some(quote)
+}
+
+fn hedge_touch_for_side(side: Side, quote: &crate::domain::Quote) -> Decimal {
+    match side { Side::Buy => quote.best_ask, Side::Sell => quote.best_bid }
+}
+
+fn maker_hedge_breakeven_price(
+    maker_leg: Side, maker_price: Decimal, maker_fee: Decimal, hedge_fee: Decimal,
+) -> Decimal {
+    match maker_leg {
+        Side::Buy => {
+            let denominator = Decimal::ONE - hedge_fee;
+            if denominator <= Decimal::ZERO { Decimal::ZERO } else { maker_price * (Decimal::ONE + maker_fee) / denominator }
+        }
+        Side::Sell => {
+            let denominator = Decimal::ONE + hedge_fee;
+            if denominator <= Decimal::ZERO { Decimal::ZERO } else { maker_price * (Decimal::ONE - maker_fee) / denominator }
+        }
+    }
+}
+
+fn clamp_hedge_to_maker_guard(price: Decimal, hedge_side: Side, guard: Decimal) -> Decimal {
+    if guard <= Decimal::ZERO { return price; }
+    match hedge_side { Side::Sell => price.max(guard), Side::Buy => price.min(guard) }
+}
+
 /// Pure decision for the maker order-chase. Given our current resting price and
 /// the maker venue's fresh touch, returns the new resting price to repost at, or
 /// `None` to hold. Chases only when (a) the touch has moved at least
@@ -1991,7 +2207,8 @@ fn maker_reprice_target(
     maker_bid: Decimal,
     maker_ask: Decimal,
     hedge_ref: Decimal,
-    total_fee_factor: Decimal,
+    maker_fee_factor: Decimal,
+    hedge_fee_factor: Decimal,
     reprice_ticks: u32,
     improve_ticks: u32,
     tick: Decimal,
@@ -2009,7 +2226,14 @@ fn maker_reprice_target(
             if maker_bid < current_price + move_threshold || target <= current_price {
                 return None;
             }
-            if hedge_ref < target * (Decimal::ONE + total_fee_factor) {
+            if !maker_hedge_clears_edge(
+                maker_leg,
+                target,
+                hedge_ref,
+                maker_fee_factor,
+                hedge_fee_factor,
+                Decimal::ZERO,
+            ) {
                 return None;
             }
             Some(target)
@@ -2020,11 +2244,75 @@ fn maker_reprice_target(
             if maker_ask > current_price - move_threshold || target >= current_price {
                 return None;
             }
-            if hedge_ref > target * (Decimal::ONE - total_fee_factor) {
+            if !maker_hedge_clears_edge(
+                maker_leg,
+                target,
+                hedge_ref,
+                maker_fee_factor,
+                hedge_fee_factor,
+                Decimal::ZERO,
+            ) {
                 return None;
             }
             Some(target)
         }
+    }
+}
+
+fn hedge_touch(maker_leg: Side, quote: &crate::domain::Quote) -> Decimal {
+    match maker_leg {
+        Side::Buy => quote.best_bid,
+        Side::Sell => quote.best_ask,
+    }
+}
+
+/// Checks the fee-inclusive cash flows of a maker fill and its taker hedge.
+fn maker_hedge_clears_edge(
+    maker_leg: Side,
+    maker_price: Decimal,
+    hedge_price: Decimal,
+    maker_fee_factor: Decimal,
+    hedge_fee_factor: Decimal,
+    required_edge_factor: Decimal,
+) -> bool {
+    if maker_price <= Decimal::ZERO || hedge_price <= Decimal::ZERO {
+        return false;
+    }
+    match maker_leg {
+        Side::Buy => {
+            hedge_price * (Decimal::ONE - hedge_fee_factor)
+                >= maker_price
+                    * (Decimal::ONE + maker_fee_factor)
+                    * (Decimal::ONE + required_edge_factor)
+        }
+        Side::Sell => {
+            maker_price * (Decimal::ONE - maker_fee_factor)
+                >= hedge_price
+                    * (Decimal::ONE + hedge_fee_factor)
+                    * (Decimal::ONE + required_edge_factor)
+        }
+    }
+}
+
+fn buy_exchange_fee(
+    maker_leg: Side,
+    maker_fee_factor: Decimal,
+    hedge_fee_factor: Decimal,
+) -> Decimal {
+    match maker_leg {
+        Side::Buy => maker_fee_factor,
+        Side::Sell => hedge_fee_factor,
+    }
+}
+
+fn sell_exchange_fee(
+    maker_leg: Side,
+    maker_fee_factor: Decimal,
+    hedge_fee_factor: Decimal,
+) -> Decimal {
+    match maker_leg {
+        Side::Buy => hedge_fee_factor,
+        Side::Sell => maker_fee_factor,
     }
 }
 
@@ -2330,7 +2618,8 @@ mod slippage_tests {
             dec!(100.05),
             dec!(100.10),
             dec!(100.20),
-            dec!(0.001), // 10 bps round-trip fee
+            dec!(0.001), // maker fee
+            dec!(0),     // hedge fee
             2,           // reprice_ticks
             1,           // improve_ticks
             dec!(0.01),  // tick
@@ -2348,6 +2637,7 @@ mod slippage_tests {
             dec!(100.10),
             dec!(100.50),
             dec!(0.001),
+            dec!(0),
             2,
             1,
             dec!(0.01),
@@ -2366,6 +2656,7 @@ mod slippage_tests {
             dec!(100.10),
             dec!(100.04),
             dec!(0.001),
+            dec!(0),
             2,
             1,
             dec!(0.01),
@@ -2385,6 +2676,7 @@ mod slippage_tests {
             dec!(99.95),
             dec!(99.80),
             dec!(0.001),
+            dec!(0),
             2,
             1,
             dec!(0.01),
@@ -2402,6 +2694,7 @@ mod slippage_tests {
                 dec!(101.10),
                 dec!(200.00),
                 dec!(0.001),
+                dec!(0),
                 0,
                 1,
                 dec!(0.01),

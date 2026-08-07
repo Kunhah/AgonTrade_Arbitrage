@@ -21,6 +21,7 @@ pub mod funding;
 pub mod gas_oracle;
 pub mod import;
 pub mod latency;
+pub mod lending_loop;
 pub mod mock;
 pub mod polymarket_authority;
 pub mod polymarket_deposit_probe;

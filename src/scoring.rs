@@ -26,6 +26,9 @@ fn default_true_breakeven() -> bool {
 pub struct PathStats {
     pub attempts: u32,
     pub successes: u32,
+    /// Accepted maker orders that expired/cancelled before any fill. They are
+    /// risk-free but still measure whether the route can capture liquidity.
+    pub skipped: u32,
     pub hedged_failures: u32,
     pub hard_failures: u32,
     pub realized_edge_sum_bps: Decimal,
@@ -103,7 +106,8 @@ pub fn passes_path_gate(stats: &PathStats, config: &ScoringConfig, net_edge_bps:
 
     let discounted_edge_bps = net_edge_bps - stats.average_shortfall_bps();
     let expected_edge_bps = (discounted_edge_bps * success_rate)
-        - (config.miss_penalty_bps * Decimal::from(stats.hedged_failures + stats.hard_failures)
+        - (config.miss_penalty_bps
+            * Decimal::from(stats.skipped + stats.hedged_failures + stats.hard_failures)
             / Decimal::from(stats.attempts));
 
     expected_edge_bps >= config.min_expected_edge_bps
@@ -150,7 +154,14 @@ impl OpportunityScorer {
             // route's attempt or failure stats, so a route that misses
             // five times in a row and then takes a clean one looks the
             // same as one that hits all five.
-            ExecutionStatus::Skipped | ExecutionStatus::BuyOnlyHeld => {}
+            // Maker expirations are risk-free, but they are attempts for
+            // fill-probability qualification. Otherwise routes that never
+            // fill remain permanently unproven and continue being retried.
+            ExecutionStatus::Skipped => {
+                entry.attempts += 1;
+                entry.skipped += 1;
+            }
+            ExecutionStatus::BuyOnlyHeld => {}
         }
     }
 
@@ -274,5 +285,27 @@ mod tests {
         let symbol = Symbol::new("BTC/USDT");
         let (buy, sell) = (ExchangeId::new("a"), ExchangeId::new("b"));
         assert!(scorer.should_trade(&symbol, &buy, &sell, dec!(1)));
+    }
+
+    #[test]
+    fn maker_expirations_qualify_and_disable_an_unfillable_route() {
+        let mut scorer = OpportunityScorer::new(scoring_config());
+        let mut skipped = success_feedback(dec!(12), dec!(12));
+        skipped.status = ExecutionStatus::Skipped;
+        skipped.realized_edge_bps = None;
+
+        scorer.record(success_feedback(dec!(12), dec!(12)));
+        scorer.record(skipped.clone());
+        scorer.record(skipped);
+
+        let stats = scorer.stats().values().next().expect("stats recorded");
+        assert_eq!(stats.attempts, 3);
+        assert_eq!(stats.skipped, 2);
+        assert!(!scorer.should_trade(
+            &Symbol::new("BTC/USDT"),
+            &ExchangeId::new("a"),
+            &ExchangeId::new("b"),
+            dec!(12),
+        ));
     }
 }

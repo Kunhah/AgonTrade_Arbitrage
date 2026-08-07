@@ -253,6 +253,8 @@ impl Exchange for KuCoinExchange {
     async fn place_order(&self, order: OrderRequest) -> ExchangeResult<OrderResponse> {
         let endpoint = "/api/v1/hf/orders";
         let timestamp = chrono::Utc::now().timestamp_millis().to_string();
+        let is_post_only = matches!(order.order_type, OrderType::Limit)
+            && matches!(order.time_in_force, Some(TimeInForce::PostOnly));
         let body = json!({
             "clientOid": Uuid::new_v4().to_string(),
             "symbol": order.symbol,
@@ -264,12 +266,11 @@ impl Exchange for KuCoinExchange {
                 TimeInForce::GTC => "GTC",
                 TimeInForce::IOC => "IOC",
                 TimeInForce::FOK => "FOK",
-                // KuCoin expresses post-only via a separate `postOnly` flag,
-                // not via timeInForce. Routing PostOnly through GTC here
-                // keeps the request valid; real maker behavior would need
-                // the postOnly flag added to this body.
+                // KuCoin expresses post-only through a separate flag and
+                // still requires GTC as the time-in-force value.
                 TimeInForce::PostOnly => "GTC",
             },
+            "postOnly": is_post_only,
         })
         .to_string();
         let signature = self.sign(&timestamp, "POST", endpoint, &body);
