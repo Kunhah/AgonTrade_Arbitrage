@@ -45,9 +45,7 @@ use rust_decimal_macros::dec;
 
 use crate::exchanges::polymarket_exec::{PolymarketLiveConfig, submit_clob_order};
 use crate::exchanges::polymarket_onchain::PolymarketOnchain;
-use crate::exchanges::polymarket_sign::{
-    self as sign, ClobOrder, ClobSide, ExchangeDomain,
-};
+use crate::exchanges::polymarket_sign::{self as sign, ClobOrder, ClobSide, ExchangeDomain};
 
 /// The exact phrase the operator must set in `POLYMARKET_VERIFY_ACK`. Spelled
 /// to be un-fat-fingerable and to state plainly what running this does.
@@ -229,13 +227,25 @@ pub struct StageResult {
 
 impl StageResult {
     fn pass(name: &'static str, detail: impl Into<String>) -> Self {
-        Self { name, status: StageStatus::Pass, detail: detail.into() }
+        Self {
+            name,
+            status: StageStatus::Pass,
+            detail: detail.into(),
+        }
     }
     fn fail(name: &'static str, detail: impl Into<String>) -> Self {
-        Self { name, status: StageStatus::Fail, detail: detail.into() }
+        Self {
+            name,
+            status: StageStatus::Fail,
+            detail: detail.into(),
+        }
     }
     fn skip(name: &'static str, detail: impl Into<String>) -> Self {
-        Self { name, status: StageStatus::Skip, detail: detail.into() }
+        Self {
+            name,
+            status: StageStatus::Skip,
+            detail: detail.into(),
+        }
     }
 }
 
@@ -362,7 +372,9 @@ fn stage_digest_kat(cfg: &VerifyConfig) -> StageResult {
         }
         Some(expected) => StageResult::fail(
             name,
-            format!("MISMATCH — ours {digest}, expected {expected}. The order struct/domain hash is wrong."),
+            format!(
+                "MISMATCH — ours {digest}, expected {expected}. The order struct/domain hash is wrong."
+            ),
         ),
     }
 }
@@ -371,21 +383,20 @@ async fn stage_l1_auth(live: &PolymarketLiveConfig, clob_base: &str) -> StageRes
     let name = "L1 auth (derive api key)";
     let timestamp = chrono::Utc::now().timestamp();
     let nonce: u128 = 0;
-    let signature = match sign::sign_clob_auth(
-        &live.operator_key,
-        &live.operator_address,
-        timestamp,
-        nonce,
-    ) {
-        Ok(sig) => sig,
-        Err(error) => return StageResult::fail(name, format!("sign error: {error}")),
-    };
+    let signature =
+        match sign::sign_clob_auth(&live.operator_key, &live.operator_address, timestamp, nonce) {
+            Ok(sig) => sig,
+            Err(error) => return StageResult::fail(name, format!("sign error: {error}")),
+        };
     let http = crate::exchanges::http_client::build_low_latency_client();
     // py-clob-client derives via GET /auth/derive-api-key with the ClobAuth
     // headers; a 2xx means the venue accepted our L1 signature.
     let resp = http
         .get(format!("{clob_base}/auth/derive-api-key"))
-        .header("POLY_ADDRESS", format!("0x{}", hex::encode(live.operator_address)))
+        .header(
+            "POLY_ADDRESS",
+            format!("0x{}", hex::encode(live.operator_address)),
+        )
         .header("POLY_SIGNATURE", signature)
         .header("POLY_TIMESTAMP", timestamp.to_string())
         .header("POLY_NONCE", nonce.to_string())
@@ -398,7 +409,10 @@ async fn stage_l1_auth(live: &PolymarketLiveConfig, clob_base: &str) -> StageRes
         Ok(r) => {
             let status = r.status();
             let body = r.text().await.unwrap_or_default();
-            StageResult::fail(name, format!("rejected ({status}): {}", truncate(&body, 200)))
+            StageResult::fail(
+                name,
+                format!("rejected ({status}): {}", truncate(&body, 200)),
+            )
         }
         Err(error) => StageResult::fail(name, format!("request failed: {error}")),
     }
@@ -422,7 +436,10 @@ async fn stage_l2_auth(live: &PolymarketLiveConfig, clob_base: &str) -> StageRes
         Err(error) => return StageResult::fail(name, format!("header build error: {error}")),
     };
     let http = crate::exchanges::http_client::build_low_latency_client();
-    let resp = headers.apply(http.get(format!("{clob_base}{path}"))).send().await;
+    let resp = headers
+        .apply(http.get(format!("{clob_base}{path}")))
+        .send()
+        .await;
     match resp {
         Ok(r) if r.status().is_success() => {
             StageResult::pass(name, "venue accepted the L2 HMAC headers")
@@ -430,7 +447,10 @@ async fn stage_l2_auth(live: &PolymarketLiveConfig, clob_base: &str) -> StageRes
         Ok(r) => {
             let status = r.status();
             let body = r.text().await.unwrap_or_default();
-            StageResult::fail(name, format!("rejected ({status}): {}", truncate(&body, 200)))
+            StageResult::fail(
+                name,
+                format!("rejected ({status}): {}", truncate(&body, 200)),
+            )
         }
         Err(error) => StageResult::fail(name, format!("request failed: {error}")),
     }
@@ -454,9 +474,7 @@ async fn stage_preflight(onchain: &PolymarketOnchain, cfg: &VerifyConfig) -> Sta
 async fn stage_approvals(onchain: &PolymarketOnchain) -> StageResult {
     let name = "approvals";
     match onchain.approve_all().await {
-        Ok(sent) if sent.is_empty() => {
-            StageResult::pass(name, "already approved — nothing to do")
-        }
+        Ok(sent) if sent.is_empty() => StageResult::pass(name, "already approved — nothing to do"),
         Ok(sent) => {
             let detail = sent
                 .iter()
@@ -483,7 +501,14 @@ async fn stage_order(
         Err(error) => return StageResult::fail(name, format!("pre-balance read failed: {error}")),
     };
     let fill = match submit_clob_order(
-        clob_base, live, token_id, ClobSide::Buy, cfg.price, shares, cfg.neg_risk, "FOK",
+        clob_base,
+        live,
+        token_id,
+        ClobSide::Buy,
+        cfg.price,
+        shares,
+        cfg.neg_risk,
+        "FOK",
     )
     .await
     {
@@ -538,13 +563,21 @@ async fn stage_unwind(
     // last cent on a $2 test.
     let sell_price = (cfg.price * dec!(0.90)).max(dec!(0.01));
     match submit_clob_order(
-        clob_base, live, token_id, ClobSide::Sell, sell_price, shares, cfg.neg_risk, "FOK",
+        clob_base,
+        live,
+        token_id,
+        ClobSide::Sell,
+        sell_price,
+        shares,
+        cfg.neg_risk,
+        "FOK",
     )
     .await
     {
-        Ok(fill) if fill.matched => {
-            StageResult::pass(name, format!("sold the test position back (order {})", fill.order_id))
-        }
+        Ok(fill) if fill.matched => StageResult::pass(
+            name,
+            format!("sold the test position back (order {})", fill.order_id),
+        ),
         Ok(_) => StageResult::fail(
             name,
             "sell FOK did not fill — you still hold the tiny test position; unwind it manually",
@@ -561,7 +594,14 @@ fn report(results: &[StageResult]) -> bool {
         if r.status == StageStatus::Fail {
             all_ok = false;
         }
-        let _ = writeln!(out, "  {}. [{}] {} — {}", i + 1, r.status.glyph(), r.name, r.detail);
+        let _ = writeln!(
+            out,
+            "  {}. [{}] {} — {}",
+            i + 1,
+            r.status.glyph(),
+            r.name,
+            r.detail
+        );
     }
     let _ = writeln!(
         out,
@@ -600,15 +640,20 @@ mod tests {
 
     /// Build an env accessor from a map for the pure gate tests.
     fn env_of(pairs: &[(&str, &str)]) -> impl Fn(&str) -> Option<String> {
-        let map: HashMap<String, String> =
-            pairs.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect();
+        let map: HashMap<String, String> = pairs
+            .iter()
+            .map(|(k, v)| (k.to_string(), v.to_string()))
+            .collect();
         move |key: &str| map.get(key).cloned()
     }
 
     #[test]
     fn gate_refuses_without_the_live_flag() {
         let env = env_of(&[("POLYMARKET_VERIFY_ACK", ACK_PHRASE)]);
-        assert_eq!(parse_verify_config(&env).unwrap_err(), GateError::NotEnabled);
+        assert_eq!(
+            parse_verify_config(&env).unwrap_err(),
+            GateError::NotEnabled
+        );
     }
 
     #[test]
@@ -643,7 +688,10 @@ mod tests {
             ("POLYMARKET_VERIFY_PRICE", "1.5"),
             ("POLYMARKET_VERIFY_DRY", "true"),
         ]);
-        assert!(matches!(parse_verify_config(&env), Err(GateError::BadPrice(_))));
+        assert!(matches!(
+            parse_verify_config(&env),
+            Err(GateError::BadPrice(_))
+        ));
     }
 
     #[test]
@@ -698,7 +746,10 @@ mod tests {
         let binary_again = sign::order_signing_digest(&order, &ExchangeDomain::binary()).unwrap();
         let neg_risk = sign::order_signing_digest(&order, &ExchangeDomain::neg_risk()).unwrap();
         assert_eq!(binary, binary_again, "same inputs -> same digest");
-        assert_ne!(binary, neg_risk, "neg-risk must sign under a different domain");
+        assert_ne!(
+            binary, neg_risk,
+            "neg-risk must sign under a different domain"
+        );
     }
 
     #[test]

@@ -1,12 +1,12 @@
-use crate::exchanges::ExchangeFactory;
-use crate::exchanges::traits::{
-    AccountBalance, Exchange, OrderRequest as ExchangeOrderRequest, OrderSide, OrderStatus,
-    OrderType, QuoteSignal, TimeInForce,
-};
 use crate::config::ExchangeVenueConfig;
 use crate::domain::{
     Balance, BookLevel, ExchangeId, FundingRate, MarketEvent, OrderAck, OrderBookSnapshot,
     OrderLifecycle, OrderRequest, OrderState, Quote, RestingOrderAck, Side, Symbol, TradingFees,
+};
+use crate::exchanges::ExchangeFactory;
+use crate::exchanges::traits::{
+    AccountBalance, Exchange, OrderRequest as ExchangeOrderRequest, OrderSide, OrderStatus,
+    OrderType, QuoteSignal, TimeInForce,
 };
 use crate::venue::Venue;
 use crate::venue_filters::SymbolFilters;
@@ -323,7 +323,8 @@ impl ExchangeVenueAdapter {
             // only because at least one symbol needs REST. An empty/failed parse
             // (error envelope) leaves every pending symbol failing → handled as
             // a full-venue outage.
-            let batch: Option<HashMap<String, crate::exchanges::traits::MarketData>> = if batch_mode {
+            let batch: Option<HashMap<String, crate::exchanges::traits::MarketData>> = if batch_mode
+            {
                 match self.exchange.get_market_data_batch(&[]).await {
                     Ok(map) => Some(map),
                     Err(_) => Some(HashMap::new()),
@@ -379,7 +380,8 @@ impl ExchangeVenueAdapter {
                             // Retire only while the venue as a whole is healthy —
                             // never during a full-venue outage (a transient
                             // partition must not permanently blind a live venue).
-                            if entry.consecutive_fails >= SYMBOL_RETIRE_THRESHOLD && !entry.retired {
+                            if entry.consecutive_fails >= SYMBOL_RETIRE_THRESHOLD && !entry.retired
+                            {
                                 entry.retired = true;
                                 warn!(
                                     exchange = %self.id,
@@ -556,7 +558,11 @@ impl Venue for ExchangeVenueAdapter {
         // long tail; prod orders break out of the loop on the first poll.
         if response.filled_quantity <= Decimal::ZERO && !response.id.is_empty() {
             for _ in 0..15 {
-                match self.exchange.get_order(&exchange_symbol, &response.id).await {
+                match self
+                    .exchange
+                    .get_order(&exchange_symbol, &response.id)
+                    .await
+                {
                     Ok(refreshed) => {
                         let still_pending = matches!(refreshed.status, OrderStatus::New);
                         response = refreshed;
@@ -617,10 +623,7 @@ impl Venue for ExchangeVenueAdapter {
                     "",
                     "venue rejected the order (filter/balance/permission issue — see venue error code above if present)",
                 ),
-                _ => (
-                    "",
-                    "order completed with 0 fill — unexpected status",
-                ),
+                _ => ("", "order completed with 0 fill — unexpected status"),
             };
             return Err(anyhow!(
                 "{prefix}{venue} did not fill {symbol} on {exchange_sym} ({explanation}; status={status:?}, id={id})",
@@ -646,7 +649,11 @@ impl Venue for ExchangeVenueAdapter {
     }
 
     async fn balances(&self) -> Result<Vec<Balance>> {
-        let balances = self.exchange.get_balances().await.map_err(map_exchange_err)?;
+        let balances = self
+            .exchange
+            .get_balances()
+            .await
+            .map_err(map_exchange_err)?;
         Ok(balances.into_iter().map(map_balance).collect())
     }
 

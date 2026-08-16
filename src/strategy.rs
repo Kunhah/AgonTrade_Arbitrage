@@ -488,6 +488,9 @@ mod tests {
             miss_penalty_bps: dec!(6),
             warmup_attempts: 5,
             require_breakeven_edge: true,
+            min_fill_rate: dec!(0.10),
+            skip_penalty_bps: Decimal::ZERO,
+            stats_half_life_secs: 1800,
         };
 
         assert!(
@@ -543,6 +546,9 @@ mod tests {
             miss_penalty_bps: dec!(6),
             warmup_attempts: 5,
             require_breakeven_edge: true,
+            min_fill_rate: dec!(0.10),
+            skip_penalty_bps: Decimal::ZERO,
+            stats_half_life_secs: 1800,
         };
 
         assert!(
@@ -597,6 +603,9 @@ mod tests {
             miss_penalty_bps: dec!(6),
             warmup_attempts: 5,
             require_breakeven_edge: true,
+            min_fill_rate: dec!(0.10),
+            skip_penalty_bps: Decimal::ZERO,
+            stats_half_life_secs: 1800,
         };
 
         assert!(

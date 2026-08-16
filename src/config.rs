@@ -1,6 +1,6 @@
+use crate::domain::{ExchangeId, Side, Symbol, TradingFees};
 use crate::exchanges::factory::ExchangeConfig;
 use crate::exchanges::{ExchangeType, MevProtection, OnChainConfig, OnChainToken, PoolKind};
-use crate::domain::{ExchangeId, Side, Symbol, TradingFees};
 use crate::risk::RiskConfig;
 use crate::scoring::ScoringConfig;
 use anyhow::{Result, anyhow};
@@ -15,22 +15,60 @@ use std::time::Duration;
 /// precision defaults. Used so the maker stablecoin profile can trade more
 /// divergent pairs than just USDC/USDT without each needing a bespoke arm.
 pub fn is_stable_pair(symbol: &str) -> bool {
-    // Known fiat-pegged stablecoins. Both legs must be on this list for the
-    // pair to count as stable/stable (a stable vs. a volatile asset, like
-    // USDC/BTC, is NOT a stable pair and keeps the volatile-side scales).
+    // Known USD-pegged units. Both legs must be recognised for the pair to
+    // count as stable/stable (a stable vs. a volatile asset, like USDC/BTC, is
+    // NOT a stable pair and keeps the volatile-side scales).
+    //
+    // This list gates whether the grid strategy is available for a symbol at
+    // all, so it tracks the discovery catalog rather than the handful of pairs
+    // the engine originally shipped with: an operator who configures a market
+    // the scanner surfaced must get the stablecoin treatment for it. `USD` is
+    // fiat, included because the venues quoting stablecoins against a dollar
+    // balance run the same peg-reversion market.
+    //
+    // Only units that hold 1.00 belong here. Yield-bearing wrappers (sUSDe,
+    // sUSDS, sDAI, USDY) are excluded on purpose: they are designed to drift
+    // upwards, so treating their premium as a depeg to buy back would be
+    // exactly wrong. Non-dollar pegs (EURC and friends) are out for the same
+    // reason.
     const STABLES: &[&str] = &[
-        "USDT", "USDC", "FDUSD", "TUSD", "DAI", "USDP", "USDD", "PYUSD", "USDE", "GUSD", "BUSD",
+        "USD", "USDT", "USDC", "FDUSD", "TUSD", "DAI", "USDP", "USDD", "PYUSD", "USDE", "GUSD",
+        "BUSD", "USD1", "USDS", "RLUSD", "FRAX", "LUSD", "CRVUSD", "GHO", "MIM", "DOLA", "USDG",
+        "USDF", "USDA", "USD0", "AUSD", "USDX", "USDB", "USDL", "USDM", "DEUSD", "USDTB", "USR",
+        "RUSD", "XUSD", "CUSD", "SUSD", "MUSD", "YUSD",
     ];
     // Case-insensitive compare without allocating: this runs on the per-tick
     // hot path (via `leg_untradeable_reason`), so `to_uppercase()`'s heap
     // allocation is wasteful. Tickers are ASCII, so `eq_ignore_ascii_case` is
     // an exact substitute for the old uppercase-then-`contains`.
-    let is_stable = |asset: &str| STABLES.iter().any(|s| asset.eq_ignore_ascii_case(s));
+    let is_stable = |asset: &str| {
+        STABLES.iter().any(|s| asset.eq_ignore_ascii_case(s))
+            || extra_stable_symbols()
+                .iter()
+                .any(|s| asset.eq_ignore_ascii_case(s))
+    };
     let mut parts = symbol.split('/');
     match (parts.next(), parts.next()) {
         (Some(base), Some(quote)) => is_stable(base) && is_stable(quote),
         _ => false,
     }
+}
+
+/// Extra tickers the operator declares stable, for a listing that appears
+/// between releases. Read once: this is on the per-tick path.
+///
+/// A wrong entry here is not free. Anything named is treated as pegged to one
+/// dollar, which changes tick/lot defaults and unlocks the grid strategy.
+fn extra_stable_symbols() -> &'static Vec<String> {
+    static EXTRA: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new();
+    EXTRA.get_or_init(|| {
+        env::var("ARB_EXTRA_STABLE_SYMBOLS")
+            .unwrap_or_default()
+            .split(',')
+            .map(|value| value.trim().to_ascii_uppercase())
+            .filter(|value| !value.is_empty())
+            .collect()
+    })
 }
 
 /// Maximum decimal places the venue accepts in the QUANTITY field for a
@@ -502,7 +540,7 @@ pub fn hold_stop_loss_bps_for(symbol: &str) -> Decimal {
 /// original behaviour: wait for breakeven, else force-exit only when the flat
 /// stop-loss or max-hold-age backstop trips. Each flag is meant to be A/B
 /// tested in isolation; they also compose.
-#[derive(Debug, Clone, Default, PartialEq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct HoldExitConfig {
     /// **Time-decaying exit target.** Instead of waiting for full breakeven (or
     /// riding all the way to the hard stop), slide the acceptable exit price
@@ -531,6 +569,86 @@ pub struct HoldExitConfig {
     /// remainder regardless — laddering a position you're trying to cut would
     /// defeat the backstop.
     pub ladder_tranches: u32,
+    /// **Maker exit for the stablecoin grid.** The grid already *enters*
+    /// passively, one tick in front of a buy wall, but it exits by taking the
+    /// bid once it reaches the target. The source method rests the sell one
+    /// tick before the resistance wall instead, which earns the maker rate on
+    /// both legs - on the fee-free venues the whole strategy depends on, that
+    /// takes a round trip from maker+taker down to maker+maker.
+    ///
+    /// The trade-off is fill certainty: a resting sell only executes if the
+    /// market comes to it, so the position can be held longer. It is bounded
+    /// by [`Self::stablecoin_maker_exit_max_age_secs`], and the stop-loss and
+    /// max-hold backstops still cancel it and take the bid.
+    ///
+    /// Only applies to held stablecoin-grid inventory; volatile and
+    /// failed-sell recovery positions keep taking their exit.
+    pub stablecoin_maker_exit: bool,
+    /// How long a resting maker exit may work before the position gives up on
+    /// being paid the maker rate and takes the bid instead. Counted from when
+    /// the position was opened, not from when the order was posted, so a pair
+    /// that keeps re-posting cannot outlive the budget.
+    pub stablecoin_maker_exit_max_age_secs: u64,
+}
+
+impl Default for HoldExitConfig {
+    fn default() -> Self {
+        Self {
+            decay_to_stop: false,
+            volatility_aware_stop: false,
+            reverse_arb_netting: false,
+            ladder_tranches: 0,
+            stablecoin_maker_exit: false,
+            // Only consulted once the flag above is on. Fifteen minutes is
+            // long enough for a stablecoin support to be revisited and short
+            // enough that capital is not parked waiting on a maker rebate.
+            stablecoin_maker_exit_max_age_secs: 900,
+        }
+    }
+}
+
+
+/// Optional intentional buy-now/sell-later entry strategy for volatile spot
+/// pairs. Immediate arbitrage remains the first priority; this strategy only
+/// considers a delayed entry when no two-leg opportunity clears its gates.
+#[derive(Debug, Clone, PartialEq)]
+pub struct DelayedExitConfig {
+    /// Master switch. Off by default because this introduces directional risk.
+    pub enabled: bool,
+    pub stablecoin_repeg_enabled: bool,
+    pub stablecoin_min_consensus_venues: usize,
+    pub stablecoin_max_consensus_deviation_bps: Decimal,
+    pub stablecoin_grid_levels: usize,
+    pub stablecoin_wall_multiple: Decimal,
+    pub stablecoin_min_wall_notional: Decimal,
+    pub stablecoin_grid_order_ttl_secs: u64,
+    /// Required ask discount to the fresh cross-venue median, in bps.
+    pub min_entry_discount_bps: Decimal,
+    /// Reject larger dislocations as likely stale/bad data or a real crash.
+    pub max_entry_discount_bps: Decimal,
+    /// Consecutive qualifying quote updates required before buying.
+    pub persistence_ticks: u32,
+    /// Reject an entry venue whose own bid/ask spread exceeds this value.
+    pub max_local_spread_bps: Decimal,
+}
+
+impl Default for DelayedExitConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            stablecoin_repeg_enabled: false,
+            stablecoin_min_consensus_venues: 3,
+            stablecoin_max_consensus_deviation_bps: dec!(100),
+            stablecoin_grid_levels: 3,
+            stablecoin_wall_multiple: dec!(3),
+            stablecoin_min_wall_notional: dec!(10000),
+            stablecoin_grid_order_ttl_secs: 300,
+            min_entry_discount_bps: dec!(40),
+            max_entry_discount_bps: dec!(150),
+            persistence_ticks: 3,
+            max_local_spread_bps: dec!(25),
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -612,6 +730,10 @@ pub struct ExecutionConfig {
     /// (time-decaying target, volatility-aware stop, reverse-arb netting,
     /// laddered exits). All off by default — see [`HoldExitConfig`].
     pub hold_exit: HoldExitConfig,
+    /// Intentional mean-reversion entries. Uses the same bounded held-position
+    /// exit loop as missed-hedge inventory, but enters through an explicit
+    /// [`crate::domain::ExecutionPlan::BuyAndHold`] plan.
+    pub delayed_exit: DelayedExitConfig,
     /// When `true`, the executor's pre-trade quote re-check verifies
     /// *both* legs' books are still fresh before placing the buy. If
     /// either side has moved past the slippage cushion, the entire
@@ -746,6 +868,7 @@ impl BotConfig {
                 max_hold_secs: 3600,
                 hold_stop_loss_bps: dec!(50),
                 hold_exit: HoldExitConfig::default(),
+                delayed_exit: DelayedExitConfig::default(),
                 triangles: Vec::new(),
                 edge_sizing_max_multiplier: dec!(3),
                 allow_derivative_instant_arb: false,
@@ -756,6 +879,9 @@ impl BotConfig {
                 miss_penalty_bps: dec!(25),
                 warmup_attempts: 5,
                 require_breakeven_edge: true,
+                min_fill_rate: dec!(0.10),
+                skip_penalty_bps: Decimal::ZERO,
+                stats_half_life_secs: 1800,
             },
             risk: RiskConfig::default(),
             live_mode: false,
@@ -838,6 +964,7 @@ impl BotConfig {
                 max_hold_secs: 3600,
                 hold_stop_loss_bps: dec!(50),
                 hold_exit: HoldExitConfig::default(),
+                delayed_exit: DelayedExitConfig::default(),
                 triangles: Vec::new(),
                 edge_sizing_max_multiplier: dec!(3),
                 allow_derivative_instant_arb: false,
@@ -848,6 +975,9 @@ impl BotConfig {
                 miss_penalty_bps: dec!(25),
                 warmup_attempts: 5,
                 require_breakeven_edge: true,
+                min_fill_rate: dec!(0.10),
+                skip_penalty_bps: Decimal::ZERO,
+                stats_half_life_secs: 1800,
             },
             risk: RiskConfig::default(),
             live_mode: false,
@@ -1020,6 +1150,7 @@ impl BotConfig {
                 max_hold_secs: 3600,
                 hold_stop_loss_bps: dec!(50),
                 hold_exit: HoldExitConfig::default(),
+                delayed_exit: DelayedExitConfig::default(),
                 triangles: Vec::new(),
                 edge_sizing_max_multiplier: dec!(2),
                 allow_derivative_instant_arb: false,
@@ -1032,6 +1163,9 @@ impl BotConfig {
                 // is trusted with more stablecoin executions.
                 warmup_attempts: 50,
                 require_breakeven_edge: true,
+                min_fill_rate: dec!(0.20),
+                skip_penalty_bps: Decimal::ZERO,
+                stats_half_life_secs: 1800,
             },
             risk: RiskConfig::default(),
             live_mode: false,
@@ -1137,6 +1271,7 @@ impl BotConfig {
                 max_hold_secs: 3600,
                 hold_stop_loss_bps: dec!(50),
                 hold_exit: HoldExitConfig::default(),
+                delayed_exit: DelayedExitConfig::default(),
                 triangles: Vec::new(),
                 edge_sizing_max_multiplier: dec!(3),
                 allow_derivative_instant_arb: false,
@@ -1150,6 +1285,9 @@ impl BotConfig {
                 miss_penalty_bps: dec!(20),
                 warmup_attempts: 5,
                 require_breakeven_edge: true,
+                min_fill_rate: dec!(0.10),
+                skip_penalty_bps: Decimal::ZERO,
+                stats_half_life_secs: 1800,
             },
             risk: RiskConfig::default(),
             live_mode: false,
@@ -1245,6 +1383,7 @@ impl BotConfig {
                 max_hold_secs: 3600,
                 hold_stop_loss_bps: dec!(50),
                 hold_exit: HoldExitConfig::default(),
+                delayed_exit: DelayedExitConfig::default(),
                 triangles: Vec::new(),
                 edge_sizing_max_multiplier: dec!(3),
                 allow_derivative_instant_arb: false,
@@ -1255,6 +1394,9 @@ impl BotConfig {
                 miss_penalty_bps: dec!(20),
                 warmup_attempts: 5,
                 require_breakeven_edge: true,
+                min_fill_rate: dec!(0.10),
+                skip_penalty_bps: Decimal::ZERO,
+                stats_half_life_secs: 1800,
             },
             risk: RiskConfig::default(),
             live_mode: false,
@@ -1371,9 +1513,23 @@ impl BotConfig {
                 // MEXC is the maker (resting) leg — 0 maker is the whole reason
                 // the edge can clear. The rest are taker-hedge venues.
                 make_venue("mexc", ExchangeType::MEXC, false, dec!(5), dec!(0), ""),
-                make_venue("binance", ExchangeType::BinanceSpot, false, dec!(10), dec!(10), ""),
+                make_venue(
+                    "binance",
+                    ExchangeType::BinanceSpot,
+                    false,
+                    dec!(10),
+                    dec!(10),
+                    "",
+                ),
                 make_venue("bybit", ExchangeType::Bybit, false, dec!(10), dec!(10), ""),
-                make_venue("kucoin", ExchangeType::KuCoin, true, dec!(10), dec!(10), "-"),
+                make_venue(
+                    "kucoin",
+                    ExchangeType::KuCoin,
+                    true,
+                    dec!(10),
+                    dec!(10),
+                    "-",
+                ),
                 make_venue("okx", ExchangeType::OKX, true, dec!(10), dec!(8), "-"),
             ],
             execution: ExecutionConfig {
@@ -1399,6 +1555,7 @@ impl BotConfig {
                 max_hold_secs: 3600,
                 hold_stop_loss_bps: dec!(50),
                 hold_exit: HoldExitConfig::default(),
+                delayed_exit: DelayedExitConfig::default(),
                 triangles: Vec::new(),
                 edge_sizing_max_multiplier: dec!(2),
                 allow_derivative_instant_arb: false,
@@ -1411,6 +1568,9 @@ impl BotConfig {
                 miss_penalty_bps: dec!(10),
                 warmup_attempts: 5,
                 require_breakeven_edge: true,
+                min_fill_rate: dec!(0.10),
+                skip_penalty_bps: Decimal::ZERO,
+                stats_half_life_secs: 1800,
             },
             risk: RiskConfig::default(),
             live_mode: false,
@@ -1542,7 +1702,9 @@ impl BotConfig {
                     | ExchangeType::PancakeSwap
                     | ExchangeType::SushiSwap
             ) {
-                return Err(anyhow!("on-chain venue {name} can't be recorded via this path"));
+                return Err(anyhow!(
+                    "on-chain venue {name} can't be recorded via this path"
+                ));
             }
             let passphrase = matches!(
                 exchange_type,
@@ -1693,6 +1855,7 @@ impl BotConfig {
                 max_hold_secs: 3600,
                 hold_stop_loss_bps: dec!(50),
                 hold_exit: HoldExitConfig::default(),
+                delayed_exit: DelayedExitConfig::default(),
                 triangles: Vec::new(),
                 edge_sizing_max_multiplier: dec!(3),
                 allow_derivative_instant_arb: false,
@@ -1868,8 +2031,16 @@ impl BotConfig {
         // Tokens in Curve coin-index order. USDC = index 0, USDT = index 1 by
         // default; flip if the target pool orders them the other way.
         let tokens = vec![
-            OnChainToken { symbol: "USDC".to_string(), address: usdc_address, decimals: 6 },
-            OnChainToken { symbol: "USDT".to_string(), address: usdt_address, decimals: 6 },
+            OnChainToken {
+                symbol: "USDC".to_string(),
+                address: usdc_address,
+                decimals: 6,
+            },
+            OnChainToken {
+                symbol: "USDT".to_string(),
+                address: usdt_address,
+                decimals: 6,
+            },
         ];
 
         let onchain = |pool_kind: PoolKind| OnChainConfig {
@@ -1916,8 +2087,8 @@ impl BotConfig {
             shadow_latency_ms: Some(400),
         };
 
-        let cex_venue = |id: &str, exchange_type: ExchangeType, taker: Decimal| {
-            ExchangeVenueConfig {
+        let cex_venue =
+            |id: &str, exchange_type: ExchangeType, taker: Decimal| ExchangeVenueConfig {
                 id: ExchangeId::new(id),
                 exchange: ExchangeConfig {
                     exchange_type,
@@ -1936,8 +2107,7 @@ impl BotConfig {
                 maker_fee_bps: None,
                 poll_every: Duration::from_millis(300),
                 shadow_latency_ms: Some(80),
-            }
-        };
+            };
 
         Ok(Self {
             symbols: vec![SymbolConfig {
@@ -1958,10 +2128,18 @@ impl BotConfig {
                 cex_venue("binance", ExchangeType::BinanceSpot, dec!(7.5)),
                 cex_venue("okx", ExchangeType::OKX, dec!(8)),
                 cex_venue("mexc", ExchangeType::MEXC, dec!(5)),
-                dex_venue("curve", PoolKind::CurveStableSwap { pool_address: curve_pool.clone() }),
+                dex_venue(
+                    "curve",
+                    PoolKind::CurveStableSwap {
+                        pool_address: curve_pool.clone(),
+                    },
+                ),
                 dex_venue(
                     "univ3",
-                    PoolKind::UniswapV3 { quoter_address: univ3_quoter, fee: univ3_fee },
+                    PoolKind::UniswapV3 {
+                        quoter_address: univ3_quoter,
+                        fee: univ3_fee,
+                    },
                 ),
             ],
             execution: ExecutionConfig {
@@ -1982,6 +2160,7 @@ impl BotConfig {
                 max_hold_secs: 3600,
                 hold_stop_loss_bps: dec!(50),
                 hold_exit: HoldExitConfig::default(),
+                delayed_exit: DelayedExitConfig::default(),
                 triangles: Vec::new(),
                 edge_sizing_max_multiplier: dec!(2),
                 allow_derivative_instant_arb: false,
@@ -1992,6 +2171,9 @@ impl BotConfig {
                 miss_penalty_bps: dec!(6),
                 warmup_attempts: 3,
                 require_breakeven_edge: true,
+                min_fill_rate: dec!(0.10),
+                skip_penalty_bps: Decimal::ZERO,
+                stats_half_life_secs: 1800,
             },
             risk: RiskConfig::default(),
             live_mode: false,
@@ -2147,6 +2329,7 @@ impl BotConfig {
                 max_hold_secs: 3600,
                 hold_stop_loss_bps: dec!(50),
                 hold_exit: HoldExitConfig::default(),
+                delayed_exit: DelayedExitConfig::default(),
                 triangles: Vec::new(),
                 edge_sizing_max_multiplier: dec!(2),
                 allow_derivative_instant_arb: false,
@@ -2157,6 +2340,9 @@ impl BotConfig {
                 miss_penalty_bps: dec!(8),
                 warmup_attempts: 3,
                 require_breakeven_edge: true,
+                min_fill_rate: dec!(0.10),
+                skip_penalty_bps: Decimal::ZERO,
+                stats_half_life_secs: 1800,
             },
             risk: RiskConfig::default(),
             live_mode: false,

@@ -20,10 +20,10 @@ use tokio::time::{Instant, MissedTickBehavior, interval};
 use tracing::{info, warn};
 use uuid::Uuid;
 
+use crate::database::PgClient;
+use crate::database::models::{ConversionRecord, StoredAutoSweepSettings, StoredExchangeAccount};
 use crate::exchanges::factory::{ExchangeConfig, ExchangeFactory};
 use crate::exchanges::traits::{Exchange, ExchangeType};
-use crate::database::models::{ConversionRecord, StoredAutoSweepSettings, StoredExchangeAccount};
-use crate::database::PgClient;
 use crate::user_profiles::DecryptedExchangeAccount;
 
 /// Treated as "already stable enough" — never swept and never the source
@@ -102,18 +102,14 @@ fn env_enabled() -> bool {
         .unwrap_or(true)
 }
 
-async fn sweep_due_accounts(
-    pg: &PgClient,
-    last_run: &mut HashMap<Uuid, Instant>,
-) -> Result<()> {
+async fn sweep_due_accounts(pg: &PgClient, last_run: &mut HashMap<Uuid, Instant>) -> Result<()> {
     let enabled = pg
         .list_enabled_auto_sweeps()
         .await
         .context("listing enabled auto-sweeps")?;
 
     let now = Instant::now();
-    let active: std::collections::HashSet<Uuid> =
-        enabled.iter().map(|s| s.account_id).collect();
+    let active: std::collections::HashSet<Uuid> = enabled.iter().map(|s| s.account_id).collect();
     // Drop bookkeeping for accounts that disabled sweep or were deleted, so
     // the map doesn't grow unbounded.
     last_run.retain(|account_id, _| active.contains(account_id));
@@ -372,7 +368,11 @@ impl ConvertStyle {
 /// Mirrors `ExecutionEngine::breakeven_sell_price`: we need
 /// `bid × (1 − fee) ≥ reference × (1 + fee + safety)`, i.e. recoup the buy-
 /// side fee, the sell-side fee, and the safety margin.
-fn breakeven_sell_price(reference: Decimal, taker_fee_bps: Decimal, safety_bps: Decimal) -> Decimal {
+fn breakeven_sell_price(
+    reference: Decimal,
+    taker_fee_bps: Decimal,
+    safety_bps: Decimal,
+) -> Decimal {
     let scale = Decimal::new(10_000, 0);
     let fee = taker_fee_bps / scale;
     let safety = safety_bps / scale;
@@ -490,9 +490,11 @@ pub async fn execute_conversion(
     // Fee/safety-adjusted break-even price, when we have a reference. Used to
     // both gate the convert and to price a maker order.
     let breakeven = match input.reference_price {
-        Some(reference) if reference > Decimal::ZERO => {
-            Some(breakeven_sell_price(reference, input.taker_fee_bps, input.safety_bps))
-        }
+        Some(reference) if reference > Decimal::ZERO => Some(breakeven_sell_price(
+            reference,
+            input.taker_fee_bps,
+            input.safety_bps,
+        )),
         _ => None,
     };
 

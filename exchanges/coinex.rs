@@ -37,7 +37,10 @@ fn coinex_decode_frame(msg: &Message) -> Option<String> {
 fn coinex_check_code(response: &Value) -> ExchangeResult<()> {
     if let Some(code) = response.get("code").and_then(Value::as_i64) {
         if code != 0 {
-            let msg = response.get("message").and_then(Value::as_str).unwrap_or("");
+            let msg = response
+                .get("message")
+                .and_then(Value::as_str)
+                .unwrap_or("");
             return Err(format!("CoinEx error {code}: {msg}").into());
         }
     }
@@ -200,14 +203,12 @@ impl Exchange for CoinExExchange {
             .and_then(|arr| arr.first())
             .ok_or_else(|| format!("CoinEx get_symbol_filters: no market entry for {symbol}"))?;
 
-        let quantity_scale = entry["base_ccy_precision"]
-            .as_u64()
-            .ok_or_else(|| format!("CoinEx get_symbol_filters: missing base_ccy_precision for {symbol}"))?
-            as u32;
-        let price_scale = entry["quote_ccy_precision"]
-            .as_u64()
-            .ok_or_else(|| format!("CoinEx get_symbol_filters: missing quote_ccy_precision for {symbol}"))?
-            as u32;
+        let quantity_scale = entry["base_ccy_precision"].as_u64().ok_or_else(|| {
+            format!("CoinEx get_symbol_filters: missing base_ccy_precision for {symbol}")
+        })? as u32;
+        let price_scale = entry["quote_ccy_precision"].as_u64().ok_or_else(|| {
+            format!("CoinEx get_symbol_filters: missing quote_ccy_precision for {symbol}")
+        })? as u32;
         // `min_amount` is a base-currency floor (string). CoinEx exposes no
         // direct notional filter on this endpoint, so leave it `None` and
         // let the caller fall back to its family-default notional.
@@ -261,7 +262,9 @@ impl Exchange for CoinExExchange {
         let response = self
             .signed_request(reqwest::Method::POST, "/v2/spot/order", Some(&body))
             .await?;
-        let data = response.get("data").ok_or("CoinEx place_order: missing data")?;
+        let data = response
+            .get("data")
+            .ok_or("CoinEx place_order: missing data")?;
         let order_id = data
             .get("order_id")
             .map(|v| {
@@ -308,11 +311,17 @@ impl Exchange for CoinExExchange {
         let response = self
             .signed_request(reqwest::Method::GET, &path, None)
             .await?;
-        let data = response.get("data").ok_or("CoinEx get_order: missing data")?;
+        let data = response
+            .get("data")
+            .ok_or("CoinEx get_order: missing data")?;
         Ok(OrderResponse {
             id: data
                 .get("order_id")
-                .and_then(|v| v.as_i64().map(|n| n.to_string()).or_else(|| v.as_str().map(str::to_string)))
+                .and_then(|v| {
+                    v.as_i64()
+                        .map(|n| n.to_string())
+                        .or_else(|| v.as_str().map(str::to_string))
+                })
                 .unwrap_or_else(|| order_id.to_string()),
             symbol: symbol.to_string(),
             side: match data["side"].as_str() {

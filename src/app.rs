@@ -1,21 +1,25 @@
 use crate::aggregator::Aggregator;
-use crate::exchange_adapter::ExchangeVenueAdapter;
 use crate::config::{BotConfig, BotOwner, SymbolConfig};
 use crate::database::models::{OpportunityRecord, TradeRecord};
 use crate::database::{PgClient, RedisStateClient};
-use crate::domain::{ArbOpportunity, ExchangeId, ExecutionFeedback, ExecutionStatus, MarketEvent, Symbol};
+use crate::domain::{
+    ArbOpportunity, ExchangeId, ExecutionFeedback, ExecutionStatus, MarketEvent, Symbol,
+};
+use crate::exchange_adapter::ExchangeVenueAdapter;
 use crate::exchanges::{ArbExecutorConfig, AtomicArbExecutor};
-use crate::venue::Venue;
-use crate::venue_filters::{SymbolFilters, VenueFilterMap, effective_filters_for};
 use crate::execution::ExecutionEngine;
 use crate::mock::MockExchange;
 use crate::risk::{LiveModeDecision, RiskController, evaluate_live_mode};
 use crate::scoring::OpportunityScorer;
+use crate::venue::Venue;
+use crate::venue_filters::{SymbolFilters, VenueFilterMap, effective_filters_for};
 use anyhow::Result;
 use chrono::Utc;
+use rust_decimal::Decimal;
 use rust_decimal::prelude::ToPrimitive;
+use rust_decimal_macros::dec;
 use serde_json::json;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::{mpsc, watch};
@@ -171,6 +175,38 @@ async fn run_inner(
         engine = engine.with_atomic_arb(Arc::new(atomic));
     }
     let execution = Arc::new(engine);
+    if let (Some(redis), Some(owner)) = (&sinks.redis, &config.owner) {
+        let profile_id = owner.profile_id.to_string();
+        match redis.load_held_positions(&owner.user_id, &profile_id).await {
+            Ok(rows) => {
+                let candidates = rows.into_iter().map(|row| crate::execution::HeldPositionPublic {
+                    symbol: row.symbol,
+                    venue: row.venue,
+                    quantity: row.quantity,
+                    buy_executed_price: row.buy_executed_price,
+                    breakeven_sell_price: row.breakeven_sell_price,
+                    target_exit_price: row.target_exit_price,
+                    strategy: row.strategy,
+                    held_since_ms: row.held_since_ms,
+                    venue_fee_bps: row.venue_fee_bps,
+                    price_scale: row.price_scale,
+                    opportunity_db_id: row.opportunity_db_id,
+                    expected_edge_bps: row.expected_edge_bps,
+                    current_bid: row.current_bid,
+                    unrealized_pnl_quote: row.unrealized_pnl_quote,
+                    resting_exit_order_id: row.resting_exit_order_id,
+                    resting_exit_price: row.resting_exit_price,
+                    resting_exit_quantity: row.resting_exit_quantity,
+                }).collect();
+                let restored = execution.restore_held_positions(candidates).await;
+                if restored > 0 {
+                    warn!(restored, %profile_id,
+                        "restored and balance-reconciled held positions after restart");
+                }
+            }
+            Err(error) => warn!(%error, %profile_id, "failed to load held-position journal"),
+        }
+    }
     let execution_task = tokio::spawn(Arc::clone(&execution).run(opp_rx, feedback_tx));
 
     // Venues trading a derivative market (perp/futures) are excluded from
@@ -197,9 +233,13 @@ async fn run_inner(
     }
     let mut strategy =
         Aggregator::with_effective_filters(config.symbols.clone(), effective_filters)
-            .with_maker_config(config.execution.execution_style, build_maker_fee_map(&exchanges))
+            .with_maker_config(
+                config.execution.execution_style,
+                build_maker_fee_map(&exchanges),
+            )
             .with_maker_improve_ticks(config.execution.maker_improve_ticks)
             .with_edge_sizing_max_multiplier(config.execution.edge_sizing_max_multiplier)
+            .with_delayed_exit_config(config.execution.delayed_exit.clone())
             .with_gas_costs(build_gas_cost_map(&config.exchange_venues))
             .with_derivative_venues(derivative_venues)
             .with_triangles(
@@ -264,12 +304,82 @@ async fn run_inner(
         shutdown_rx.clone(),
     );
 
+    // Proof of life. Everything else the operator can see - trades, near-misses,
+    // opportunities - is downstream of a quote arriving, so when no quotes
+    // arrive the dashboard is empty in exactly the same way as a bot that
+    // crashed at startup or a market that never moved. This says which, naming
+    // the venues that are actually feeding it.
+    let mut heartbeat = interval(HEARTBEAT_INTERVAL);
+    heartbeat.set_missed_tick_behavior(MissedTickBehavior::Delay);
+    heartbeat.tick().await;
+    let mut quotes_since_heartbeat: HashMap<ExchangeId, u64> = HashMap::new();
+    let mut peg_window: HashMap<(Symbol, ExchangeId), PegWindow> = HashMap::new();
+    let mut symbols_since_heartbeat: HashSet<Symbol> = HashSet::new();
+
     loop {
         tokio::select! {
+            _ = heartbeat.tick() => {
+                let summary = if quotes_since_heartbeat.is_empty() {
+                    "no quotes received from any venue - the bot is running but its \
+                     market feed is silent; nothing downstream can happen"
+                        .to_string()
+                } else {
+                    let mut seen: Vec<String> = quotes_since_heartbeat
+                        .iter()
+                        .map(|(venue, count)| format!("{venue}={count}"))
+                        .collect();
+                    seen.sort();
+                    format!("alive: quotes received in the last minute ({})", seen.join(", "))
+                };
+                if let (Some(redis), Some(owner)) = (&sinks.redis, &config.owner) {
+                    let profile_id = owner.profile_id.to_string();
+                    let _ = redis
+                        .record_log(
+                            &owner.user_id,
+                            Some(&profile_id),
+                            if quotes_since_heartbeat.is_empty() { "warn" } else { "info" },
+                            &summary,
+                        )
+                        .await;
+                    // How far off peg each stablecoin market actually went this
+                    // minute. Without it there is no way to tell a pair that
+                    // never dipped from one that dipped and was rejected, and
+                    // no way to judge whether the configured entry bar is
+                    // reachable on this market at all.
+                    for line in peg_report_lines(&peg_window) {
+                        let _ = redis
+                            .record_log(&owner.user_id, Some(&profile_id), "info", &line)
+                            .await;
+                    }
+                    // A configured market whose feed is silent looks exactly
+                    // like one that was quoted and rejected: both are an empty
+                    // near-miss list. Only this line separates them.
+                    if let Some(line) =
+                        silent_market_line(&config.symbols, &symbols_since_heartbeat)
+                    {
+                        let _ = redis
+                            .record_log(&owner.user_id, Some(&profile_id), "warn", &line)
+                            .await;
+                    }
+                }
+                quotes_since_heartbeat.clear();
+                peg_window.clear();
+                symbols_since_heartbeat.clear();
+            }
             maybe_event = market_rx.recv() => {
                 let Some(event) = maybe_event else {
                     break;
                 };
+                *quotes_since_heartbeat
+                    .entry(event.quote.exchange.clone())
+                    .or_default() += 1;
+                symbols_since_heartbeat.insert(event.quote.symbol.clone());
+                if crate::config::is_stable_pair(&event.quote.symbol.0) {
+                    peg_window
+                        .entry((event.quote.symbol.clone(), event.quote.exchange.clone()))
+                        .or_default()
+                        .observe(event.quote.best_bid, event.quote.best_ask);
+                }
                 // Event-driven held-position resell: poke the resell loop on
                 // every quote so a favourable bid is acted on the instant it
                 // appears (no-op unless something is actually held).
@@ -345,10 +455,210 @@ fn log_live_mode_decision(decision: &LiveModeDecision) {
             );
         }
         LiveModeDecision::Blocked(reason) => {
-            warn!(reason, "live-mode: BLOCKED \u{2014} no orders will be placed");
+            warn!(
+                reason,
+                "live-mode: BLOCKED \u{2014} no orders will be placed"
+            );
         }
     }
 }
+
+/// Render one line per stablecoin market observed this window, deepest dip
+/// first - the deepest dip is the one that decides whether the grid can trade,
+/// so it should be the first thing read. Empty when no stablecoin market was
+/// seen, which keeps the log quiet for volatile-only bots.
+fn peg_report_lines(peg_window: &HashMap<(Symbol, ExchangeId), PegWindow>) -> Vec<String> {
+    let mut rows: Vec<(&Symbol, &ExchangeId, &PegWindow)> = peg_window
+        .iter()
+        .map(|((symbol, venue), window)| (symbol, venue, window))
+        .collect();
+    rows.sort_by(|left, right| {
+        right
+            .2
+            .deepest_dip_bps
+            .cmp(&left.2.deepest_dip_bps)
+            .then_with(|| left.0.0.cmp(&right.0.0))
+    });
+    // The activity log is a capped list, so an unbounded report would evict the
+    // errors and warnings an operator actually needs within a few minutes. The
+    // rows are already deepest-dip first, so truncating keeps the markets that
+    // decide whether the grid can trade and drops the ones sitting on par.
+    let dropped = rows.len().saturating_sub(PEG_REPORT_MAX_LINES);
+    let mut lines: Vec<String> = rows
+        .iter()
+        .take(PEG_REPORT_MAX_LINES)
+        .map(|(symbol, venue, window)| {
+            let verdict = if window.is_parked() {
+                let closest = window
+                    .closest_to_par_bps
+                    .unwrap_or_default()
+                    .round_dp(2);
+                format!(
+                    " - PARKED, not oscillating: closest approach to par all window was \
+                     {closest} bps, so this is the market's price, not a dip. A grid entering \
+                     here buys and holds rather than round-trips"
+                )
+            } else {
+                String::new()
+            };
+            format!(
+                "peg {symbol} on {venue}: now {:+.2} bps from par, deepest dip {:.2} bps \
+                 below par, best bid {:.2} bps above par (last minute){verdict}",
+                window.last_mid_bps.round_dp(2),
+                window.deepest_dip_bps.max(Decimal::ZERO).round_dp(2),
+                window.highest_premium_bps.max(Decimal::ZERO).round_dp(2),
+            )
+        })
+        .collect();
+    if dropped > 0 {
+        lines.push(format!(
+            "peg: {dropped} further stablecoin market(s) held closer to par than the ones above"
+        ));
+    }
+    lines
+}
+
+/// The one line that separates "this market was quoted and rejected" from "this
+/// market was never quoted at all".
+///
+/// Every row an operator can see - trades, near-misses, peg lines - is emitted
+/// downstream of an arriving quote for that symbol. A configured market whose
+/// feed is silent therefore produces nothing anywhere, which is indistinguishable
+/// in the dashboard from a market that is being evaluated and simply never
+/// qualifies. Returns `None` when every configured market was quoted, and folds
+/// all silent markets into a single line so the capped log is not flooded by a
+/// bot configured for many pairs.
+fn silent_market_line(configured: &[SymbolConfig], seen: &HashSet<Symbol>) -> Option<String> {
+    let mut silent: Vec<&str> = configured
+        .iter()
+        .map(|cfg| cfg.symbol.0.as_str())
+        .filter(|symbol| !seen.contains(&Symbol::new(*symbol)))
+        .collect();
+    silent.sort_unstable();
+    silent.dedup();
+    if silent.is_empty() {
+        return None;
+    }
+    let shown = silent
+        .iter()
+        .take(SILENT_MARKETS_NAMED)
+        .copied()
+        .collect::<Vec<_>>()
+        .join(", ");
+    let remainder = silent.len().saturating_sub(SILENT_MARKETS_NAMED);
+    let tail = if remainder > 0 {
+        format!(" (+{remainder} more)")
+    } else {
+        String::new()
+    };
+    Some(format!(
+        "no quotes at all for {shown}{tail} in the last minute - these markets produce no trades \
+         and no near-misses because nothing is arriving to evaluate; check the pair is listed on \
+         the selected venue and spelled the way that venue spells it"
+    ))
+}
+
+/// One heartbeat window's peg observations for a single stablecoin market.
+///
+/// The grid only ever buys *below* par, so the number that decides whether it
+/// can trade at all is how far under 1.0000 the ask actually got - not the
+/// average, and not where it sits at the moment the window closes. A dip that
+/// lasted two seconds is a tradeable dip; reporting only the closing price
+/// hides it completely. So keep the extreme, and report the latest alongside it
+/// for context.
+#[derive(Debug, Clone, Copy)]
+struct PegWindow {
+    /// Signed deviation of the current mid from the peg, in bps. Negative is
+    /// below par.
+    last_mid_bps: Decimal,
+    /// Deepest the ask got below par during the window, in bps. This is the
+    /// number to compare against the bot's entry bar; it is 0 when the ask
+    /// never traded under 1.0000.
+    deepest_dip_bps: Decimal,
+    /// Highest the bid got above par, in bps - the exit side of the same
+    /// round trip, and what says whether a filled grid level could unwind.
+    highest_premium_bps: Decimal,
+    /// Closest the mid ever got *back* to par during the window, in bps of
+    /// absolute distance. `None` until the first sample.
+    ///
+    /// This is what separates a depeg from a repricing, and the distinction
+    /// decides whether the market is tradeable at all. A market that dipped 40
+    /// bps and came back to 2 bps oscillated, and the grid can round-trip it. A
+    /// market whose closest approach all window was 39 bps is simply *priced*
+    /// at a 40 bps discount - buying it is not buying a dip, it is acquiring a
+    /// depreciated asset that no one is obliged to redeem at par.
+    closest_to_par_bps: Option<Decimal>,
+}
+
+/// How far below par a market must get before "did it come back?" is a question
+/// worth asking. Below this, ordinary tick noise around the peg would be
+/// reported as a failure to retrace.
+const PARKED_MIN_DIP_BPS: Decimal = dec!(5);
+
+impl PegWindow {
+    fn observe(&mut self, bid: Decimal, ask: Decimal) {
+        if bid > Decimal::ZERO && ask > Decimal::ZERO {
+            self.last_mid_bps = ((bid + ask) / dec!(2) - Decimal::ONE) * dec!(10_000);
+            let distance = self.last_mid_bps.abs();
+            self.closest_to_par_bps = Some(match self.closest_to_par_bps {
+                Some(previous) => previous.min(distance),
+                None => distance,
+            });
+        }
+        if ask > Decimal::ZERO {
+            self.deepest_dip_bps = self
+                .deepest_dip_bps
+                .max((Decimal::ONE - ask) * dec!(10_000));
+        }
+        if bid > Decimal::ZERO {
+            self.highest_premium_bps = self
+                .highest_premium_bps
+                .max((bid - Decimal::ONE) * dec!(10_000));
+        }
+    }
+
+    /// True when the market held its discount instead of retracing - priced
+    /// there rather than dipping there.
+    ///
+    /// A grid entering one of these does not round-trip: it buys a discount
+    /// that never closes and holds the position indefinitely. Reported as a
+    /// distinct condition because the raw dip number looks *identical* to a
+    /// genuine 40 bps depeg, and is the more attractive-looking of the two.
+    fn is_parked(&self) -> bool {
+        let Some(closest) = self.closest_to_par_bps else {
+            return false;
+        };
+        if self.deepest_dip_bps < PARKED_MIN_DIP_BPS {
+            return false;
+        }
+        // Never retraced even half of its own dip.
+        closest * dec!(2) >= self.deepest_dip_bps
+    }
+}
+
+impl Default for PegWindow {
+    fn default() -> Self {
+        Self {
+            last_mid_bps: Decimal::ZERO,
+            deepest_dip_bps: Decimal::ZERO,
+            highest_premium_bps: Decimal::ZERO,
+            closest_to_par_bps: None,
+        }
+    }
+}
+
+/// How often a running bot records proof of life and the per-venue quote counts
+/// behind it. One row per minute per bot is cheap next to the near-miss stream,
+/// and it is the only thing that distinguishes "running, market never
+/// qualified" from "running, receiving nothing" from "never started".
+const HEARTBEAT_INTERVAL: Duration = Duration::from_secs(60);
+
+/// Most peg lines one heartbeat may write. Bounded because the activity log is
+/// a capped list shared with errors and warnings.
+const PEG_REPORT_MAX_LINES: usize = 6;
+
+/// Most silent markets named individually before the rest become a count.
+const SILENT_MARKETS_NAMED: usize = 6;
 
 /// How often the bot rechecks each exchange's balances against its prior
 /// snapshot. Long enough that we don't hammer exchange rate limits, short
@@ -452,7 +762,10 @@ fn load_atomic_arb_executor() -> Option<AtomicArbExecutor> {
     let config: ArbExecutorConfig = match serde_json::from_str(&raw) {
         Ok(config) => config,
         Err(error) => {
-            error!(?error, "ARB_ATOMIC_EXECUTOR is set but not valid JSON; atomic on-chain path disabled");
+            error!(
+                ?error,
+                "ARB_ATOMIC_EXECUTOR is set but not valid JSON; atomic on-chain path disabled"
+            );
             return None;
         }
     };
@@ -462,7 +775,10 @@ fn load_atomic_arb_executor() -> Option<AtomicArbExecutor> {
             Some(executor)
         }
         Err(error) => {
-            error!(?error, "ARB_ATOMIC_EXECUTOR failed to initialize; atomic on-chain path disabled");
+            error!(
+                ?error,
+                "ARB_ATOMIC_EXECUTOR failed to initialize; atomic on-chain path disabled"
+            );
             None
         }
     }
@@ -513,34 +829,58 @@ fn spawn_held_positions_publisher(
     tokio::spawn(async move {
         let mut ticker = interval(std::time::Duration::from_secs(2));
         ticker.set_missed_tick_behavior(MissedTickBehavior::Skip);
-        ticker.tick().await;
         loop {
             tokio::select! {
                 _ = ticker.tick() => {
                     let Some(owner) = owner.as_ref() else { continue };
                     let Some(redis) = sinks.redis.as_ref() else { continue };
-                    let snapshot = execution.held_positions_snapshot();
-                    let entries: Vec<_> = snapshot
-                        .into_iter()
-                        .map(|pos| crate::database::HeldPositionEntry {
-                            symbol: pos.symbol,
-                            venue: pos.venue,
-                            quantity: pos.quantity,
-                            buy_executed_price: pos.buy_executed_price,
-                            breakeven_sell_price: pos.breakeven_sell_price,
-                            current_bid: pos.current_bid,
-                            unrealized_pnl_quote: pos.unrealized_pnl_quote,
-                            profile_id: Some(owner.profile_id.to_string()),
-                        })
-                        .collect();
-                    let _ = redis
-                        .record_held_positions(&owner.user_id, entries)
-                        .await;
+                    publish_held_positions(&execution, redis, owner).await;
+                }
+                _ = execution.wait_held_journal_change() => {
+                    let Some(owner) = owner.as_ref() else { continue };
+                    let Some(redis) = sinks.redis.as_ref() else { continue };
+                    publish_held_positions(&execution, redis, owner).await;
                 }
                 _ = shutdown_rx.changed() => break,
             }
         }
     })
+}
+
+async fn publish_held_positions(
+    execution: &crate::execution::ExecutionEngine,
+    redis: &RedisStateClient,
+    owner: &BotOwner,
+) {
+    let entries = execution.held_positions_snapshot().into_iter().map(|pos| {
+        crate::database::HeldPositionEntry {
+            symbol: pos.symbol,
+            venue: pos.venue,
+            quantity: pos.quantity,
+            buy_executed_price: pos.buy_executed_price,
+            breakeven_sell_price: pos.breakeven_sell_price,
+            current_bid: pos.current_bid,
+            unrealized_pnl_quote: pos.unrealized_pnl_quote,
+            profile_id: Some(owner.profile_id.to_string()),
+            target_exit_price: pos.target_exit_price,
+            strategy: pos.strategy,
+            held_since_ms: pos.held_since_ms,
+            venue_fee_bps: pos.venue_fee_bps,
+            price_scale: pos.price_scale,
+            opportunity_db_id: pos.opportunity_db_id,
+            expected_edge_bps: pos.expected_edge_bps,
+            resting_exit_order_id: pos.resting_exit_order_id,
+            resting_exit_price: pos.resting_exit_price,
+            resting_exit_quantity: pos.resting_exit_quantity,
+        }
+    }).collect();
+    if let Err(error) = redis.record_held_positions(
+        &owner.user_id,
+        &owner.profile_id.to_string(),
+        entries,
+    ).await {
+        warn!(%error, profile_id = %owner.profile_id, "failed to persist held-position journal");
+    }
 }
 
 /// Query every (venue, symbol) pair for its live trading filters, then
@@ -582,7 +922,10 @@ async fn fetch_effective_symbol_filters(
             }
             Ok((_, _, None)) => {}
             Err(error) => {
-                warn!(?error, "filter-fetch task panicked; falling back to defaults");
+                warn!(
+                    ?error,
+                    "filter-fetch task panicked; falling back to defaults"
+                );
             }
         }
     }
@@ -683,10 +1026,7 @@ fn build_maker_fee_map(exchanges: &[Arc<dyn Venue>]) -> HashMap<ExchangeId, i64>
         .collect()
 }
 
-fn spawn_market_data_tasks(
-    exchanges: &[Arc<dyn Venue>],
-    market_tx: &mpsc::Sender<MarketEvent>,
-) {
+fn spawn_market_data_tasks(exchanges: &[Arc<dyn Venue>], market_tx: &mpsc::Sender<MarketEvent>) {
     for exchange in exchanges {
         let tx = market_tx.clone();
         let adapter = exchange.clone();
@@ -733,29 +1073,25 @@ async fn handle_market_event(
         let _ = redis.record_quote(&owner.user_id, &event.quote).await;
     }
 
-    let mut opportunity = match strategy.on_market_event(
-        event,
-        fee_map,
-        scorer.stats(),
-        &config.scoring,
-    ) {
-        Some(opportunity) => opportunity,
-        None => {
-            // No trade this tick. If the engine captured a (throttled)
-            // near-miss, push it to the dashboard so the operator can debug
-            // why the pair isn't trading — especially useful for thin
-            // stablecoin spreads that rarely clear the edge bar.
-            if let Some(miss) = strategy.take_near_miss() {
-                if let (Some(redis), Some(owner)) = (&sinks.redis, owner) {
-                    let profile_id = owner.profile_id.to_string();
-                    let _ = redis
-                        .record_near_miss(&owner.user_id, Some(&profile_id), &miss)
-                        .await;
+    let mut opportunity =
+        match strategy.on_market_event(event, fee_map, scorer.stats(), &config.scoring) {
+            Some(opportunity) => opportunity,
+            None => {
+                // No trade this tick. If the engine captured a (throttled)
+                // near-miss, push it to the dashboard so the operator can debug
+                // why the pair isn't trading — especially useful for thin
+                // stablecoin spreads that rarely clear the edge bar.
+                if let Some(miss) = strategy.take_near_miss() {
+                    if let (Some(redis), Some(owner)) = (&sinks.redis, owner) {
+                        let profile_id = owner.profile_id.to_string();
+                        let _ = redis
+                            .record_near_miss(&owner.user_id, Some(&profile_id), &miss)
+                            .await;
+                    }
                 }
+                return None;
             }
-            return None;
-        }
-    };
+        };
 
     if let (Some(redis), Some(owner)) = (&sinks.redis, owner) {
         let profile_id = owner.profile_id.to_string();
@@ -905,5 +1241,189 @@ fn dispatch_opportunity(
         Ok(()) => Ok(()),
         Err(tokio::sync::mpsc::error::TrySendError::Full(_)) => Ok(()),
         Err(error @ tokio::sync::mpsc::error::TrySendError::Closed(_)) => Err(error),
+    }
+}
+
+#[cfg(test)]
+mod peg_monitor_tests {
+    use super::*;
+
+    fn window(samples: &[(&str, &str)]) -> PegWindow {
+        let mut window = PegWindow::default();
+        for (bid, ask) in samples {
+            window.observe(bid.parse().unwrap(), ask.parse().unwrap());
+        }
+        window
+    }
+
+    /// A dip that lasted one tick is still a tradeable dip. Reporting only the
+    /// closing price would hide exactly the event the grid exists to catch.
+    #[test]
+    fn the_window_keeps_the_extreme_not_the_last_sample() {
+        let window = window(&[
+            ("1.0000", "1.0001"),
+            ("0.9975", "0.9976"), // the dip: 24 bps below par
+            ("1.0000", "1.0001"),
+        ]);
+        assert_eq!(window.deepest_dip_bps.round_dp(2), dec!(24));
+        // Latest is back at par, which is why the extreme has to be kept.
+        assert_eq!(window.last_mid_bps.round_dp(2), dec!(0.5));
+    }
+
+    /// A market that never traded under par must report a zero dip, not a
+    /// negative one - "it never dipped" is the answer, and a negative number
+    /// here would read as a dip of the wrong sign.
+    #[test]
+    fn a_market_above_par_reports_no_dip_and_a_premium() {
+        let window = window(&[("1.0008", "1.0009")]);
+        assert_eq!(window.deepest_dip_bps, Decimal::ZERO);
+        assert_eq!(window.highest_premium_bps.round_dp(2), dec!(8));
+        assert!(window.last_mid_bps > Decimal::ZERO);
+    }
+
+    /// Deepest dip first: it is the number that decides whether the grid can
+    /// trade, so it leads the report.
+    #[test]
+    fn the_report_leads_with_the_deepest_dip() {
+        let mut windows = HashMap::new();
+        windows.insert(
+            (Symbol::new("SHALLOW/USDT"), ExchangeId::new("mexc")),
+            window(&[("0.9998", "0.9999")]),
+        );
+        windows.insert(
+            (Symbol::new("DEEP/USDT"), ExchangeId::new("mexc")),
+            window(&[("0.9950", "0.9951")]),
+        );
+        let lines = peg_report_lines(&windows);
+        assert_eq!(lines.len(), 2);
+        assert!(lines[0].contains("DEEP/USDT"), "got: {}", lines[0]);
+        assert!(lines[1].contains("SHALLOW/USDT"));
+    }
+
+    /// Volatile-only bots must not have their log filled with peg lines.
+    #[test]
+    fn no_stablecoin_markets_means_no_peg_lines() {
+        assert!(peg_report_lines(&HashMap::new()).is_empty());
+    }
+
+    /// The activity log is capped, so a bot watching many markets must not
+    /// evict its own errors with peg lines every minute. The markets that
+    /// survive truncation are the ones that dipped furthest.
+    #[test]
+    fn a_wide_bot_does_not_flood_the_capped_log() {
+        let mut windows = HashMap::new();
+        for index in 0..12 {
+            windows.insert(
+                (
+                    Symbol::new(format!("S{index:02}/USDT")),
+                    ExchangeId::new("mexc"),
+                ),
+                // Higher index dips deeper, so S11 must survive and S00 must not.
+                window(&[("0.9999", &format!("0.99{:02}", 99 - index))]),
+            );
+        }
+        let lines = peg_report_lines(&windows);
+        assert_eq!(lines.len(), PEG_REPORT_MAX_LINES + 1);
+        assert!(lines[0].contains("S11/USDT"), "got: {}", lines[0]);
+        assert!(
+            lines.last().unwrap().contains("6 further stablecoin market"),
+            "got: {}",
+            lines.last().unwrap()
+        );
+        assert!(!lines.iter().any(|line| line.contains("S00/USDT")));
+    }
+
+    /// The USDF/USDT case: MEXC held 0.9960/0.9961 for a full day at a one-tick
+    /// spread. The dip number alone (40 bps) is indistinguishable from a genuine
+    /// depeg and is the more attractive-looking of the two, so the report has to
+    /// say which it is - a grid entering here buys and never round-trips.
+    #[test]
+    fn a_market_priced_at_a_discount_is_not_reported_as_a_dip() {
+        let parked = window(&[
+            ("0.9960", "0.9961"),
+            ("0.9960", "0.9961"),
+            ("0.9961", "0.9961"),
+        ]);
+        assert!(parked.is_parked());
+        let mut windows = HashMap::new();
+        windows.insert(
+            (Symbol::new("USDF/USDT"), ExchangeId::new("mexc")),
+            parked,
+        );
+        let line = &peg_report_lines(&windows)[0];
+        assert!(line.contains("PARKED"), "got: {line}");
+        assert!(line.contains("buys and holds"), "got: {line}");
+    }
+
+    /// The opposite case must stay clean: a market that dipped and came back is
+    /// exactly what the strategy wants, and must not carry the warning.
+    #[test]
+    fn a_market_that_dipped_and_recovered_is_not_called_parked() {
+        let oscillating = window(&[
+            ("1.0000", "1.0001"),
+            ("0.9960", "0.9961"), // 40 bps down
+            ("0.9999", "1.0000"), // and back
+        ]);
+        assert!(!oscillating.is_parked());
+        let mut windows = HashMap::new();
+        windows.insert(
+            (Symbol::new("TUSD/USDT"), ExchangeId::new("mexc")),
+            oscillating,
+        );
+        assert!(!peg_report_lines(&windows)[0].contains("PARKED"));
+    }
+
+    /// Ordinary tick noise around a healthy peg must not be reported as a
+    /// failure to retrace - a market sitting on par has nothing to retrace.
+    #[test]
+    fn a_market_sitting_on_par_is_not_called_parked() {
+        assert!(!window(&[("0.9999", "1.0000"), ("1.0000", "1.0001")]).is_parked());
+    }
+
+    fn configured(symbols: &[&str]) -> Vec<SymbolConfig> {
+        symbols
+            .iter()
+            .map(|symbol| SymbolConfig {
+                symbol: Symbol::new(*symbol),
+                min_edge_bps: dec!(12),
+                max_quote_age: Duration::from_millis(400),
+                price_scale: 4,
+                trade_size: dec!(1),
+                trade_notional_usd: Some(dec!(50)),
+                quantity_scale: 2,
+                slippage_tolerance_bps: dec!(5),
+            })
+            .collect()
+    }
+
+    /// The case the near-miss panel cannot express: a market that was never
+    /// quoted looks identical to one that was quoted and rejected, because both
+    /// are an empty list.
+    #[test]
+    fn a_market_that_never_quoted_is_named_rather_than_left_silent() {
+        let seen = HashSet::from([Symbol::new("USDF/USDT")]);
+        let line = silent_market_line(&configured(&["USDF/USDT", "USDM/USDT"]), &seen)
+            .expect("a configured market received nothing and must be reported");
+        assert!(line.contains("USDM/USDT"), "got: {line}");
+        assert!(!line.contains("USDF/USDT"), "quoted market named: {line}");
+    }
+
+    /// A fully-fed bot stays quiet - this line is a warning, so it must not
+    /// fire when there is nothing wrong.
+    #[test]
+    fn every_market_quoting_reports_nothing() {
+        let seen = HashSet::from([Symbol::new("USDF/USDT")]);
+        assert!(silent_market_line(&configured(&["USDF/USDT"]), &seen).is_none());
+    }
+
+    /// One line per minute regardless of how many markets are silent, so a
+    /// badly-configured wide bot cannot evict the rest of its own log.
+    #[test]
+    fn many_silent_markets_still_cost_one_line() {
+        let symbols: Vec<String> = (0..20).map(|index| format!("S{index:02}/USDT")).collect();
+        let refs: Vec<&str> = symbols.iter().map(String::as_str).collect();
+        let line = silent_market_line(&configured(&refs), &HashSet::new())
+            .expect("all markets silent must be reported");
+        assert!(line.contains("+14 more"), "got: {line}");
     }
 }

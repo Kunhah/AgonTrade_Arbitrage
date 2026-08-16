@@ -1,4 +1,6 @@
-use crate::exchanges::http_client::{build_low_latency_client, fmt_decimal_wire, parse_level_pairs};
+use crate::exchanges::http_client::{
+    build_low_latency_client, fmt_decimal_wire, parse_level_pairs,
+};
 use crate::exchanges::traits::*;
 use crate::exchanges::websocket_manager::{
     ParsedQuote, WsKeepAlive, connect_with_retry, start_combined_json_quotes,
@@ -141,7 +143,10 @@ impl OkxExchange {
         // here propagate to the caller, who falls back to REST.
         if guard.is_none() {
             let (socket, _response) = connect_async(self.ws_private_url()).await?;
-            *guard = Some(OkxWsState { socket, logged_in: false });
+            *guard = Some(OkxWsState {
+                socket,
+                logged_in: false,
+            });
         }
         let state = guard.as_mut().ok_or("missing OKX private websocket")?;
 
@@ -211,7 +216,11 @@ impl OkxExchange {
             }]
         });
 
-        if let Err(error) = state.socket.send(Message::Text(payload.to_string().into())).await {
+        if let Err(error) = state
+            .socket
+            .send(Message::Text(payload.to_string().into()))
+            .await
+        {
             *guard = None;
             return Err(error.into());
         }
@@ -587,8 +596,11 @@ impl Exchange for OkxExchange {
         // so a stalled session can't sink the entire place_order.
         let is_fast_limit = matches!(order.order_type, OrderType::Limit) && order.price.is_some();
         if is_fast_limit {
-            if let Ok(Ok(response)) =
-                timeout(WS_ORDER_PLACE_TIMEOUT, self.websocket_order_place(order.clone())).await
+            if let Ok(Ok(response)) = timeout(
+                WS_ORDER_PLACE_TIMEOUT,
+                self.websocket_order_place(order.clone()),
+            )
+            .await
             {
                 return Ok(response);
             }
@@ -601,7 +613,8 @@ impl Exchange for OkxExchange {
             "instId": symbol,
             "ordId": order_id,
         });
-        self.signed_post("/api/v5/trade/cancel-order", &body).await?;
+        self.signed_post("/api/v5/trade/cancel-order", &body)
+            .await?;
         Ok(())
     }
     async fn get_order(&self, symbol: &str, order_id: &str) -> ExchangeResult<OrderResponse> {

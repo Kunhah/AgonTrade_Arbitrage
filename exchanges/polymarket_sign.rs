@@ -89,14 +89,22 @@ pub struct ExchangeDomain {
 
 impl ExchangeDomain {
     pub fn binary() -> Self {
-        Self { verifying_contract: EXCHANGE_ADDRESS }
+        Self {
+            verifying_contract: EXCHANGE_ADDRESS,
+        }
     }
     /// VERIFY against py-clob-client's neg-risk contract config before live use.
     pub fn neg_risk() -> Self {
-        Self { verifying_contract: NEG_RISK_EXCHANGE_ADDRESS }
+        Self {
+            verifying_contract: NEG_RISK_EXCHANGE_ADDRESS,
+        }
     }
     pub fn for_market(neg_risk: bool) -> Self {
-        if neg_risk { Self::neg_risk() } else { Self::binary() }
+        if neg_risk {
+            Self::neg_risk()
+        } else {
+            Self::binary()
+        }
     }
 }
 
@@ -231,7 +239,10 @@ fn order_struct_hash(order: &ClobOrder) -> ExchangeResult<[u8; 32]> {
 }
 
 /// The EIP-712 signing digest: `keccak256(0x1901 || domainSeparator || structHash)`.
-pub fn order_signing_digest(order: &ClobOrder, domain: &ExchangeDomain) -> ExchangeResult<[u8; 32]> {
+pub fn order_signing_digest(
+    order: &ClobOrder,
+    domain: &ExchangeDomain,
+) -> ExchangeResult<[u8; 32]> {
     let domain_sep = exchange_domain_separator(domain)?;
     let struct_hash = order_struct_hash(order)?;
     let mut buf = Vec::with_capacity(66);
@@ -256,7 +267,11 @@ fn sign_digest(digest: &[u8; 32], key: &SecretKey) -> ExchangeResult<[u8; 65]> {
 }
 
 /// Sign an order and return the `0x…` hex signature to attach to the CLOB body.
-pub fn sign_order(order: &ClobOrder, domain: &ExchangeDomain, key: &SecretKey) -> ExchangeResult<String> {
+pub fn sign_order(
+    order: &ClobOrder,
+    domain: &ExchangeDomain,
+    key: &SecretKey,
+) -> ExchangeResult<String> {
     let digest = order_signing_digest(order, domain)?;
     let sig = sign_digest(&digest, key)?;
     Ok(format!("0x{}", hex::encode(sig)))
@@ -631,10 +646,9 @@ mod tests {
     #[test]
     fn signing_is_deterministic_and_65_bytes() {
         // Fixed key (test vector only — never a real funded key).
-        let key = parse_private_key(
-            "0x1111111111111111111111111111111111111111111111111111111111111111",
-        )
-        .unwrap();
+        let key =
+            parse_private_key("0x1111111111111111111111111111111111111111111111111111111111111111")
+                .unwrap();
         let addr = address_from_key(&key);
         let order = ClobOrder {
             salt: 42,
@@ -653,7 +667,10 @@ mod tests {
         let domain = ExchangeDomain::binary();
         let sig1 = sign_order(&order, &domain, &key).unwrap();
         let sig2 = sign_order(&order, &domain, &key).unwrap();
-        assert_eq!(sig1, sig2, "ECDSA over a fixed digest is deterministic (RFC6979)");
+        assert_eq!(
+            sig1, sig2,
+            "ECDSA over a fixed digest is deterministic (RFC6979)"
+        );
         // 0x + 130 hex chars = 65 bytes.
         assert_eq!(sig1.len(), 132);
         let v = &sig1[sig1.len() - 2..];
@@ -676,14 +693,13 @@ mod tests {
 
     #[test]
     fn poly1271_wrapping_has_the_erc7739_layout_and_is_deterministic() {
-        let key = parse_private_key(
-            "0x3333333333333333333333333333333333333333333333333333333333333333",
-        )
-        .unwrap();
+        let key =
+            parse_private_key("0x3333333333333333333333333333333333333333333333333333333333333333")
+                .unwrap();
         let deposit = parse_address("0x000000000000000000000000000000000000bEEF").unwrap();
         let order = ClobOrder {
             salt: 5,
-            maker: deposit, // funder = the deposit wallet
+            maker: deposit,                 // funder = the deposit wallet
             signer: address_from_key(&key), // session signer
             taker: [0u8; 20],
             token_id: "1".to_string(),
@@ -708,15 +724,17 @@ mod tests {
         assert_eq!(raw.len(), expected);
         // The trailing uint16 must equal the contents-type length.
         let tail = &raw[raw.len() - 2..];
-        assert_eq!(u16::from_be_bytes([tail[0], tail[1]]) as usize, ORDER_TYPE.len());
+        assert_eq!(
+            u16::from_be_bytes([tail[0], tail[1]]) as usize,
+            ORDER_TYPE.len()
+        );
     }
 
     #[test]
     fn poly1271_binds_the_deposit_wallet_and_app_domain() {
-        let key = parse_private_key(
-            "0x4444444444444444444444444444444444444444444444444444444444444444",
-        )
-        .unwrap();
+        let key =
+            parse_private_key("0x4444444444444444444444444444444444444444444444444444444444444444")
+                .unwrap();
         let order = ClobOrder {
             salt: 5,
             maker: [0u8; 20],
@@ -735,17 +753,29 @@ mod tests {
         let wallet_a = parse_address("0x00000000000000000000000000000000000000Aa").unwrap();
         let wallet_b = parse_address("0x00000000000000000000000000000000000000bB").unwrap();
         let sig_a = sign_order_poly1271(
-            &order, &exchange, &DepositWalletDomain::for_wallet(wallet_a), &key,
+            &order,
+            &exchange,
+            &DepositWalletDomain::for_wallet(wallet_a),
+            &key,
         )
         .unwrap();
         let sig_b = sign_order_poly1271(
-            &order, &exchange, &DepositWalletDomain::for_wallet(wallet_b), &key,
+            &order,
+            &exchange,
+            &DepositWalletDomain::for_wallet(wallet_b),
+            &key,
         )
         .unwrap();
-        assert_ne!(sig_a, sig_b, "different deposit wallets must not share a signature");
+        assert_ne!(
+            sig_a, sig_b,
+            "different deposit wallets must not share a signature"
+        );
         // The app-domain differing also changes the wrapping.
         let neg = sign_order_poly1271(
-            &order, &ExchangeDomain::neg_risk(), &DepositWalletDomain::for_wallet(wallet_a), &key,
+            &order,
+            &ExchangeDomain::neg_risk(),
+            &DepositWalletDomain::for_wallet(wallet_a),
+            &key,
         )
         .unwrap();
         assert_ne!(sig_a, neg, "the app (exchange) domain is committed too");
@@ -753,10 +783,9 @@ mod tests {
 
     #[test]
     fn neg_risk_uses_a_different_domain_than_binary() {
-        let key = parse_private_key(
-            "0x2222222222222222222222222222222222222222222222222222222222222222",
-        )
-        .unwrap();
+        let key =
+            parse_private_key("0x2222222222222222222222222222222222222222222222222222222222222222")
+                .unwrap();
         let addr = address_from_key(&key);
         let order = ClobOrder {
             salt: 7,
@@ -774,7 +803,10 @@ mod tests {
         };
         let binary = order_signing_digest(&order, &ExchangeDomain::binary()).unwrap();
         let neg = order_signing_digest(&order, &ExchangeDomain::neg_risk()).unwrap();
-        assert_ne!(binary, neg, "domain separator must bind the verifying contract");
+        assert_ne!(
+            binary, neg,
+            "domain separator must bind the verifying contract"
+        );
     }
 
     #[test]
@@ -788,8 +820,12 @@ mod tests {
         let sig2 = l2_hmac_signature(&secret, "1700000000", "post", "/order", "{\"a\":1}").unwrap();
         assert_eq!(sig, sig2, "method is upper-cased before signing");
         // base64url alphabet only, and changing the body changes the sig.
-        assert!(sig.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_' || c == '='));
-        let other = l2_hmac_signature(&secret, "1700000000", "POST", "/order", "{\"a\":2}").unwrap();
+        assert!(
+            sig.chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_' || c == '=')
+        );
+        let other =
+            l2_hmac_signature(&secret, "1700000000", "POST", "/order", "{\"a\":2}").unwrap();
         assert_ne!(sig, other);
     }
 

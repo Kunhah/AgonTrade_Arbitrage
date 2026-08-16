@@ -87,9 +87,25 @@ impl UserBotManager {
         let name = profile.name.clone();
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
 
+        let error_redis = self.redis.clone();
         let join_handle = tokio::spawn(async move {
             if let Err(error) = run_profile_task(pg, redis, profile, shutdown_rx).await {
                 error!(%profile_id, %user_id, ?error, "profile runtime stopped with error");
+                // A bot that dies here - most often because `to_bot_config`
+                // rejected its stored settings - produces no quotes, no
+                // opportunities and no near-misses, which from the dashboard is
+                // indistinguishable from a healthy bot the market never
+                // favoured. The operator would have no way to tell those apart,
+                // so put the reason where they are already looking. Best-effort:
+                // if this write fails too, the tracing line above is all we have.
+                let _ = error_redis
+                    .record_log(
+                        &user_id,
+                        Some(&profile_id.to_string()),
+                        "error",
+                        &format!("bot stopped and is not trading: {error:#}"),
+                    )
+                    .await;
             } else {
                 info!(%profile_id, %user_id, "profile runtime stopped");
             }

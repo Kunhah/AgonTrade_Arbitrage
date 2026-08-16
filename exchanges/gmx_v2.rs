@@ -65,7 +65,10 @@ impl Exchange for GmxV2Exchange {
     }
 
     async fn get_market_data(&self, _symbol: &str) -> ExchangeResult<MarketData> {
-        Err("GMX V2 market data must be queried via the chainlink/GMX oracle on the frontend".into())
+        Err(
+            "GMX V2 market data must be queried via the chainlink/GMX oracle on the frontend"
+                .into(),
+        )
     }
 
     async fn place_order(&self, _order: OrderRequest) -> ExchangeResult<OrderResponse> {

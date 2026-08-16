@@ -16,9 +16,9 @@
 
 use std::collections::BTreeMap;
 
-use rust_decimal::prelude::ToPrimitive;
 use rust_decimal::Decimal;
-use serde_json::{json, Value};
+use rust_decimal::prelude::ToPrimitive;
+use serde_json::{Value, json};
 
 use crate::database::{CarryPositionRow, MonthlyTradeAgg};
 
@@ -154,9 +154,15 @@ pub fn compute_arb_metrics(
         0.0
     };
     let profit_factor = (gross_loss > 0.0).then(|| gross_profit / gross_loss);
-    let average_win = (wins > 0).then(|| gross_profit / wins as f64).unwrap_or(0.0);
-    let average_loss = (losses > 0).then(|| gross_loss / losses as f64).unwrap_or(0.0);
-    let expectancy = (trades > 0).then(|| total_pnl / trades as f64).unwrap_or(0.0);
+    let average_win = (wins > 0)
+        .then(|| gross_profit / wins as f64)
+        .unwrap_or(0.0);
+    let average_loss = (losses > 0)
+        .then(|| gross_loss / losses as f64)
+        .unwrap_or(0.0);
+    let expectancy = (trades > 0)
+        .then(|| total_pnl / trades as f64)
+        .unwrap_or(0.0);
     let return_pct = capital_base.map(|cb| total_pnl / cb * 100.0);
 
     // Drawdown from the cumulative monthly-net curve.
@@ -305,7 +311,12 @@ mod tests {
         }
     }
 
-    fn carry(notional: Decimal, accrued: Decimal, opened: i64, closed: Option<i64>) -> CarryPositionRow {
+    fn carry(
+        notional: Decimal,
+        accrued: Decimal,
+        opened: i64,
+        closed: Option<i64>,
+    ) -> CarryPositionRow {
         CarryPositionRow {
             carry_id: 1,
             profile_id: None,
@@ -319,7 +330,11 @@ mod tests {
             leverage: 1,
             entry_funding_apr_pct: dec!(10),
             accrued_funding_usd: accrued,
-            status: if closed.is_some() { "closed".into() } else { "open".into() },
+            status: if closed.is_some() {
+                "closed".into()
+            } else {
+                "open".into()
+            },
             close_reason: None,
             opened_at_ms: opened,
             closed_at_ms: closed,

@@ -7,15 +7,13 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use uuid::Uuid;
 
+use crate::config::{
+    BotConfig, BotOwner, ExchangeSymbolConfig, ExchangeVenueConfig, ExecutionConfig, SymbolConfig,
+};
+use crate::database::{StoredArbitrageProfile, StoredExchangeAccount, normalize_json, now_ms};
+use crate::domain::{ExchangeId, Symbol};
 use crate::exchanges::factory::ExchangeConfig;
 use crate::exchanges::{ExchangeType, OnChainConfig};
-use crate::config::{
-    BotConfig, BotOwner, ExchangeVenueConfig, ExchangeSymbolConfig, ExecutionConfig, SymbolConfig,
-};
-use crate::database::{
-    StoredArbitrageProfile, StoredExchangeAccount, normalize_json, now_ms,
-};
-use crate::domain::{ExchangeId, Symbol};
 use crate::risk::RiskConfig;
 use crate::scoring::ScoringConfig;
 use crate::security::{decrypt_api_key, encrypt_api_key};
@@ -245,6 +243,47 @@ pub struct ProfileExecutionRequest {
     /// exits always dump the whole remainder. Default 0 (off).
     #[serde(default)]
     pub hold_ladder_tranches: u32,
+    /// Advanced held-position exit: rest the stablecoin grid's sell one tick
+    /// before the resistance wall instead of taking the bid when it arrives,
+    /// so both legs of the round trip pay the maker rate. Costs fill
+    /// certainty. Default false (off).
+    #[serde(default)]
+    pub stablecoin_maker_exit: bool,
+    /// Seconds a resting maker exit may work before the position takes the bid
+    /// instead. Counted from when the position was opened.
+    #[serde(default = "default_stablecoin_maker_exit_max_age_secs")]
+    pub stablecoin_maker_exit_max_age_secs: u64,
+    /// Enable intentional buy-now/sell-later entries after the immediate
+    /// arbitrage path finds nothing. Default false: this carries directional
+    /// exposure and must be explicitly selected by the profile owner.
+    #[serde(default)]
+    pub delayed_exit_enabled: bool,
+    #[serde(default)]
+    pub stablecoin_repeg_enabled: bool,
+    #[serde(default = "default_stablecoin_min_consensus_venues")]
+    pub stablecoin_min_consensus_venues: usize,
+    #[serde(default = "default_stablecoin_max_consensus_deviation_bps")]
+    pub stablecoin_max_consensus_deviation_bps: Decimal,
+    #[serde(default = "default_stablecoin_grid_levels")]
+    pub stablecoin_grid_levels: usize,
+    #[serde(default = "default_stablecoin_wall_multiple")]
+    pub stablecoin_wall_multiple: Decimal,
+    #[serde(default = "default_stablecoin_min_wall_notional")]
+    pub stablecoin_min_wall_notional: Decimal,
+    #[serde(default = "default_stablecoin_grid_order_ttl_secs")]
+    pub stablecoin_grid_order_ttl_secs: u64,
+    /// Venue ask must be this far below the fresh cross-venue median.
+    #[serde(default = "default_delayed_min_discount_bps")]
+    pub delayed_min_entry_discount_bps: Decimal,
+    /// Larger gaps are rejected as stale data, symbol mismatch, or a crash.
+    #[serde(default = "default_delayed_max_discount_bps")]
+    pub delayed_max_entry_discount_bps: Decimal,
+    /// Consecutive qualifying updates required before entry.
+    #[serde(default = "default_delayed_persistence_ticks")]
+    pub delayed_persistence_ticks: u32,
+    /// Maximum accepted spread on the venue where the position is opened.
+    #[serde(default = "default_delayed_max_local_spread_bps")]
+    pub delayed_max_local_spread_bps: Decimal,
     /// Triangular cycle definitions. Only meaningful when `execution_style`
     /// is `triangular`. Absent/empty for taker/maker profiles.
     #[serde(default)]
@@ -332,6 +371,107 @@ fn default_edge_sizing_max_multiplier() -> Decimal {
 fn default_true() -> bool {
     true
 }
+
+fn validate_delayed_execution(execution: &ProfileExecutionRequest) -> Result<()> {
+    if !execution.delayed_exit_enabled && !execution.stablecoin_repeg_enabled {
+        return Ok(());
+    }
+    // The volatile delayed entry is dispatched only from the taker branch, so it
+    // genuinely requires that style. The stablecoin grid is dispatched from both
+    // (it is itself a maker strategy: post-only entry, optional resting exit),
+    // so refusing maker here would reject a profile the bot can run.
+    if execution.delayed_exit_enabled {
+        anyhow::ensure!(
+            matches!(execution.execution_style, crate::config::ExecutionStyle::Taker),
+            "volatile buy-now/sell-later entries require taker execution style"
+        );
+    } else {
+        anyhow::ensure!(
+            matches!(
+                execution.execution_style,
+                crate::config::ExecutionStyle::Taker | crate::config::ExecutionStyle::Maker
+            ),
+            "the stablecoin grid requires taker or maker execution style"
+        );
+    }
+    anyhow::ensure!(
+        execution.auto_resell_held_breakeven,
+        "buy-now/sell-later requires auto_resell_held_breakeven=true"
+    );
+    anyhow::ensure!(
+        execution.max_held_positions > 0
+            && execution.max_hold_secs > 0
+            && execution.hold_stop_loss_bps > Decimal::ZERO,
+        "buy-now/sell-later requires nonzero position cap, max hold time, and stop loss"
+    );
+    anyhow::ensure!(
+        execution.delayed_min_entry_discount_bps > Decimal::ZERO
+            && execution.delayed_max_entry_discount_bps
+                >= execution.delayed_min_entry_discount_bps
+            && execution.delayed_persistence_ticks > 0
+            && execution.delayed_max_local_spread_bps > Decimal::ZERO,
+        "invalid buy-now/sell-later entry thresholds"
+    );
+    if execution.stablecoin_repeg_enabled {
+        anyhow::ensure!(
+            execution.stablecoin_min_consensus_venues >= 1
+                && execution.stablecoin_max_consensus_deviation_bps > Decimal::ZERO
+                && (2..=4).contains(&execution.stablecoin_grid_levels)
+                && execution.stablecoin_wall_multiple >= Decimal::ONE
+                && execution.stablecoin_min_wall_notional > Decimal::ZERO
+                && execution.stablecoin_grid_order_ttl_secs > 0,
+            "stablecoin grid requires 2-4 levels, at least one consensus venue, positive peg/wall thresholds and a positive resting TTL"
+        );
+    }
+    Ok(())
+}
+
+fn validate_scoring(scoring: &ScoringConfig) -> Result<()> {
+    anyhow::ensure!(
+        scoring.min_success_rate >= Decimal::ZERO
+            && scoring.min_success_rate <= Decimal::ONE
+            && scoring.min_fill_rate >= Decimal::ZERO
+            && scoring.min_fill_rate <= Decimal::ONE,
+        "scoring success and fill rates must be between 0 and 1"
+    );
+    anyhow::ensure!(
+        scoring.min_expected_edge_bps >= Decimal::ZERO
+            && scoring.miss_penalty_bps >= Decimal::ZERO
+            && scoring.skip_penalty_bps >= Decimal::ZERO,
+        "scoring edge and penalty values cannot be negative"
+    );
+    Ok(())
+}
+
+fn default_delayed_min_discount_bps() -> Decimal {
+    Decimal::from(40)
+}
+
+fn default_delayed_max_discount_bps() -> Decimal {
+    Decimal::from(150)
+}
+
+fn default_delayed_persistence_ticks() -> u32 {
+    3
+}
+
+fn default_delayed_max_local_spread_bps() -> Decimal {
+    Decimal::from(25)
+}
+
+fn default_stablecoin_min_consensus_venues() -> usize {
+    3
+}
+
+fn default_stablecoin_max_consensus_deviation_bps() -> Decimal {
+    Decimal::from(100)
+}
+
+fn default_stablecoin_maker_exit_max_age_secs() -> u64 { 900 }
+fn default_stablecoin_grid_levels() -> usize { 3 }
+fn default_stablecoin_wall_multiple() -> Decimal { Decimal::from(3) }
+fn default_stablecoin_min_wall_notional() -> Decimal { Decimal::from(10_000) }
+fn default_stablecoin_grid_order_ttl_secs() -> u64 { 300 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CreateArbitrageProfileRequest {
@@ -505,6 +645,8 @@ impl CreateArbitrageProfileRequest {
                 "an arbitrage profile must include at least one symbol"
             ));
         }
+        validate_delayed_execution(&self.execution)?;
+        validate_scoring(&self.scoring)?;
 
         let profile_id = self.profile_id.unwrap_or_else(Uuid::new_v4);
         let timestamp = now_ms();
@@ -547,7 +689,9 @@ impl StoredArbitrageProfile {
         let symbols: Vec<ProfileSymbolRequest> = serde_json::from_str(&self.symbols_json)?;
         let exchanges: Vec<ProfileExchangeRequest> = serde_json::from_str(&self.exchanges_json)?;
         let execution: ProfileExecutionRequest = serde_json::from_str(&self.execution_json)?;
+        validate_delayed_execution(&execution)?;
         let scoring: ScoringConfig = serde_json::from_str(&self.scoring_json)?;
+        validate_scoring(&scoring)?;
         let metadata: Value = serde_json::from_str(&self.metadata_json)?;
         let live_mode = matches!(metadata.get("mode").and_then(Value::as_str), Some("live"));
         // Paper trading lives in metadata.paper_trading (no DB migration —
@@ -649,6 +793,24 @@ impl StoredArbitrageProfile {
                     volatility_aware_stop: execution.hold_volatility_aware_stop,
                     reverse_arb_netting: execution.hold_reverse_arb_netting,
                     ladder_tranches: execution.hold_ladder_tranches,
+                    stablecoin_maker_exit: execution.stablecoin_maker_exit,
+                    stablecoin_maker_exit_max_age_secs: execution
+                        .stablecoin_maker_exit_max_age_secs,
+                },
+                delayed_exit: crate::config::DelayedExitConfig {
+                    enabled: execution.delayed_exit_enabled,
+                    stablecoin_repeg_enabled: execution.stablecoin_repeg_enabled,
+                    stablecoin_min_consensus_venues: execution.stablecoin_min_consensus_venues,
+                    stablecoin_max_consensus_deviation_bps: execution
+                        .stablecoin_max_consensus_deviation_bps,
+                    stablecoin_grid_levels: execution.stablecoin_grid_levels.clamp(2, 4),
+                    stablecoin_wall_multiple: execution.stablecoin_wall_multiple,
+                    stablecoin_min_wall_notional: execution.stablecoin_min_wall_notional,
+                    stablecoin_grid_order_ttl_secs: execution.stablecoin_grid_order_ttl_secs,
+                    min_entry_discount_bps: execution.delayed_min_entry_discount_bps,
+                    max_entry_discount_bps: execution.delayed_max_entry_discount_bps,
+                    persistence_ticks: execution.delayed_persistence_ticks,
+                    max_local_spread_bps: execution.delayed_max_local_spread_bps,
                 },
                 triangles: execution
                     .triangles
@@ -777,4 +939,80 @@ pub fn parse_exchange_type(value: &str) -> Result<ExchangeType> {
 
 fn master_encryption_key() -> Result<String> {
     std::env::var("MASTER_ENCRYPTION_KEY").map_err(|_| anyhow!("missing MASTER_ENCRYPTION_KEY"))
+}
+
+#[cfg(test)]
+mod execution_validation_tests {
+    use super::*;
+
+    /// A grid profile as the scanner preset builds one.
+    fn grid_execution(style: &str, volatile_delayed: bool) -> ProfileExecutionRequest {
+        serde_json::from_value(serde_json::json!({
+            "max_concurrent_executions": 3,
+            "execution_style": style,
+            "maker_resting_ttl_ms": 1500,
+            "maker_edge_exit_buffer_bps": "1",
+            "maker_edge_exit_grace_polls": 2,
+            "maker_improve_ticks": 1,
+            "maker_reprice_ticks": 1,
+            "hold_on_failed_sell": true,
+            "auto_resell_held_breakeven": true,
+            "breakeven_safety_bps": "3",
+            "prevent_half_fills": true,
+            "require_breakeven_edge": true,
+            "max_held_positions": 3,
+            "max_hold_secs": 432000,
+            "hold_stop_loss_bps": "75",
+            "hold_decay_to_stop": false,
+            "hold_volatility_aware_stop": false,
+            "hold_reverse_arb_netting": false,
+            "hold_ladder_tranches": 0,
+            "stablecoin_maker_exit": false,
+            "stablecoin_maker_exit_max_age_secs": 900,
+            "delayed_exit_enabled": volatile_delayed,
+            "stablecoin_repeg_enabled": true,
+            "stablecoin_min_consensus_venues": 1,
+            "stablecoin_max_consensus_deviation_bps": "100",
+            "stablecoin_grid_levels": 3,
+            "stablecoin_wall_multiple": "3",
+            "stablecoin_min_wall_notional": "1000",
+            "stablecoin_grid_order_ttl_secs": 300,
+            "delayed_min_entry_discount_bps": "10",
+            "delayed_max_entry_discount_bps": "200",
+            "delayed_persistence_ticks": 3,
+            "delayed_max_local_spread_bps": "25",
+            "triangles": [],
+            "edge_sizing_max_multiplier": "1",
+            "allow_derivative_instant_arb": false
+        }))
+        .expect("fixture must deserialize")
+    }
+
+    /// The grid is dispatched from the maker branch as well as the taker one,
+    /// so rejecting maker here would refuse a profile the bot can actually run
+    /// - and since this validator also runs on every *start*, a stored profile
+    /// it rejects dies silently with no trades and no near-misses.
+    #[test]
+    fn the_stablecoin_grid_is_valid_under_taker_and_maker() {
+        validate_delayed_execution(&grid_execution("taker", false))
+            .expect("taker grid must validate");
+        validate_delayed_execution(&grid_execution("maker", false))
+            .expect("maker grid must validate");
+    }
+
+    /// The volatile delayed entry really is taker-only: it is dispatched from
+    /// the taker branch alone, so accepting maker would store a profile whose
+    /// strategy never runs.
+    #[test]
+    fn the_volatile_delayed_entry_is_still_taker_only() {
+        validate_delayed_execution(&grid_execution("taker", true))
+            .expect("taker delayed entry must validate");
+        assert!(validate_delayed_execution(&grid_execution("maker", true)).is_err());
+    }
+
+    /// Triangular and carry dispatch neither strategy.
+    #[test]
+    fn a_style_that_runs_neither_strategy_is_rejected() {
+        assert!(validate_delayed_execution(&grid_execution("triangular", false)).is_err());
+    }
 }

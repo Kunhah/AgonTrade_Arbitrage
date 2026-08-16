@@ -15,15 +15,15 @@
 
 use crate::carry::{CarryConfig, CarryOpportunity};
 use crate::domain::{ExchangeId, Symbol};
+use crate::domain::{OrderRequest as VenueOrderRequest, Side};
 use crate::funding::FundingCache;
 use crate::venue::Venue;
+use anyhow::{Result, anyhow};
 use rust_decimal::Decimal;
 use rust_decimal_macros::dec;
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::time::{MissedTickBehavior, interval};
-use crate::domain::{OrderRequest as VenueOrderRequest, Side};
-use anyhow::{Result, anyhow};
 use tracing::{info, warn};
 
 /// Margin / collateral guardrails for the short-perp leg. Conservative
@@ -123,8 +123,8 @@ impl CarryManagerConfig {
         // Lifecycle/exit tuning. `ARB_CARRY_EXIT_FUNDING_APR_PCT` is the
         // accurate name (it gates on gross funding APR); the old
         // `ARB_CARRY_EXIT_NET_APR_PCT` is still honored as a fallback.
-        if let Some(v) =
-            dec_env("ARB_CARRY_EXIT_FUNDING_APR_PCT").or_else(|| dec_env("ARB_CARRY_EXIT_NET_APR_PCT"))
+        if let Some(v) = dec_env("ARB_CARRY_EXIT_FUNDING_APR_PCT")
+            .or_else(|| dec_env("ARB_CARRY_EXIT_NET_APR_PCT"))
         {
             cfg.exit_funding_apr_pct = v;
         }
@@ -393,12 +393,8 @@ impl CarryManager {
             } else {
                 pos.opened_at_ms
             };
-            let settlements = settlements_in_window(
-                pos.last_accrual_ms,
-                now_ms,
-                interval_ms,
-                anchor,
-            );
+            let settlements =
+                settlements_in_window(pos.last_accrual_ms, now_ms, interval_ms, anchor);
             pos.last_accrual_ms = now_ms;
             if settlements == 0 {
                 continue;
@@ -577,7 +573,9 @@ pub async fn open_carry_legs(
         }
         Err(error) => {
             unwind_spot(spot_filled).await;
-            Err(anyhow!("carry: perp short failed ({error}); unwound spot leg"))
+            Err(anyhow!(
+                "carry: perp short failed ({error}); unwound spot leg"
+            ))
         }
     }
 }
@@ -670,7 +668,11 @@ pub fn spawn_carry_manager(
 
         // Restart recovery: reload still-open positions so monitoring resumes.
         if let Some(p) = &persist {
-            match p.pg.load_open_carry_positions(&p.user_id, &p.profile_id).await {
+            match p
+                .pg
+                .load_open_carry_positions(&p.user_id, &p.profile_id)
+                .await
+            {
                 Ok(rows) => {
                     let n = rows.len();
                     for row in rows {
@@ -680,7 +682,9 @@ pub fn spawn_carry_manager(
                         info!(target: "carry_manager", restored = n, "restored open carry positions from DB");
                     }
                 }
-                Err(error) => warn!(target: "carry_manager", ?error, "failed to load open carry positions"),
+                Err(error) => {
+                    warn!(target: "carry_manager", ?error, "failed to load open carry positions")
+                }
             }
         }
 
@@ -706,10 +710,13 @@ pub fn spawn_carry_manager(
                     info!(target: "carry_manager", symbol = %opp.symbol, perp = %opp.perp_venue, funding_apr_pct = %opp.funding_apr_pct.round_dp(2), "carry recommended (observe-only; set ARB_CARRY_LIVE=1 to trade)");
                     continue;
                 }
-                let Some(spot_id) = opp.spot_venue.clone() else { continue };
-                let (Some(spot), Some(perp)) =
-                    (find_venue(&venues, &spot_id), find_venue(&venues, &opp.perp_venue))
-                else {
+                let Some(spot_id) = opp.spot_venue.clone() else {
+                    continue;
+                };
+                let (Some(spot), Some(perp)) = (
+                    find_venue(&venues, &spot_id),
+                    find_venue(&venues, &opp.perp_venue),
+                ) else {
                     continue;
                 };
                 let quantity = opp.notional_usd
@@ -729,19 +736,33 @@ pub fn spawn_carry_manager(
                 .await
                 {
                     Ok(fills) => {
-                        let id = manager.book(opp, fills.spot_price, fills.perp_price, fills.quantity, now_ms);
+                        let id = manager.book(
+                            opp,
+                            fills.spot_price,
+                            fills.perp_price,
+                            fills.quantity,
+                            now_ms,
+                        );
                         // Persist the new position and stamp its DB id.
                         if let Some(p) = &persist {
                             if let Some(pos) = manager.position_mut(id) {
-                                match p.pg.insert_carry_position(&p.user_id, &p.profile_id, pos).await {
+                                match p
+                                    .pg
+                                    .insert_carry_position(&p.user_id, &p.profile_id, pos)
+                                    .await
+                                {
                                     Ok(db_id) => pos.db_id = Some(db_id),
-                                    Err(error) => warn!(target: "carry_manager", ?error, "failed to persist new carry position"),
+                                    Err(error) => {
+                                        warn!(target: "carry_manager", ?error, "failed to persist new carry position")
+                                    }
                                 }
                             }
                         }
                         info!(target: "carry_manager", id, symbol = %opp.symbol, perp = %opp.perp_venue, qty = %fills.quantity, funding_apr_pct = %opp.funding_apr_pct.round_dp(2), "carry OPENED");
                     }
-                    Err(error) => warn!(target: "carry_manager", symbol = %opp.symbol, ?error, "carry open failed"),
+                    Err(error) => {
+                        warn!(target: "carry_manager", symbol = %opp.symbol, ?error, "carry open failed")
+                    }
                 }
             }
 
@@ -757,19 +778,27 @@ pub fn spawn_carry_manager(
             //    abandoned as silent naked exposure.
             for id in manager.unwinding_ids() {
                 // Collect the position's facts before any await.
-                let Some((symbol, spot_id, perp_id, quantity, accrued, last_accrual, reason, db_id)) =
-                    manager.position_mut(id).map(|p| {
-                        (
-                            p.symbol.clone(),
-                            p.spot_venue.clone(),
-                            p.perp_venue.clone(),
-                            p.quantity,
-                            p.accrued_funding_usd,
-                            p.last_accrual_ms,
-                            p.close_reason.clone().unwrap_or_default(),
-                            p.db_id,
-                        )
-                    })
+                let Some((
+                    symbol,
+                    spot_id,
+                    perp_id,
+                    quantity,
+                    accrued,
+                    last_accrual,
+                    reason,
+                    db_id,
+                )) = manager.position_mut(id).map(|p| {
+                    (
+                        p.symbol.clone(),
+                        p.spot_venue.clone(),
+                        p.perp_venue.clone(),
+                        p.quantity,
+                        p.accrued_funding_usd,
+                        p.last_accrual_ms,
+                        p.close_reason.clone().unwrap_or_default(),
+                        p.db_id,
+                    )
+                })
                 else {
                     continue;
                 };
@@ -805,9 +834,8 @@ pub fn spawn_carry_manager(
 
                 manager.mark_closed(id, now_ms);
                 if let (Some(p), Some(db_id)) = (&persist, db_id) {
-                    if let Err(error) = p
-                        .pg
-                        .update_carry_position(
+                    if let Err(error) =
+                        p.pg.update_carry_position(
                             &p.user_id,
                             &p.profile_id,
                             db_id,
@@ -833,9 +861,8 @@ pub fn spawn_carry_manager(
                 for (id, db_id, accrued, last_accrual) in &open_ids {
                     match db_id {
                         Some(db_id) => {
-                            let _ = p
-                                .pg
-                                .update_carry_position(
+                            let _ =
+                                p.pg.update_carry_position(
                                     &p.user_id,
                                     &p.profile_id,
                                     *db_id,
@@ -852,12 +879,18 @@ pub fn spawn_carry_manager(
                         // lands so we never silently lose track of real exposure.
                         None => {
                             if let Some(pos) = manager.position_mut(*id) {
-                                match p.pg.insert_carry_position(&p.user_id, &p.profile_id, pos).await {
+                                match p
+                                    .pg
+                                    .insert_carry_position(&p.user_id, &p.profile_id, pos)
+                                    .await
+                                {
                                     Ok(new_db_id) => {
                                         pos.db_id = Some(new_db_id);
                                         info!(target: "carry_manager", id = *id, db_id = new_db_id, "persisted previously-unsaved carry position on retry");
                                     }
-                                    Err(error) => warn!(target: "carry_manager", id = *id, ?error, "carry position still unpersisted; will retry next tick"),
+                                    Err(error) => {
+                                        warn!(target: "carry_manager", id = *id, ?error, "carry position still unpersisted; will retry next tick")
+                                    }
                                 }
                             }
                         }
@@ -959,7 +992,10 @@ mod tests {
         assert_eq!(settlements_in_window(0, interval - 1, interval, 0), 0);
         assert_eq!(settlements_in_window(0, 3 * interval, interval, 0), 3);
         // Window strictly after a settlement but before the next one → none.
-        assert_eq!(settlements_in_window(interval, 2 * interval - 1, interval, 0), 0);
+        assert_eq!(
+            settlements_in_window(interval, 2 * interval - 1, interval, 0),
+            0
+        );
         // Works across a negative offset from a future anchor.
         assert_eq!(settlements_in_window(-interval, 0, interval, interval), 1);
     }
@@ -976,11 +1012,18 @@ mod tests {
         cache.insert(reading(dec!(0.0003), dec!(100), dec!(100)));
         // Advance 1h — no 8h boundary crossed yet.
         m.accrue(&cache, 1000 + 3_600_000);
-        assert_eq!(m.open_positions().next().unwrap().accrued_funding_usd, dec!(0));
+        assert_eq!(
+            m.open_positions().next().unwrap().accrued_funding_usd,
+            dec!(0)
+        );
         // Advance past the first 8h settlement — now exactly one interval pays.
         m.accrue(&cache, 1000 + 8 * 3_600_000);
         assert_eq!(
-            m.open_positions().next().unwrap().accrued_funding_usd.round_dp(4),
+            m.open_positions()
+                .next()
+                .unwrap()
+                .accrued_funding_usd
+                .round_dp(4),
             dec!(0.0300)
         );
     }

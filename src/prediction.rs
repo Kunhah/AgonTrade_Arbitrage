@@ -678,7 +678,10 @@ pub fn spawn_scanner(pg: PgClient, mut shutdown: watch::Receiver<bool>) {
             match run_scan_cycle(&exchange, &engine).await {
                 Ok(opps) => {
                     if !opps.is_empty() {
-                        info!(count = opps.len(), "polymarket: recording arb opportunities");
+                        info!(
+                            count = opps.len(),
+                            "polymarket: recording arb opportunities"
+                        );
                     }
                     let now = chrono::Utc::now().timestamp_millis();
                     let seen = persistence.observe(&opps, now);
@@ -726,7 +729,9 @@ async fn maybe_execute(
                     "polymarket: executed live arb"
                 );
             }
-            Err(error) => warn!(?error, market = %opp.market_id, "polymarket live execution failed"),
+            Err(error) => {
+                warn!(?error, market = %opp.market_id, "polymarket live execution failed")
+            }
         }
     }
 }
@@ -813,7 +818,6 @@ pub fn spawn_bot_manager(pg: PgClient, mut shutdown: watch::Receiver<bool>) {
                 }
             };
 
-
             for bot in &bots {
                 let engine = PredictionArbEngine::new(bot.config.clone());
                 let opps = engine.scan(&markets, &books);
@@ -843,8 +847,15 @@ pub fn spawn_bot_manager(pg: PgClient, mut shutdown: watch::Receiver<bool>) {
                             // Dedup keyed by bot so two bots on the same market
                             // don't share a cooldown.
                             let scoped: Vec<PredictionOpportunity> = opps.clone();
-                            execute_for_bot(&exchange, &cfg, bot, &scoped, &mut last_exec, exec_cooldown)
-                                .await;
+                            execute_for_bot(
+                                &exchange,
+                                &cfg,
+                                bot,
+                                &scoped,
+                                &mut last_exec,
+                                exec_cooldown,
+                            )
+                            .await;
                         }
                         None => warn!(
                             bot = %bot.bot_id,
@@ -917,8 +928,14 @@ mod tests {
             neg_risk_market_id: None,
             liquidity_usd: Decimal::try_from(liq).unwrap(),
             outcomes: vec![
-                PredictionOutcome { token_id: yes.into(), label: "Yes".into() },
-                PredictionOutcome { token_id: no.into(), label: "No".into() },
+                PredictionOutcome {
+                    token_id: yes.into(),
+                    label: "Yes".into(),
+                },
+                PredictionOutcome {
+                    token_id: no.into(),
+                    label: "No".into(),
+                },
             ],
         }
     }
@@ -1121,8 +1138,14 @@ mod tests {
         // edge past that collapses.
         let m = binary_market("c1", "yes1", "no1", 5000.0);
         let mut books = HashMap::new();
-        books.insert("yes1".into(), book(&[(0.44, 100.0)], &[(0.45, 3.0), (0.53, 500.0)]));
-        books.insert("no1".into(), book(&[(0.44, 100.0)], &[(0.45, 3.0), (0.53, 500.0)]));
+        books.insert(
+            "yes1".into(),
+            book(&[(0.44, 100.0)], &[(0.45, 3.0), (0.53, 500.0)]),
+        );
+        books.insert(
+            "no1".into(),
+            book(&[(0.44, 100.0)], &[(0.45, 3.0), (0.53, 500.0)]),
+        );
         let opps = engine().scan(&[m], &books);
         let o = opps
             .iter()
@@ -1149,11 +1172,17 @@ mod tests {
         // 10 sets at 0.90, then 40 at 0.98 (still profitable), then a wall.
         books.insert(
             "yes1".into(),
-            book(&[(0.4, 100.0)], &[(0.45, 10.0), (0.49, 40.0), (0.60, 999.0)]),
+            book(
+                &[(0.4, 100.0)],
+                &[(0.45, 10.0), (0.49, 40.0), (0.60, 999.0)],
+            ),
         );
         books.insert(
             "no1".into(),
-            book(&[(0.4, 100.0)], &[(0.45, 10.0), (0.49, 40.0), (0.60, 999.0)]),
+            book(
+                &[(0.4, 100.0)],
+                &[(0.45, 10.0), (0.49, 40.0), (0.60, 999.0)],
+            ),
         );
         let o = engine()
             .scan(&[m], &books)

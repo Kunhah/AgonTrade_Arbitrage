@@ -214,7 +214,9 @@ impl Exchange for KuCoinExchange {
         // step. Both are wire strings → Decimal → decimal-place count.
         let price_scale = parse_decimal_field("priceIncrement")
             .and_then(crate::venue_filters::step_to_scale)
-            .ok_or_else(|| format!("kucoin symbols: missing/invalid priceIncrement for {symbol}"))?;
+            .ok_or_else(|| {
+                format!("kucoin symbols: missing/invalid priceIncrement for {symbol}")
+            })?;
         let quantity_scale = parse_decimal_field("baseIncrement")
             .and_then(crate::venue_filters::step_to_scale)
             .ok_or_else(|| format!("kucoin symbols: missing/invalid baseIncrement for {symbol}"))?;

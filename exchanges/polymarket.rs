@@ -211,10 +211,7 @@ fn parse_gamma_market(row: &Value) -> Option<PredictionMarket> {
         })
         .collect();
 
-    let neg_risk = row
-        .get("negRisk")
-        .and_then(Value::as_bool)
-        .unwrap_or(false);
+    let neg_risk = row.get("negRisk").and_then(Value::as_bool).unwrap_or(false);
     // Gamma spells the grouping key a few ways across versions.
     let neg_risk_market_id = ["negRiskMarketID", "negRiskMarketId", "negRiskRequestID"]
         .iter()
@@ -535,7 +532,13 @@ mod tests {
         let (token, data) = parse_clob_book(&book).expect("book parses");
         assert_eq!(token, "111");
         // best bid = highest price, best ask = lowest price
-        assert_eq!(data.bids.first().unwrap().0, Decimal::try_from(0.45).unwrap());
-        assert_eq!(data.asks.first().unwrap().0, Decimal::try_from(0.52).unwrap());
+        assert_eq!(
+            data.bids.first().unwrap().0,
+            Decimal::try_from(0.45).unwrap()
+        );
+        assert_eq!(
+            data.asks.first().unwrap().0,
+            Decimal::try_from(0.52).unwrap()
+        );
     }
 }

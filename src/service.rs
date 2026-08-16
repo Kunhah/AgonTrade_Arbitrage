@@ -16,12 +16,21 @@ pub async fn run_from_env() -> Result<()> {
     let redis = RedisStateClient::from_env().await?;
     let auth = Arc::new(AuthService::from_env()?);
     let manager = UserBotManager::new(pg.clone(), redis.clone());
+    let stablecoin_screener = crate::stablecoin_screener::StablecoinScreener::from_env();
+    stablecoin_screener.spawn();
+    let volatile_screener = crate::stablecoin_screener::VolatileScreener::from_env();
+    volatile_screener.spawn();
 
     // Two layers of safety against double-trading across replicas:
     //   1. ARB_RUN_PROFILES — operator intent (per Dokploy service)
     //   2. Postgres advisory lock — hard guarantee even if (1) is misset
     let wants_to_trade = std::env::var("ARB_RUN_PROFILES")
-        .map(|value| !matches!(value.trim().to_ascii_lowercase().as_str(), "0" | "false" | "no"))
+        .map(|value| {
+            !matches!(
+                value.trim().to_ascii_lowercase().as_str(),
+                "0" | "false" | "no"
+            )
+        })
         .unwrap_or(true);
 
     if wants_to_trade {
@@ -78,9 +87,7 @@ pub async fn run_from_env() -> Result<()> {
             }
         }
     } else {
-        tracing::warn!(
-            "trading disabled (ARB_RUN_PROFILES=false) — running as API-only standby"
-        );
+        tracing::warn!("trading disabled (ARB_RUN_PROFILES=false) — running as API-only standby");
     }
 
     // Background partition rollover so writes near month boundary always
@@ -116,6 +123,8 @@ pub async fn run_from_env() -> Result<()> {
         rate_limiter: RateLimiter::new(),
         manager,
         latency,
+        stablecoin_screener,
+        volatile_screener,
     };
 
     serve(state, &bind_addr).await

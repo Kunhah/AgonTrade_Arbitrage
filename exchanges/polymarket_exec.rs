@@ -72,7 +72,10 @@ impl std::fmt::Debug for PolymarketLiveConfig {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         // Never print secrets.
         f.debug_struct("PolymarketLiveConfig")
-            .field("operator_address", &format!("0x{}", hex::encode(self.operator_address)))
+            .field(
+                "operator_address",
+                &format!("0x{}", hex::encode(self.operator_address)),
+            )
             .field("api_key", &"***")
             .field("rpc_url", &self.rpc_url)
             .field("live_enabled", &self.live_enabled)
@@ -91,8 +94,8 @@ impl PolymarketLiveConfig {
         let api_secret = std::env::var("POLYMARKET_API_SECRET").ok()?;
         let api_passphrase = std::env::var("POLYMARKET_API_PASSPHRASE").ok()?;
         let rpc_url = std::env::var("POLYMARKET_RPC_URL").ok()?;
-        let collateral =
-            std::env::var("POLYMARKET_COLLATERAL").unwrap_or_else(|_| ctf::USDC_COLLATERAL.to_string());
+        let collateral = std::env::var("POLYMARKET_COLLATERAL")
+            .unwrap_or_else(|_| ctf::USDC_COLLATERAL.to_string());
         let live_enabled = std::env::var("POLYMARKET_LIVE_ENABLED")
             .map(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"))
             .unwrap_or(false);
@@ -296,7 +299,13 @@ pub async fn send_ctf_tx(
 ) -> ExchangeResult<String> {
     let http = build_low_latency_client();
     let from = format!("0x{}", hex::encode(cfg.operator_address));
-    let nonce = rpc_u128(&http, &cfg.rpc_url, "eth_getTransactionCount", json!([from, "pending"])).await?;
+    let nonce = rpc_u128(
+        &http,
+        &cfg.rpc_url,
+        "eth_getTransactionCount",
+        json!([from, "pending"]),
+    )
+    .await?;
     let gas_price = rpc_u128(&http, &cfg.rpc_url, "eth_gasPrice", json!([])).await?;
     // Fixed gas limit generous enough for split/merge/approve; Polygon is cheap.
     let gas_limit: u128 = 400_000;
@@ -313,7 +322,13 @@ pub async fn send_ctf_tx(
         sign::CHAIN_ID as u128,
     )?;
     let raw_hex = format!("0x{}", hex::encode(raw));
-    let hash = rpc_string(&http, &cfg.rpc_url, "eth_sendRawTransaction", json!([raw_hex])).await?;
+    let hash = rpc_string(
+        &http,
+        &cfg.rpc_url,
+        "eth_sendRawTransaction",
+        json!([raw_hex]),
+    )
+    .await?;
     Ok(hash)
 }
 
@@ -471,8 +486,14 @@ pub async fn execute(
         PredictionStrategy::BinaryUnderpriced => {
             for (i, leg) in opp.legs.iter().enumerate() {
                 let fill = submit_clob_order(
-                    clob_base, cfg, &leg.token_id, clob_side(leg.side),
-                    leg.price, opp.sets, opp.neg_risk, "FOK",
+                    clob_base,
+                    cfg,
+                    &leg.token_id,
+                    clob_side(leg.side),
+                    leg.price,
+                    opp.sets,
+                    opp.neg_risk,
+                    "FOK",
                 )
                 .await?;
                 steps.push(StepReport {
@@ -493,10 +514,16 @@ pub async fn execute(
             let amount_micro = usdc_micro(opp.sets);
             let partition = ctf::binary_partition();
             let calldata = ctf::merge_positions_calldata(
-                &cfg.collateral, &opp.market_id, &partition, amount_micro,
+                &cfg.collateral,
+                &opp.market_id,
+                &partition,
+                amount_micro,
             )?;
             let hash = send_ctf_tx(cfg, ctf::CONDITIONAL_TOKENS, &calldata).await?;
-            steps.push(StepReport { label: "ctf merge → $1".into(), reference: hash });
+            steps.push(StepReport {
+                label: "ctf merge → $1".into(),
+                reference: hash,
+            });
         }
 
         // Sell a set for more than $1. You must MINT the set on-chain BEFORE you
@@ -505,7 +532,10 @@ pub async fn execute(
             let amount_micro = usdc_micro(opp.sets);
             let partition = ctf::binary_partition();
             let split = ctf::split_position_calldata(
-                &cfg.collateral, &opp.market_id, &partition, amount_micro,
+                &cfg.collateral,
+                &opp.market_id,
+                &partition,
+                amount_micro,
             )?;
             let split_hash = send_ctf_tx(cfg, ctf::CONDITIONAL_TOKENS, &split).await?;
             steps.push(StepReport {
@@ -518,11 +548,21 @@ pub async fn execute(
             // abort after the (already-executed) mint.
             for leg in &opp.legs {
                 let fill = submit_clob_order(
-                    clob_base, cfg, &leg.token_id, ClobSide::Sell,
-                    leg.price, opp.sets, opp.neg_risk, "FOK",
+                    clob_base,
+                    cfg,
+                    &leg.token_id,
+                    ClobSide::Sell,
+                    leg.price,
+                    opp.sets,
+                    opp.neg_risk,
+                    "FOK",
                 )
                 .await?;
-                let note = if fill.matched { "filled" } else { "UNFILLED — leg held to resolution" };
+                let note = if fill.matched {
+                    "filled"
+                } else {
+                    "UNFILLED — leg held to resolution"
+                };
                 steps.push(StepReport {
                     label: format!("clob Sell {} [{note}]", leg.label),
                     reference: fill.order_id,
@@ -537,8 +577,14 @@ pub async fn execute(
         PredictionStrategy::NegRiskBasket => {
             for (i, leg) in opp.legs.iter().enumerate() {
                 let fill = submit_clob_order(
-                    clob_base, cfg, &leg.token_id, clob_side(leg.side),
-                    leg.price, opp.sets, opp.neg_risk, "FOK",
+                    clob_base,
+                    cfg,
+                    &leg.token_id,
+                    clob_side(leg.side),
+                    leg.price,
+                    opp.sets,
+                    opp.neg_risk,
+                    "FOK",
                 )
                 .await?;
                 steps.push(StepReport {
@@ -618,7 +664,9 @@ mod tests {
         assert!(fok_matched(&json!({"status": "MATCHED", "success": true})));
         // A killed FOK returns 2xx with unmatched/success:false → NOT filled.
         assert!(!fok_matched(&json!({"status": "unmatched"})));
-        assert!(!fok_matched(&json!({"success": false, "status": "matched"})));
+        assert!(!fok_matched(
+            &json!({"success": false, "status": "matched"})
+        ));
         assert!(!fok_matched(&json!({"status": "live"})));
         assert!(!fok_matched(&json!({"status": "delayed"})));
         // Ambiguous / missing status must be treated as unfilled (fail-closed) so

@@ -60,7 +60,7 @@ use tokio::sync::watch;
 use tracing::{info, warn};
 
 use crate::database::PgClient;
-use crate::exchanges::polymarket_data::{PolymarketDataApi, UpDownMarket, Underlying};
+use crate::exchanges::polymarket_data::{PolymarketDataApi, Underlying, UpDownMarket};
 use crate::exchanges::polymarket_ws::{LiveEvent, LiveFeed, Subscription};
 use crate::polymarket_risk::{RiskConfig, RiskManager};
 
@@ -343,7 +343,10 @@ pub enum DipArbSignal {
     Leg2(Leg2Signal),
     /// Leg 2 never arrived — dump leg 1 at market rather than hold an
     /// unhedged bet into resolution.
-    ExitLeg1 { round_id: String, leg: FilledLeg },
+    ExitLeg1 {
+        round_id: String,
+        leg: FilledLeg,
+    },
 }
 
 /// Profit rate on a completed set: \$1 payout against `total_cost` paid.
@@ -908,7 +911,12 @@ async fn handle_signal(
             leg1.token_id = token_for(leg1.side);
             let notional = leg1.target_price * leg1.shares;
             if let Err(error) = pg
-                .record_dip_arb_event("leg1_signal", market, &serde_json::json!(&leg1), live.is_none())
+                .record_dip_arb_event(
+                    "leg1_signal",
+                    market,
+                    &serde_json::json!(&leg1),
+                    live.is_none(),
+                )
                 .await
             {
                 warn!(?error, "dip-arb: failed to record leg1 signal");
@@ -960,7 +968,12 @@ async fn handle_signal(
                 "dip-arb leg2 signal"
             );
             if let Err(error) = pg
-                .record_dip_arb_event("leg2_signal", market, &serde_json::json!(&leg2), live.is_none())
+                .record_dip_arb_event(
+                    "leg2_signal",
+                    market,
+                    &serde_json::json!(&leg2),
+                    live.is_none(),
+                )
                 .await
             {
                 warn!(?error, "dip-arb: failed to record leg2 signal");
@@ -990,8 +1003,9 @@ async fn handle_signal(
                     // Merge the completed set straight back to collateral —
                     // the whole point is not to wait for resolution.
                     if config.auto_merge {
-                        let onchain =
-                            crate::exchanges::polymarket_onchain::PolymarketOnchain::new(cfg.clone());
+                        let onchain = crate::exchanges::polymarket_onchain::PolymarketOnchain::new(
+                            cfg.clone(),
+                        );
                         match onchain
                             .merge_paired(
                                 &market.condition_id,
@@ -1023,7 +1037,12 @@ async fn handle_signal(
             );
             stats.rounds_expired += 1;
             if let Err(error) = pg
-                .record_dip_arb_event("leg1_exit", market, &serde_json::json!(&leg), live.is_none())
+                .record_dip_arb_event(
+                    "leg1_exit",
+                    market,
+                    &serde_json::json!(&leg),
+                    live.is_none(),
+                )
                 .await
             {
                 warn!(?error, "dip-arb: failed to record leg1 exit");
@@ -1031,8 +1050,7 @@ async fn handle_signal(
             if let Some(cfg) = live {
                 // Sell into the bid with slippage room — getting flat matters
                 // more than the last basis point here.
-                let exit_price =
-                    (leg.price * (Decimal::ONE - config.max_slippage)).max(dec!(0.01));
+                let exit_price = (leg.price * (Decimal::ONE - config.max_slippage)).max(dec!(0.01));
                 match submit_clob_order(
                     clob_base,
                     cfg,
@@ -1051,9 +1069,9 @@ async fn handle_signal(
                         risk.release_exposure(leg.price * leg.shares);
                         stats.realized_profit_usd += loss;
                     }
-                    Ok(_) => warn!(
-                        "dip-arb: exit FOK unfilled — leg1 still open, holding to resolution"
-                    ),
+                    Ok(_) => {
+                        warn!("dip-arb: exit FOK unfilled — leg1 still open, holding to resolution")
+                    }
                     Err(error) => warn!(?error, "dip-arb: exit order failed"),
                 }
             }
@@ -1199,7 +1217,8 @@ mod tests {
         assert!(e.history.is_empty());
         e.on_book(touch(dec!(0.40), dec!(0.60)), T0 + 900_000);
         assert!(
-            e.on_book(touch(dec!(0.40), dec!(0.60)), T0 + 903_500).is_none()
+            e.on_book(touch(dec!(0.40), dec!(0.60)), T0 + 903_500)
+                .is_none()
         );
     }
 
@@ -1226,7 +1245,10 @@ mod tests {
         });
         e.start_round("r".into(), dec!(0), touch(dec!(0.5), dec!(0.5)), T0, 15);
         e.on_book(touch(dec!(0.50), dec!(0.50)), T0);
-        assert!(e.on_book(touch(dec!(0.65), dec!(0.50)), T0 + 3_500).is_none());
+        assert!(
+            e.on_book(touch(dec!(0.65), dec!(0.50)), T0 + 3_500)
+                .is_none()
+        );
     }
 
     #[test]
@@ -1235,7 +1257,8 @@ mod tests {
         // A textbook dip, but 3 minutes into a round with a 2-minute window.
         e.on_book(touch(dec!(0.50), dec!(0.50)), T0 + 180_000);
         assert!(
-            e.on_book(touch(dec!(0.40), dec!(0.50)), T0 + 183_500).is_none(),
+            e.on_book(touch(dec!(0.40), dec!(0.50)), T0 + 183_500)
+                .is_none(),
             "late entries leave no time to hedge"
         );
     }
@@ -1251,7 +1274,10 @@ mod tests {
             filled_at_ms: T0,
         });
         // Hedge at 0.50 → padded 0.51 → total 0.96 > 0.92 target: wait.
-        assert!(e.on_book(touch(dec!(0.45), dec!(0.50)), T0 + 1_000).is_none());
+        assert!(
+            e.on_book(touch(dec!(0.45), dec!(0.50)), T0 + 1_000)
+                .is_none()
+        );
 
         // Hedge falls to 0.45 → padded 0.459 → total 0.909 ≤ 0.92: hedge now.
         let signal = e.on_book(touch(dec!(0.45), dec!(0.45)), T0 + 2_000);
@@ -1306,11 +1332,17 @@ mod tests {
         });
         e.start_round("r".into(), dec!(0), touch(dec!(0.5), dec!(0.5)), T0, 15);
         e.on_book(touch(dec!(0.50), dec!(0.50)), T0);
-        assert!(e.on_book(touch(dec!(0.40), dec!(0.50)), T0 + 3_500).is_some());
+        assert!(
+            e.on_book(touch(dec!(0.40), dec!(0.50)), T0 + 3_500)
+                .is_some()
+        );
         let before = e.history.len();
         // Second dip inside the cooldown: no signal, but the sample is kept so
         // the window baseline stays continuous.
-        assert!(e.on_book(touch(dec!(0.30), dec!(0.50)), T0 + 5_000).is_none());
+        assert!(
+            e.on_book(touch(dec!(0.30), dec!(0.50)), T0 + 5_000)
+                .is_none()
+        );
         assert_eq!(e.history.len(), before + 1);
     }
 
@@ -1326,7 +1358,10 @@ mod tests {
         e.on_book(touch(dec!(0.50), dec!(0.50)), T0);
         // 1 share @ ~0.41 = $0.41 — under the $1.50 floor, so no entry: a
         // position that small could not be exited.
-        assert!(e.on_book(touch(dec!(0.40), dec!(0.50)), T0 + 3_500).is_none());
+        assert!(
+            e.on_book(touch(dec!(0.40), dec!(0.50)), T0 + 3_500)
+                .is_none()
+        );
     }
 
     #[test]
@@ -1344,7 +1379,10 @@ mod tests {
         e.on_leg2_filled();
         assert_eq!(e.round.as_ref().unwrap().phase, RoundPhase::Completed);
         // A completed round stops signalling entirely.
-        assert!(e.on_book(touch(dec!(0.10), dec!(0.10)), T0 + 10_000).is_none());
+        assert!(
+            e.on_book(touch(dec!(0.10), dec!(0.10)), T0 + 10_000)
+                .is_none()
+        );
     }
 
     #[test]

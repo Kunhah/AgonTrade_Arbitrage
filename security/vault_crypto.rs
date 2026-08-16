@@ -22,9 +22,9 @@ use std::env;
 
 use aes_gcm::aead::Aead;
 use aes_gcm::{Aes256Gcm, Key, KeyInit, Nonce};
-use anyhow::{anyhow, Result};
+use anyhow::{Result, anyhow};
 use argon2::Argon2;
-use base64::{engine::general_purpose, Engine as _};
+use base64::{Engine as _, engine::general_purpose};
 use serde::Deserialize;
 use sqlx::{PgPool, Row};
 use uuid::Uuid;
@@ -66,8 +66,9 @@ fn parse_keyring(keys_json: Option<&str>, key_id: Option<&str>) -> Result<Option
         Some(s) => s,
         None => return Ok(None),
     };
-    let keys: HashMap<String, String> = serde_json::from_str(keys_json)
-        .map_err(|e| anyhow!("{KEYRING_ENV} must be a JSON object of {{\"kid\":\"secret\"}}: {e}"))?;
+    let keys: HashMap<String, String> = serde_json::from_str(keys_json).map_err(|e| {
+        anyhow!("{KEYRING_ENV} must be a JSON object of {{\"kid\":\"secret\"}}: {e}")
+    })?;
     if keys.is_empty() {
         return Ok(None);
     }
@@ -153,7 +154,9 @@ fn decrypt_with(
     let secret: &str = match encrypted.kid.as_deref() {
         Some(kid) => {
             let kr = keyring.ok_or_else(|| {
-                anyhow!("ciphertext is keyed (kid={kid}) but no keyring is configured ({KEYRING_ENV})")
+                anyhow!(
+                    "ciphertext is keyed (kid={kid}) but no keyring is configured ({KEYRING_ENV})"
+                )
             })?;
             kr.secret_for(kid).ok_or_else(|| {
                 anyhow!("unknown key id '{kid}' — a retired key is missing from {KEYRING_ENV}")

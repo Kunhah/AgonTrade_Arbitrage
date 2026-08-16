@@ -363,16 +363,12 @@ impl Exchange for BinanceSpotExchange {
         let bid_price: Decimal = response
             .get("bidPrice")
             .and_then(Value::as_str)
-            .ok_or_else(|| {
-                format!("binance bookTicker {symbol}: missing bidPrice ({response})")
-            })?
+            .ok_or_else(|| format!("binance bookTicker {symbol}: missing bidPrice ({response})"))?
             .parse()?;
         let ask_price: Decimal = response
             .get("askPrice")
             .and_then(Value::as_str)
-            .ok_or_else(|| {
-                format!("binance bookTicker {symbol}: missing askPrice ({response})")
-            })?
+            .ok_or_else(|| format!("binance bookTicker {symbol}: missing askPrice ({response})"))?
             .parse()?;
 
         Ok(MarketData {
@@ -499,10 +495,7 @@ impl Exchange for BinanceSpotExchange {
             symbol: order.symbol,
             side: order.side,
             quantity: order.quantity,
-            filled_quantity: response["executedQty"]
-                .as_str()
-                .unwrap_or("0")
-                .parse()?,
+            filled_quantity: response["executedQty"].as_str().unwrap_or("0").parse()?,
             price: response["price"].as_str().unwrap_or("0").parse()?,
             // Binance returns the real `status` synchronously for MARKET / IOC
             // orders. Hardcoding `New` here forced the executor to keep polling
@@ -517,15 +510,17 @@ impl Exchange for BinanceSpotExchange {
         // that have a price; market orders fall through to REST. Both IOC
         // (taker arb leg) and PostOnly (future maker leg) benefit from the
         // lower latency, so we don't gate on a specific TIF here.
-        let is_fast_limit = matches!(order.order_type, OrderType::Limit)
-            && order.price.is_some();
+        let is_fast_limit = matches!(order.order_type, OrderType::Limit) && order.price.is_some();
 
         if is_fast_limit {
             // Bound the WebSocket attempt so a stalled connection can't sink
             // the whole place_order — REST is the backstop and 200 ms is
             // comfortably above p99 for a healthy ws-api session.
-            if let Ok(Ok(response)) =
-                timeout(WS_ORDER_PLACE_TIMEOUT, self.websocket_order_place(order.clone())).await
+            if let Ok(Ok(response)) = timeout(
+                WS_ORDER_PLACE_TIMEOUT,
+                self.websocket_order_place(order.clone()),
+            )
+            .await
             {
                 return Ok(response);
             }
@@ -560,10 +555,9 @@ impl Exchange for BinanceSpotExchange {
                 Some("BUY") => OrderSide::Buy,
                 Some("SELL") => OrderSide::Sell,
                 other => {
-                    return Err(format!(
-                        "binance get_order {order_id}: unexpected side {other:?}"
-                    )
-                    .into());
+                    return Err(
+                        format!("binance get_order {order_id}: unexpected side {other:?}").into(),
+                    );
                 }
             },
             quantity: response["origQty"].as_str().unwrap_or("0").parse()?,

@@ -213,6 +213,18 @@ pub enum ExecutionPlan {
     /// both crossing the spread. The only style available before maker
     /// support and still the default for non-stablecoin profiles.
     Taker,
+    /// Intentional single-leg volatile entry. Buy now on the discounted spot
+    /// venue, record the filled inventory, and let the bounded held-position
+    /// manager sell it later at the configured profit target, stop, or age
+    /// limit. This is directional and is never inferred from a failed arb leg.
+    BuyAndHold,
+    /// Intentional stablecoin discount/repeg entry.
+    StablecoinRepeg {
+        grid_levels: usize,
+        wall_multiple: Decimal,
+        min_wall_notional: Decimal,
+        resting_ttl_secs: u64,
+    },
     /// Stablecoin-style maker-then-hedge: rest a post-only order on one
     /// venue (earning the maker fee/rebate), and once it fills, hedge the
     /// filled quantity as a taker IOC on the opposite venue.

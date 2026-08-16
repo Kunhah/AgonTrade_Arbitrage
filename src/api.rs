@@ -24,6 +24,7 @@ use crate::security::{
     AuthService, AuthenticatedUser, RateLimit, RateLimiter, UserEntitlement, UserTier,
     auth_middleware,
 };
+use crate::stablecoin_screener::{StablecoinScreener, VolatileScreener};
 use crate::user_profiles::{
     ArbitrageProfileResponse, CreateArbitrageProfileRequest, CreateExchangeAccountRequest,
     DecryptedExchangeAccountResponse, ExchangeAccountResponse, RotateCredentialsRequest,
@@ -38,6 +39,8 @@ pub struct ApiState {
     pub rate_limiter: RateLimiter,
     pub manager: UserBotManager,
     pub latency: LatencyMonitor,
+    pub stablecoin_screener: StablecoinScreener,
+    pub volatile_screener: VolatileScreener,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -68,6 +71,8 @@ pub async fn serve(state: ApiState, bind_addr: &str) -> Result<()> {
         )
         .route("/state", get(get_state))
         .route("/latency", get(get_latency))
+        .route("/stablecoin-screen", get(get_stablecoin_screen))
+        .route("/volatile-screen", get(get_volatile_screen))
         .route("/entitlement", get(get_entitlement))
         .route("/metrics", get(get_metrics))
         .route("/trades", get(list_trades))
@@ -120,6 +125,26 @@ pub async fn serve(state: ApiState, bind_addr: &str) -> Result<()> {
     info!(bind_addr, "arbitrage API listening");
     axum::serve(listener, app).await?;
     Ok(())
+}
+
+/// Latest read-only stablecoin mean-reversion screen. This endpoint never
+/// places an order; it only returns the latest public-market snapshot.
+async fn get_stablecoin_screen(
+    State(state): State<ApiState>,
+    Extension(user): Extension<AuthenticatedUser>,
+) -> ApiResponse<crate::stablecoin_screener::ScreenSnapshot> {
+    enforce_limit(&state, &user, "stablecoin_screen", 120).await?;
+    Ok(Json(state.stablecoin_screener.latest().await))
+}
+
+/// Latest read-only cross-exchange volatile spot screen. Candidates require a
+/// buy ask and sell bid on different venues; this endpoint never places orders.
+async fn get_volatile_screen(
+    State(state): State<ApiState>,
+    Extension(user): Extension<AuthenticatedUser>,
+) -> ApiResponse<crate::stablecoin_screener::VolatileScreenSnapshot> {
+    enforce_limit(&state, &user, "volatile_screen", 120).await?;
+    Ok(Json(state.volatile_screener.latest().await))
 }
 
 fn build_cors_layer() -> Result<Option<CorsLayer>> {
@@ -837,7 +862,9 @@ async fn list_prediction_opportunities(
         .pg
         .list_prediction_opportunities(
             query.limit.unwrap_or(50),
-            query.min_net_edge_bps.unwrap_or(rust_decimal::Decimal::ZERO),
+            query
+                .min_net_edge_bps
+                .unwrap_or(rust_decimal::Decimal::ZERO),
             query.bot_id,
             query.bot_id.map(|_| user.user_id.as_str()),
         )
@@ -870,7 +897,9 @@ async fn prediction_edge_summary(
         .pg
         .prediction_edge_summary(
             query.hours.unwrap_or(168),
-            query.min_depth_edge_bps.unwrap_or(rust_decimal::Decimal::ZERO),
+            query
+                .min_depth_edge_bps
+                .unwrap_or(rust_decimal::Decimal::ZERO),
         )
         .await
         .map_err(internal_error)?;
@@ -948,7 +977,9 @@ async fn set_prediction_bot_activation(
     if !updated {
         return Err(not_found("prediction bot not found"));
     }
-    Ok(Json(json!({ "bot_id": bot_id, "is_active": req.is_active })))
+    Ok(Json(
+        json!({ "bot_id": bot_id, "is_active": req.is_active }),
+    ))
 }
 
 async fn delete_prediction_bot(
@@ -1004,10 +1035,8 @@ async fn list_carry_positions(
         .await
         .map_err(internal_error)?;
     let open_count = positions.iter().filter(|p| p.status == "open").count();
-    let total_accrued: rust_decimal::Decimal = positions
-        .iter()
-        .map(|p| p.accrued_funding_usd)
-        .sum();
+    let total_accrued: rust_decimal::Decimal =
+        positions.iter().map(|p| p.accrued_funding_usd).sum();
     Ok(Json(CarryPositionsPage {
         positions,
         open_count,
@@ -1036,8 +1065,7 @@ async fn get_metrics(
         .await
         .map_err(internal_error)?;
 
-    let metrics =
-        crate::analytics::compute_arb_metrics(&monthly_trades, &carry, now_ms());
+    let metrics = crate::analytics::compute_arb_metrics(&monthly_trades, &carry, now_ms());
     Ok(Json(json!({
         "user_id": user.user_id,
         "source": "arbitrage",
@@ -1056,9 +1084,11 @@ async fn get_state(
         .await
         .map_err(internal_error)?;
     match snapshot {
-        Some(snapshot) => Ok(Json(serde_json::to_value(snapshot).map_err(|error| {
-            internal_error(anyhow::anyhow!(error.to_string()))
-        })?)),
+        Some(snapshot) => {
+            Ok(Json(serde_json::to_value(snapshot).map_err(|error| {
+                internal_error(anyhow::anyhow!(error.to_string()))
+            })?))
+        }
         None => Ok(Json(Value::Null)),
     }
 }
@@ -1099,7 +1129,10 @@ async fn get_latency(
 
     let venues = state.latency.snapshot().await;
     let exchanges: Vec<&_> = venues.iter().filter(|v| v.category == "exchange").collect();
-    let blockchains: Vec<&_> = venues.iter().filter(|v| v.category == "blockchain").collect();
+    let blockchains: Vec<&_> = venues
+        .iter()
+        .filter(|v| v.category == "blockchain")
+        .collect();
     let (total_venues, total_endpoints) = state.latency.catalog_summary();
     let optimized = venues.iter().filter(|v| v.selected_url.is_some()).count();
 
@@ -1405,9 +1438,7 @@ async fn post_convert(
         return Err(bad_request(anyhow::anyhow!("amount must be positive")));
     }
     if request.from_asset.trim().is_empty() {
-        return Err(bad_request(anyhow::anyhow!(
-            "from_asset cannot be empty"
-        )));
+        return Err(bad_request(anyhow::anyhow!("from_asset cannot be empty")));
     }
     let target = request
         .target_stable
@@ -1601,11 +1632,7 @@ fn check_notional_within_tier(
     symbols: &[crate::user_profiles::ProfileSymbolRequest],
     ent: &UserEntitlement,
 ) -> std::result::Result<(), (StatusCode, Json<ApiErrorBody>)> {
-    if let Some(max) = symbols
-        .iter()
-        .filter_map(|s| s.trade_notional_usd)
-        .max()
-    {
+    if let Some(max) = symbols.iter().filter_map(|s| s.trade_notional_usd).max() {
         if max > ent.limits.max_trade_notional_usd {
             return Err(tier_forbidden(format!(
                 "A configured trade notional of ${} exceeds your {} plan cap of ${}. Lower the size or upgrade.",

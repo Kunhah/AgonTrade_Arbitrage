@@ -258,7 +258,9 @@ impl OnChainDexExchange {
         self.config
             .tokens
             .iter()
-            .position(|t| normalize_token_symbol(&t.symbol) == normalize_token_symbol(&token.symbol))
+            .position(|t| {
+                normalize_token_symbol(&t.symbol) == normalize_token_symbol(&token.symbol)
+            })
             .map(|index| index as u128)
             .ok_or_else(|| {
                 format!(
@@ -419,7 +421,11 @@ impl OnChainDexExchange {
         decode_uint256(&result)
     }
 
-    async fn erc20_allowance(&self, token: &OnChainToken, spender: [u8; 20]) -> ExchangeResult<u128> {
+    async fn erc20_allowance(
+        &self,
+        token: &OnChainToken,
+        spender: [u8; 20],
+    ) -> ExchangeResult<u128> {
         let mut data = Vec::with_capacity(68);
         data.extend_from_slice(&ERC20_ALLOWANCE_SELECTOR);
         data.extend_from_slice(&encode_address_word(self.require_wallet_address()?));
@@ -518,9 +524,7 @@ impl OnChainDexExchange {
         // ~45s budget: comfortably covers slow L1 block times; L2s confirm far
         // faster. Private/bundle txs surface here once included in a block.
         for _ in 0..30 {
-            let receipt = self
-                .rpc("eth_getTransactionReceipt", json!([hash]))
-                .await?;
+            let receipt = self.rpc("eth_getTransactionReceipt", json!([hash])).await?;
             if !receipt.is_null() {
                 let status = receipt
                     .get("status")
@@ -607,7 +611,11 @@ impl OnChainDexExchange {
                             hex_address(&quote_token.address)?,
                         ];
                         let data = encode_swap_exact_tokens_for_tokens(
-                            amount_in, min_out, &path, beneficiary, deadline,
+                            amount_in,
+                            min_out,
+                            &path,
+                            beneficiary,
+                            deadline,
                         );
                         (router, router, base_token.clone(), amount_in, data)
                     }
@@ -622,7 +630,11 @@ impl OnChainDexExchange {
                             hex_address(&base_token.address)?,
                         ];
                         let data = encode_swap_tokens_for_exact_tokens(
-                            amount_out, max_in, &path, beneficiary, deadline,
+                            amount_out,
+                            max_in,
+                            &path,
+                            beneficiary,
+                            deadline,
                         );
                         (router, router, quote_token.clone(), max_in, data)
                     }
@@ -667,7 +679,13 @@ impl OnChainDexExchange {
                             slip_down,
                         );
                         let data = encode_univ3_exact_input_single(
-                            base_addr, quote_addr, *fee, beneficiary, deadline, amount_in, min_out,
+                            base_addr,
+                            quote_addr,
+                            *fee,
+                            beneficiary,
+                            deadline,
+                            amount_in,
+                            min_out,
                         );
                         (router, router, base_token.clone(), amount_in, data)
                     }
@@ -678,7 +696,13 @@ impl OnChainDexExchange {
                             slip_up,
                         );
                         let data = encode_univ3_exact_output_single(
-                            quote_addr, base_addr, *fee, beneficiary, deadline, amount_out, max_in,
+                            quote_addr,
+                            base_addr,
+                            *fee,
+                            beneficiary,
+                            deadline,
+                            amount_out,
+                            max_in,
                         );
                         (router, router, quote_token.clone(), max_in, data)
                     }
@@ -872,7 +896,10 @@ impl Exchange for OnChainDexExchange {
                 self.curve_bid_ask(pool_address, &base_token, &quote_token)
                     .await?
             }
-            PoolKind::UniswapV3 { quoter_address, fee } => {
+            PoolKind::UniswapV3 {
+                quoter_address,
+                fee,
+            } => {
                 self.univ3_bid_ask(quoter_address, *fee, &base_token, &quote_token)
                     .await?
             }
@@ -1029,7 +1056,10 @@ pub(crate) struct LegacyTransaction {
     pub(crate) data: Vec<u8>,
 }
 
-pub(crate) fn sign_legacy_transaction(secret_key: &SecretKey, tx: LegacyTransaction) -> ExchangeResult<Vec<u8>> {
+pub(crate) fn sign_legacy_transaction(
+    secret_key: &SecretKey,
+    tx: LegacyTransaction,
+) -> ExchangeResult<Vec<u8>> {
     let mut signing_stream = RlpStream::new_list(9);
     append_u128(&mut signing_stream, tx.nonce);
     append_u128(&mut signing_stream, tx.gas_price);
@@ -1386,7 +1416,10 @@ mod swap_encoding_tests {
         // hardcoded constants (proves keccak is correct), then against the
         // canonical Curve / Uniswap-V3 selectors used by the live encoders.
         assert_eq!(selector("approve(address,uint256)"), ERC20_APPROVE_SELECTOR);
-        assert_eq!(selector("get_dy(int128,int128,uint256)"), CURVE_GET_DY_SELECTOR);
+        assert_eq!(
+            selector("get_dy(int128,int128,uint256)"),
+            CURVE_GET_DY_SELECTOR
+        );
         // Curve exchange(int128,int128,uint256,uint256) = 0x3df02124
         assert_eq!(
             selector("exchange(int128,int128,uint256,uint256)"),
@@ -1430,6 +1463,9 @@ mod swap_encoding_tests {
         assert_eq!(&data[0..4], &[0x41, 0x4b, 0xf3, 0x89]);
         // fee (uint24=500) sits in the 3rd word's last bytes.
         let fee_word = &data[4 + 64..4 + 96];
-        assert_eq!(u32::from_be_bytes([fee_word[28], fee_word[29], fee_word[30], fee_word[31]]), 500);
+        assert_eq!(
+            u32::from_be_bytes([fee_word[28], fee_word[29], fee_word[30], fee_word[31]]),
+            500
+        );
     }
 }

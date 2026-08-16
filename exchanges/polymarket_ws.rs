@@ -333,16 +333,17 @@ fn decode_message(message: &Value) -> Vec<LiveEvent> {
     match (topic, kind) {
         ("clob_market", "agg_orderbook") | ("clob_market", "book") => rows
             .iter()
-            .filter_map(|row| decode_book(row).map(|(token_id, book)| LiveEvent::Book { token_id, book }))
+            .filter_map(|row| {
+                decode_book(row).map(|(token_id, book)| LiveEvent::Book { token_id, book })
+            })
             .collect(),
         ("activity", _) => rows
             .iter()
             .filter_map(|row| decode_trade(row).map(LiveEvent::Trade))
             .collect(),
-        ("crypto_prices_chainlink", _) | ("crypto_prices", _) => rows
-            .iter()
-            .filter_map(|row| decode_price(row))
-            .collect(),
+        ("crypto_prices_chainlink", _) | ("crypto_prices", _) => {
+            rows.iter().filter_map(|row| decode_price(row)).collect()
+        }
         _ => Vec::new(),
     }
 }

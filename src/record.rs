@@ -148,7 +148,8 @@ fn existing_span_secs(path: &str) -> i64 {
 /// one polling task per (venue, symbol), and streams snapshots to a JSONL file
 /// until the duration elapses or Ctrl-C.
 pub async fn run(config: BotConfig) -> Result<()> {
-    let out_path = std::env::var("ARB_RECORD_OUT").unwrap_or_else(|_| "recording.jsonl".to_string());
+    let out_path =
+        std::env::var("ARB_RECORD_OUT").unwrap_or_else(|_| "recording.jsonl".to_string());
     let depth = env_u32("ARB_RECORD_DEPTH", 50);
     let interval_ms = env_u32("ARB_RECORD_INTERVAL_MS", 250).max(1) as u64;
     let mut duration_secs = env_u32("ARB_RECORD_SECS", 0);
@@ -239,8 +240,16 @@ pub async fn run(config: BotConfig) -> Result<()> {
                         ts_ms: chrono::Utc::now().timestamp_millis(),
                         exchange: venue.id().0.clone(),
                         symbol: symbol.0.clone(),
-                        bids: book.bids.into_iter().map(|l| (l.price, l.quantity)).collect(),
-                        asks: book.asks.into_iter().map(|l| (l.price, l.quantity)).collect(),
+                        bids: book
+                            .bids
+                            .into_iter()
+                            .map(|l| (l.price, l.quantity))
+                            .collect(),
+                        asks: book
+                            .asks
+                            .into_iter()
+                            .map(|l| (l.price, l.quantity))
+                            .collect(),
                     };
                     if tx.send(record).await.is_err() {
                         break; // writer gone

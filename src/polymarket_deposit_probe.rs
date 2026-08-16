@@ -43,8 +43,7 @@ pub const FALLBACK_HANDLER_SLOT: &str =
 /// `keccak256("guard_manager.guard.address")` — a Safe guard, if set, can
 /// restrict what even owners are allowed to execute. Relevant because a guard
 /// is one way a deposit wallet could be withdraw-restricted.
-pub const GUARD_SLOT: &str =
-    "0x4a204f620c8c5ccdca3fd54d003badd85ba500436a431f0cbda4f558c93c34c8";
+pub const GUARD_SLOT: &str = "0x4a204f620c8c5ccdca3fd54d003badd85ba500436a431f0cbda4f558c93c34c8";
 
 /// The Safe singleton/masterCopy is stored at slot 0.
 pub const MASTERCOPY_SLOT: &str =
@@ -204,15 +203,29 @@ pub async fn run_from_env() -> anyhow::Result<()> {
     out.push_str(&format!(
         "  fallback handler: {}{}\n",
         report.fallback_handler,
-        if report.handler_is_known_stock { "  (stock Safe handler)" } else { "  (CUSTOM — read this)" }
+        if report.handler_is_known_stock {
+            "  (stock Safe handler)"
+        } else {
+            "  (CUSTOM — read this)"
+        }
     ));
     out.push_str(&format!(
         "  guard:            {}\n",
-        if is_zero_address(&report.guard) { "none" } else { &report.guard }
+        if is_zero_address(&report.guard) {
+            "none"
+        } else {
+            &report.guard
+        }
     ));
     out.push_str(&format!("  threshold:        {}\n", report.threshold));
-    out.push_str(&format!("  owners:           {}\n", report.owners.join(", ")));
-    out.push_str(&format!("\n  VERDICT: {}\n  {}\n  NEXT: {}\n", verdict.summary, verdict.detail, verdict.next));
+    out.push_str(&format!(
+        "  owners:           {}\n",
+        report.owners.join(", ")
+    ));
+    out.push_str(&format!(
+        "\n  VERDICT: {}\n  {}\n  NEXT: {}\n",
+        verdict.summary, verdict.detail, verdict.next
+    ));
     tracing::warn!("{out}");
     Ok(())
 }
@@ -241,11 +254,16 @@ async fn read_address_slot(
     wallet: &str,
     slot: &str,
 ) -> ExchangeResult<String> {
-    let raw = rpc(http, rpc_url, "eth_getStorageAt", json!([wallet, slot, "latest"]))
-        .await?
-        .as_str()
-        .ok_or("eth_getStorageAt: expected hex result")?
-        .to_string();
+    let raw = rpc(
+        http,
+        rpc_url,
+        "eth_getStorageAt",
+        json!([wallet, slot, "latest"]),
+    )
+    .await?
+    .as_str()
+    .ok_or("eth_getStorageAt: expected hex result")?
+    .to_string();
     Ok(address_from_word(&raw))
 }
 
@@ -340,14 +358,20 @@ mod tests {
     fn safe_storage_slots_are_the_real_keccak_constants() {
         // A wrong hard-coded slot would silently read garbage, so pin them to
         // the actual keccak of the Safe's storage keys.
-        assert_eq!(keccak_hex("fallback_manager.handler.address"), FALLBACK_HANDLER_SLOT);
+        assert_eq!(
+            keccak_hex("fallback_manager.handler.address"),
+            FALLBACK_HANDLER_SLOT
+        );
         assert_eq!(keccak_hex("guard_manager.guard.address"), GUARD_SLOT);
     }
 
     #[test]
     fn address_is_the_low_20_bytes_of_the_word() {
         let word = "0x000000000000000000000000f48f2b2d2a534e402487b3ee7c18c33aec0fe5e4";
-        assert_eq!(address_from_word(word), "0xf48f2b2d2a534e402487b3ee7c18c33aec0fe5e4");
+        assert_eq!(
+            address_from_word(word),
+            "0xf48f2b2d2a534e402487b3ee7c18c33aec0fe5e4"
+        );
         // A short/empty word doesn't panic.
         assert_eq!(address_from_word("0x00"), "0x00");
     }
@@ -361,7 +385,8 @@ mod tests {
             "0x{}{}{}{}",
             "0000000000000000000000000000000000000000000000000000000000000020",
             "0000000000000000000000000000000000000000000000000000000000000002",
-            a, b,
+            a,
+            b,
         );
         let owners = decode_address_array(&result);
         assert_eq!(owners.len(), 2);
@@ -428,13 +453,20 @@ mod tests {
         let v = verdict(&r, Some("0xnonowner"));
         assert!(v.summary.contains("PLAUSIBLE"));
         // It must hand the operator the exact contract to read.
-        assert!(v.next.contains("polygonscan.com/address/0xCustomDepositWalletHandler"));
+        assert!(
+            v.next
+                .contains("polygonscan.com/address/0xCustomDepositWalletHandler")
+        );
     }
 
     #[test]
     fn zero_address_detection() {
         assert!(is_zero_address(ZERO));
-        assert!(is_zero_address("0x0000000000000000000000000000000000000000"));
-        assert!(!is_zero_address("0x1111111111111111111111111111111111111111"));
+        assert!(is_zero_address(
+            "0x0000000000000000000000000000000000000000"
+        ));
+        assert!(!is_zero_address(
+            "0x1111111111111111111111111111111111111111"
+        ));
     }
 }

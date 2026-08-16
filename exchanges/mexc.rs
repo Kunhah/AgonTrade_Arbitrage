@@ -160,13 +160,37 @@ mod pb {
             let field = (tag >> 3) as u32;
             let wire = (tag & 0x7) as u32;
             match (field, wire) {
-                (1, 2) => out.interval = std::str::from_utf8(read_length_delimited(buf, &mut cursor)?).ok()?.to_string(),
+                (1, 2) => {
+                    out.interval = std::str::from_utf8(read_length_delimited(buf, &mut cursor)?)
+                        .ok()?
+                        .to_string()
+                }
                 (2, 0) => out.window_start = read_varint(buf, &mut cursor)? as i64,
-                (3, 2) => out.open = std::str::from_utf8(read_length_delimited(buf, &mut cursor)?).ok()?.to_string(),
-                (4, 2) => out.close = std::str::from_utf8(read_length_delimited(buf, &mut cursor)?).ok()?.to_string(),
-                (5, 2) => out.high = std::str::from_utf8(read_length_delimited(buf, &mut cursor)?).ok()?.to_string(),
-                (6, 2) => out.low = std::str::from_utf8(read_length_delimited(buf, &mut cursor)?).ok()?.to_string(),
-                (7, 2) => out.volume = std::str::from_utf8(read_length_delimited(buf, &mut cursor)?).ok()?.to_string(),
+                (3, 2) => {
+                    out.open = std::str::from_utf8(read_length_delimited(buf, &mut cursor)?)
+                        .ok()?
+                        .to_string()
+                }
+                (4, 2) => {
+                    out.close = std::str::from_utf8(read_length_delimited(buf, &mut cursor)?)
+                        .ok()?
+                        .to_string()
+                }
+                (5, 2) => {
+                    out.high = std::str::from_utf8(read_length_delimited(buf, &mut cursor)?)
+                        .ok()?
+                        .to_string()
+                }
+                (6, 2) => {
+                    out.low = std::str::from_utf8(read_length_delimited(buf, &mut cursor)?)
+                        .ok()?
+                        .to_string()
+                }
+                (7, 2) => {
+                    out.volume = std::str::from_utf8(read_length_delimited(buf, &mut cursor)?)
+                        .ok()?
+                        .to_string()
+                }
                 (9, 0) => out.window_end = read_varint(buf, &mut cursor)? as i64,
                 _ => skip_field(buf, &mut cursor, wire)?,
             }
@@ -411,8 +435,8 @@ impl Exchange for MexcExchange {
         // confirmed empirically (USDCUSDT returns "1" = $1 minimum). Treat
         // a missing/zero value as "no floor reported" so it doesn't
         // override another venue's stricter cap.
-        let min_notional = parse_decimal_field("quoteAmountPrecision")
-            .filter(|d| *d > Decimal::ZERO);
+        let min_notional =
+            parse_decimal_field("quoteAmountPrecision").filter(|d| *d > Decimal::ZERO);
 
         Ok(crate::venue_filters::SymbolFilters {
             quantity_scale,
@@ -485,7 +509,12 @@ impl Exchange for MexcExchange {
         // "null", which then leaked through the executor as a junk id.
         let order_id = response
             .get("orderId")
-            .and_then(|value| value.as_str().map(str::to_string).or_else(|| value.as_i64().map(|n| n.to_string())))
+            .and_then(|value| {
+                value
+                    .as_str()
+                    .map(str::to_string)
+                    .or_else(|| value.as_i64().map(|n| n.to_string()))
+            })
             .unwrap_or_default();
         if order_id.is_empty() {
             return Err(format!("MEXC place_order: missing orderId ({response})").into());
@@ -594,9 +623,7 @@ impl Exchange for MexcExchange {
         if response.is_object() {
             mexc_check_error(&response)?;
         }
-        let rows = response
-            .as_array()
-            .ok_or("MEXC klines: expected array")?;
+        let rows = response.as_array().ok_or("MEXC klines: expected array")?;
         let interval_ms = Self::interval_millis(interval);
 
         // Row layout: [open_time, open, high, low, close, volume, close_time, quote_volume].

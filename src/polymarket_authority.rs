@@ -71,8 +71,12 @@ pub fn decide(
     }
     match delegation {
         // Only POLY_1271 (deposit wallet) is a supported per-user path.
-        Some((wallet, sig)) if SignatureType::from_u8(sig as u8) == Some(SignatureType::Poly1271) => {
-            AuthorityDecision::Delegated { deposit_wallet: wallet }
+        Some((wallet, sig))
+            if SignatureType::from_u8(sig as u8) == Some(SignatureType::Poly1271) =>
+        {
+            AuthorityDecision::Delegated {
+                deposit_wallet: wallet,
+            }
         }
         Some((_, sig)) => AuthorityDecision::Paper(PaperReason::UnsupportedSignatureType(sig)),
         None => AuthorityDecision::Paper(PaperReason::NoDelegation),
@@ -90,7 +94,11 @@ pub async fn live_config_for(user_id: &str, pg: &PgClient) -> Option<PolymarketL
     let house_present = house.is_some();
     let live_enabled = house.as_ref().map(|c| c.live_enabled).unwrap_or(false);
 
-    let delegation = pg.active_polymarket_delegation(user_id).await.ok().flatten();
+    let delegation = pg
+        .active_polymarket_delegation(user_id)
+        .await
+        .ok()
+        .flatten();
 
     match decide(house_present, live_enabled, delegation) {
         AuthorityDecision::Delegated { deposit_wallet } => {
@@ -98,13 +106,21 @@ pub async fn live_config_for(user_id: &str, pg: &PgClient) -> Option<PolymarketL
             match sign::parse_address(&deposit_wallet) {
                 Ok(addr) => Some(house.delegated_for(addr)),
                 Err(error) => {
-                    tracing::warn!(user = user_id, ?error, "polymarket: bad deposit wallet in delegation — staying paper");
+                    tracing::warn!(
+                        user = user_id,
+                        ?error,
+                        "polymarket: bad deposit wallet in delegation — staying paper"
+                    );
                     None
                 }
             }
         }
         AuthorityDecision::Paper(reason) => {
-            tracing::debug!(user = user_id, reason = reason.as_str(), "polymarket: no live authority — paper");
+            tracing::debug!(
+                user = user_id,
+                reason = reason.as_str(),
+                "polymarket: no live authority — paper"
+            );
             None
         }
     }
@@ -147,7 +163,9 @@ mod tests {
     fn a_valid_delegation_authorises_the_users_own_wallet() {
         assert_eq!(
             decide(true, true, Some(("0xdeadbeef".into(), POLY_1271))),
-            AuthorityDecision::Delegated { deposit_wallet: "0xdeadbeef".into() }
+            AuthorityDecision::Delegated {
+                deposit_wallet: "0xdeadbeef".into()
+            }
         );
     }
 

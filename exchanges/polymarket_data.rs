@@ -128,7 +128,11 @@ impl PolymarketDataApi {
 
     /// Every position a wallet holds, newest first. `limit` is clamped to the
     /// API's 500-row page.
-    pub async fn positions(&self, address: &str, limit: usize) -> ExchangeResult<Vec<DataPosition>> {
+    pub async fn positions(
+        &self,
+        address: &str,
+        limit: usize,
+    ) -> ExchangeResult<Vec<DataPosition>> {
         let url = format!(
             "{}/positions?user={}&limit={}&sortBy=CURRENT&sortDirection=DESC",
             self.data_base,
@@ -174,7 +178,11 @@ impl PolymarketDataApi {
     }
 
     /// Recent trades by one wallet.
-    pub async fn trades_by_user(&self, address: &str, limit: usize) -> ExchangeResult<Vec<DataTrade>> {
+    pub async fn trades_by_user(
+        &self,
+        address: &str,
+        limit: usize,
+    ) -> ExchangeResult<Vec<DataTrade>> {
         let url = format!(
             "{}/trades?user={}&limit={}",
             self.data_base,
@@ -338,11 +346,7 @@ pub fn underlying_from_slug(slug: &str) -> Option<Underlying> {
 /// the only duration the reference bot's auto-rotate uses.
 pub fn duration_from_slug(slug: &str) -> u32 {
     let lower = slug.to_ascii_lowercase();
-    if lower.contains("-5m-") {
-        5
-    } else {
-        15
-    }
+    if lower.contains("-5m-") { 5 } else { 15 }
 }
 
 fn parse_updown_market(row: &Value) -> Option<UpDownMarket> {
@@ -356,15 +360,13 @@ fn parse_updown_market(row: &Value) -> Option<UpDownMarket> {
     }
     let underlying = underlying_from_slug(slug)?;
     let condition_id = row.get("conditionId").and_then(Value::as_str)?.to_string();
-    let token_ids = crate::exchanges::polymarket::decode_string_array_public(
-        row.get("clobTokenIds"),
-    )?;
+    let token_ids =
+        crate::exchanges::polymarket::decode_string_array_public(row.get("clobTokenIds"))?;
     if token_ids.len() != 2 {
         return None;
     }
-    let labels =
-        crate::exchanges::polymarket::decode_string_array_public(row.get("outcomes"))
-            .unwrap_or_default();
+    let labels = crate::exchanges::polymarket::decode_string_array_public(row.get("outcomes"))
+        .unwrap_or_default();
     // Gamma lists outcomes in declaration order, which for these markets is
     // ["Up","Down"] — but don't assume it: match on the label when present so a
     // reordered payload can't invert every hedge.
@@ -511,7 +513,10 @@ mod tests {
         });
         let p = parse_position(&row).expect("parses");
         assert_eq!(p.size, dec!(10.5));
-        assert!(p.cash_pnl < Decimal::ZERO, "a losing position stays negative");
+        assert!(
+            p.cash_pnl < Decimal::ZERO,
+            "a losing position stays negative"
+        );
     }
 
     #[test]
@@ -564,7 +569,10 @@ mod tests {
 
     #[test]
     fn slug_parsing_covers_duration_and_underlying() {
-        assert_eq!(underlying_from_slug("btc-updown-5m-1"), Some(Underlying::Btc));
+        assert_eq!(
+            underlying_from_slug("btc-updown-5m-1"),
+            Some(Underlying::Btc)
+        );
         assert_eq!(duration_from_slug("btc-updown-5m-1"), 5);
         assert_eq!(duration_from_slug("btc-updown-15m-1"), 15);
         assert_eq!(underlying_from_slug("doge-updown-5m-1"), None);

@@ -56,10 +56,10 @@ pub fn default_native_token_usd(chain_id: u64) -> Decimal {
     match chain_id {
         // ETH-gas chains: mainnet, Optimism, Base, Arbitrum, Linea, Scroll, Blast.
         1 | 10 | 8453 | 42161 | 59144 | 534352 | 81457 => dec!(3000),
-        56 => dec!(600),     // BNB Smart Chain
-        137 => dec!(0.5),    // Polygon PoS (POL/MATIC)
-        43114 => dec!(30),   // Avalanche C-Chain (AVAX)
-        _ => dec!(0),        // unknown → no live conversion, keep static estimate
+        56 => dec!(600),   // BNB Smart Chain
+        137 => dec!(0.5),  // Polygon PoS (POL/MATIC)
+        43114 => dec!(30), // Avalanche C-Chain (AVAX)
+        _ => dec!(0),      // unknown → no live conversion, keep static estimate
     }
 }
 

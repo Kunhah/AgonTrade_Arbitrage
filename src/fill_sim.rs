@@ -137,7 +137,14 @@ mod tests {
     #[test]
     fn buy_walks_multiple_levels_and_vwaps() {
         // Want 10 but only 4 @100 and 6 @101 exist within limit → VWAP.
-        let b = book(vec![], vec![(dec!(100), dec!(4)), (dec!(101), dec!(6)), (dec!(102), dec!(50))]);
+        let b = book(
+            vec![],
+            vec![
+                (dec!(100), dec!(4)),
+                (dec!(101), dec!(6)),
+                (dec!(102), dec!(50)),
+            ],
+        );
         let fill = simulate_taker_fill(&b, Side::Buy, dec!(10), dec!(101));
         assert_eq!(fill.filled_quantity, dec!(10));
         // (4*100 + 6*101) / 10 = (400 + 606)/10 = 100.6
@@ -171,7 +178,14 @@ mod tests {
 
     #[test]
     fn sell_walks_bids_downward_and_vwaps() {
-        let b = book(vec![(dec!(100), dec!(4)), (dec!(99), dec!(6)), (dec!(98), dec!(50))], vec![]);
+        let b = book(
+            vec![
+                (dec!(100), dec!(4)),
+                (dec!(99), dec!(6)),
+                (dec!(98), dec!(50)),
+            ],
+            vec![],
+        );
         let fill = simulate_taker_fill(&b, Side::Sell, dec!(10), dec!(99));
         assert_eq!(fill.filled_quantity, dec!(10));
         // (4*100 + 6*99)/10 = (400 + 594)/10 = 99.4

@@ -430,7 +430,11 @@ impl Exchange for BloFinExchange {
             // assumes linear USDT-margined sizing.
             .filter(|row| row.get("contractType").and_then(Value::as_str) == Some("linear"))
             .filter(|row| row.get("state").and_then(Value::as_str) == Some("live"))
-            .filter_map(|row| row.get("instId").and_then(Value::as_str).map(str::to_string))
+            .filter_map(|row| {
+                row.get("instId")
+                    .and_then(Value::as_str)
+                    .map(str::to_string)
+            })
             .collect())
     }
 
@@ -517,7 +521,10 @@ impl Exchange for BloFinExchange {
     }
 
     async fn get_funding_rate(&self, symbol: &str) -> ExchangeResult<FundingInfo> {
-        let url = format!("{}/api/v1/market/funding-rate?instId={symbol}", self.base_url);
+        let url = format!(
+            "{}/api/v1/market/funding-rate?instId={symbol}",
+            self.base_url
+        );
         let response: Value = self.client.get(url).send().await?.json().await?;
         blofin_check_code(&response)?;
         let row = response
@@ -553,7 +560,11 @@ impl Exchange for BloFinExchange {
             mark_price,
             index_price: {
                 let index = blofin_decimal(mark_row, "indexPrice");
-                if index > Decimal::ZERO { index } else { mark_price }
+                if index > Decimal::ZERO {
+                    index
+                } else {
+                    mark_price
+                }
             },
             next_funding_time_ms,
         })
@@ -566,9 +577,7 @@ impl Exchange for BloFinExchange {
         let contracts = base_to_contracts(order.quantity, &instrument)?;
 
         if !matches!(order.order_type, OrderType::Market | OrderType::Limit) {
-            return Err(
-                "BloFin: only market and limit orders are wired for this venue".into(),
-            );
+            return Err("BloFin: only market and limit orders are wired for this venue".into());
         }
 
         // Time-in-force is folded into `orderType` on BloFin. This matters: the
@@ -630,7 +639,8 @@ impl Exchange for BloFinExchange {
 
     async fn cancel_order(&self, symbol: &str, order_id: &str) -> ExchangeResult<()> {
         let body = json!({ "instId": symbol, "orderId": order_id });
-        self.signed_post("/api/v1/trade/cancel-order", &body).await?;
+        self.signed_post("/api/v1/trade/cancel-order", &body)
+            .await?;
         Ok(())
     }
 
@@ -967,13 +977,23 @@ mod tests {
         // Base64-ing the raw digest (the OKX style) decodes to 32 bytes; the hex
         // form decodes to a 64-char string.
         let exchange = BloFinExchange::new("key".into(), "secret".into(), "pass".into());
-        let signature = exchange.sign("/api/v1/asset/balances", "GET", "1597026383085", "nonce", "");
+        let signature = exchange.sign(
+            "/api/v1/asset/balances",
+            "GET",
+            "1597026383085",
+            "nonce",
+            "",
+        );
 
         use base64::{Engine as _, engine::general_purpose};
         let decoded = general_purpose::STANDARD.decode(&signature).unwrap();
         assert_eq!(decoded.len(), 64, "must decode to a 64-char hex STRING");
         let hex_text = String::from_utf8(decoded).unwrap();
-        assert!(hex_text.chars().all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase()));
+        assert!(
+            hex_text
+                .chars()
+                .all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase())
+        );
 
         use hmac::{Hmac, Mac};
         use sha2::Sha256;
@@ -991,13 +1011,19 @@ mod tests {
 
     #[test]
     fn base_quantity_converts_to_contracts() {
-        assert_eq!(base_to_contracts(dec!(0.5), &btc_usdt()).unwrap(), dec!(500));
+        assert_eq!(
+            base_to_contracts(dec!(0.5), &btc_usdt()).unwrap(),
+            dec!(500)
+        );
     }
 
     #[test]
     fn contracts_round_down_to_lot_size() {
         // 0.000515 BTC = 0.515 contracts → snaps DOWN to the 0.1 lot.
-        assert_eq!(base_to_contracts(dec!(0.000515), &btc_usdt()).unwrap(), dec!(0.5));
+        assert_eq!(
+            base_to_contracts(dec!(0.000515), &btc_usdt()).unwrap(),
+            dec!(0.5)
+        );
     }
 
     #[test]
@@ -1012,7 +1038,10 @@ mod tests {
         // simulator would see 1000x the real depth.
         let raw = json!([["64968.4", "7192"], ["64968.5", "182"]]);
         let levels = parse_book_side(&raw, &btc_usdt());
-        assert_eq!(levels, vec![(dec!(64968.4), dec!(7.192)), (dec!(64968.5), dec!(0.182))]);
+        assert_eq!(
+            levels,
+            vec![(dec!(64968.4), dec!(7.192)), (dec!(64968.5), dec!(0.182))]
+        );
     }
 
     #[test]

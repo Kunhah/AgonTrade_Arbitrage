@@ -236,6 +236,7 @@ impl Venue for ShadowVenue {
         // that already evaporated shows up as worse slippage or an IOC miss,
         // exactly as it would live. Filling the instant pre-latency snapshot is
         // the optimism that makes paper results lie.
+        let submitted_at = Instant::now();
         self.simulate_latency().await;
         let book = self.fetch_book(&order.symbol).await.ok_or_else(|| {
             anyhow!(
@@ -258,6 +259,12 @@ impl Venue for ShadowVenue {
             // touch, the gap in bps, and the latency that caused it turns an
             // opaque "didn't cross" into an actionable "the edge evaporated in
             // N ms; the price moved X bps past your limit" on the dashboard.
+            //
+            // Report the *measured* submit→snapshot gap, not the configured
+            // latency: the real detect→fill window is that latency plus the
+            // depth fetch's own round trip, and quoting only the former makes
+            // an ordinary few-hundred-ms REST hop read as a violent move
+            // inside 50 ms.
             let touch = match order.side {
                 Side::Buy => book.best_ask(),
                 Side::Sell => book.best_bid(),
@@ -268,10 +275,11 @@ impl Venue for ShadowVenue {
                         * Decimal::from(10_000))
                     .round_dp(2);
                     format!(
-                        " {:?} touch had moved to {} ({} bps past our limit) during the {}ms simulated latency;",
+                        " {:?} touch had moved to {} ({} bps past our limit) over the {}ms detect→fill window ({}ms simulated latency + depth fetch);",
                         order.side,
                         px,
                         gap_bps,
+                        submitted_at.elapsed().as_millis(),
                         self.latency.as_millis(),
                     )
                 }
@@ -488,7 +496,9 @@ mod tests {
             Ok(())
         }
         async fn place_order(&self, _order: OrderRequest) -> Result<OrderAck> {
-            Err(anyhow!("stub: real place_order must never be called in shadow mode"))
+            Err(anyhow!(
+                "stub: real place_order must never be called in shadow mode"
+            ))
         }
         async fn balances(&self) -> Result<Vec<Balance>> {
             Ok(vec![])
@@ -511,12 +521,24 @@ mod tests {
                 exchange: ExchangeId::new("stub"),
                 symbol: sym,
                 bids: vec![
-                    BookLevel { price: dec!(99), quantity: dec!(4) },
-                    BookLevel { price: dec!(98), quantity: dec!(6) },
+                    BookLevel {
+                        price: dec!(99),
+                        quantity: dec!(4),
+                    },
+                    BookLevel {
+                        price: dec!(98),
+                        quantity: dec!(6),
+                    },
                 ],
                 asks: vec![
-                    BookLevel { price: dec!(100), quantity: dec!(4) },
-                    BookLevel { price: dec!(101), quantity: dec!(6) },
+                    BookLevel {
+                        price: dec!(100),
+                        quantity: dec!(4),
+                    },
+                    BookLevel {
+                        price: dec!(101),
+                        quantity: dec!(6),
+                    },
                 ],
                 observed_at: Instant::now(),
             },

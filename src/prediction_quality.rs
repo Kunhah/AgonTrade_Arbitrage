@@ -103,7 +103,12 @@ fn walk(
     let mut level = vec![0usize; ladders.len()];
     let mut remaining: Vec<Decimal> = ladders
         .iter()
-        .map(|ladder| ladder.first().map(|(_, size)| *size).unwrap_or(Decimal::ZERO))
+        .map(|ladder| {
+            ladder
+                .first()
+                .map(|(_, size)| *size)
+                .unwrap_or(Decimal::ZERO)
+        })
         .collect();
 
     let mut sets = Decimal::ZERO;
@@ -163,7 +168,10 @@ fn walk(
             remaining[k] -= chunk;
             if remaining[k] <= Decimal::ZERO {
                 level[k] += 1;
-                remaining[k] = ladder.get(level[k]).map(|(_, s)| *s).unwrap_or(Decimal::ZERO);
+                remaining[k] = ladder
+                    .get(level[k])
+                    .map(|(_, s)| *s)
+                    .unwrap_or(Decimal::ZERO);
             }
         }
     }
@@ -191,7 +199,12 @@ mod tests {
     fn ladder(levels: &[(f64, f64)]) -> Vec<(Decimal, Decimal)> {
         levels
             .iter()
-            .map(|(p, s)| (Decimal::try_from(*p).unwrap(), Decimal::try_from(*s).unwrap()))
+            .map(|(p, s)| {
+                (
+                    Decimal::try_from(*p).unwrap(),
+                    Decimal::try_from(*s).unwrap(),
+                )
+            })
             .collect()
     }
 
@@ -263,7 +276,10 @@ mod tests {
             buy_fill_quality(&[&yes, &empty], dec!(0), dec!(100000)),
             FillQuality::none()
         );
-        assert_eq!(buy_fill_quality(&[], dec!(0), dec!(100000)), FillQuality::none());
+        assert_eq!(
+            buy_fill_quality(&[], dec!(0), dec!(100000)),
+            FillQuality::none()
+        );
     }
 
     #[test]

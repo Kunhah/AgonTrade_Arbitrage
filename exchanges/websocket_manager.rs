@@ -1,8 +1,8 @@
 use anyhow::{Context, Result};
 use futures_util::{SinkExt, StreamExt, stream::SplitSink};
 use once_cell::sync::Lazy;
-use serde_json::Value;
 use parking_lot::Mutex;
+use serde_json::Value;
 use std::collections::VecDeque;
 use std::time::Duration;
 use tokio::net::TcpStream;
@@ -188,8 +188,7 @@ pub async fn binance_wait_for_connection_slot() {
                 return;
             }
 
-            BINANCE_CONNECTION_WINDOW
-                .saturating_sub(now.duration_since(*attempts.front().unwrap()))
+            BINANCE_CONNECTION_WINDOW.saturating_sub(now.duration_since(*attempts.front().unwrap()))
         };
         sleep(wait_for).await;
     }
@@ -449,11 +448,7 @@ pub fn start_combined_json_quotes(
                     // means the socket is already gone — reconnect.
                     let mut subscribed = true;
                     for msg in &subscribe_msgs {
-                        if write
-                            .send(Message::Text(msg.clone().into()))
-                            .await
-                            .is_err()
-                        {
+                        if write.send(Message::Text(msg.clone().into())).await.is_err() {
                             subscribed = false;
                             break;
                         }

@@ -490,9 +490,15 @@ pub trait Exchange: Send + Sync {
         target_stable: &str,
     ) -> Result<ConversionResult, Box<dyn std::error::Error + Send + Sync>> {
         let exchange_type = self.get_type();
-        let canonical = format!("{}/{}", from_asset.to_uppercase(), target_stable.to_uppercase());
-        let symbol =
-            crate::exchanges::factory::ExchangeFactory::canonical_exchange_symbol(&exchange_type, &canonical);
+        let canonical = format!(
+            "{}/{}",
+            from_asset.to_uppercase(),
+            target_stable.to_uppercase()
+        );
+        let symbol = crate::exchanges::factory::ExchangeFactory::canonical_exchange_symbol(
+            &exchange_type,
+            &canonical,
+        );
         let response = self
             .place_order_fast(OrderRequest {
                 symbol: symbol.clone(),

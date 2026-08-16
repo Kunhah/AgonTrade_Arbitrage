@@ -184,7 +184,9 @@ fn realized_usd(feedback: &ExecutionFeedback, notional: Decimal) -> Decimal {
     };
     let pnl = (filled_notional * edge_bps) / dec!(10000);
     match feedback.status {
-        ExecutionStatus::Success | ExecutionStatus::BuyOnlyHedged | ExecutionStatus::SellOnlyHedged => pnl,
+        ExecutionStatus::Success
+        | ExecutionStatus::BuyOnlyHedged
+        | ExecutionStatus::SellOnlyHedged => pnl,
         // For hard failures the realized edge was None; treat as zero, not
         // as an unbounded loss. Operators get loss visibility through the
         // hedged/buy_only/sell_only outcomes which carry a real number.
@@ -192,7 +194,9 @@ fn realized_usd(feedback: &ExecutionFeedback, notional: Decimal) -> Decimal {
         // haven't closed yet) are also zero-PnL events at this point —
         // the held inventory's PnL is realized when a future trade
         // consumes it, not now.
-        ExecutionStatus::Failed | ExecutionStatus::Skipped | ExecutionStatus::BuyOnlyHeld => Decimal::ZERO,
+        ExecutionStatus::Failed | ExecutionStatus::Skipped | ExecutionStatus::BuyOnlyHeld => {
+            Decimal::ZERO
+        }
     }
 }
 

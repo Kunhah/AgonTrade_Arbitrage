@@ -1,7 +1,7 @@
 use anyhow::Result;
 use epochalquant_arbitrage::{
-    app, backtest, config::BotConfig, import, polymarket_deposit_probe, polymarket_verify,
-    record, service,
+    app, backtest, config::BotConfig, import, polymarket_deposit_probe, polymarket_verify, record,
+    service,
 };
 use tracing_subscriber::EnvFilter;
 
@@ -62,6 +62,26 @@ async fn main() -> Result<()> {
         // (fallback handler, owners, guard) to resolve whether withdraw-safe
         // non-owner order-signer delegation is possible. Read-only, no funds.
         "probe-deposit-wallet" => polymarket_deposit_probe::run_from_env().await,
+        // Read-only standalone discovery. Useful for validating public venue
+        // coverage before running the full service; needs no DB or API keys.
+        "screen-stablecoins" => {
+            let snapshot =
+                epochalquant_arbitrage::stablecoin_screener::StablecoinScreener::from_env()
+                    .screen_once()
+                    .await;
+            println!("{}", serde_json::to_string_pretty(&snapshot)?);
+            Ok(())
+        }
+        // Read-only cross-exchange volatile spot discovery. Requires no DB,
+        // API keys, balances, or trading profile and never places an order.
+        "screen-volatile" => {
+            let snapshot =
+                epochalquant_arbitrage::stablecoin_screener::VolatileScreener::from_env()
+                    .screen_once()
+                    .await;
+            println!("{}", serde_json::to_string_pretty(&snapshot)?);
+            Ok(())
+        }
         _ => service::run_from_env().await,
     }
 }

@@ -46,8 +46,7 @@ pub const ERC20_SPENDERS: [&str; 4] = [
 ];
 
 /// Every contract that needs ERC-1155 operator approval over outcome tokens.
-pub const ERC1155_OPERATORS: [&str; 3] =
-    [CTF_EXCHANGE, NEG_RISK_CTF_EXCHANGE, NEG_RISK_ADAPTER];
+pub const ERC1155_OPERATORS: [&str; 3] = [CTF_EXCHANGE, NEG_RISK_CTF_EXCHANGE, NEG_RISK_ADAPTER];
 
 /// `type(uint256).max` — the standard "infinite" ERC-20 approval amount.
 pub const MAX_UINT256: [u8; 32] = [0xff; 32];
@@ -300,13 +299,9 @@ mod tests {
     #[test]
     fn split_calldata_layout_is_abi_correct() {
         let condition = format!("0x{}", "ab".repeat(32)); // 32-byte conditionId
-        let data = split_position_calldata(
-            USDC_COLLATERAL,
-            &condition,
-            &binary_partition(),
-            5_000_000,
-        )
-        .unwrap();
+        let data =
+            split_position_calldata(USDC_COLLATERAL, &condition, &binary_partition(), 5_000_000)
+                .unwrap();
         // selector + 5 head words + (len + 2 elements) tail words = 4 + 8*32.
         assert_eq!(data.len(), 4 + 8 * 32);
         let word = |i: usize| &data[4 + i * 32..4 + (i + 1) * 32];
@@ -339,7 +334,9 @@ mod tests {
 
     #[test]
     fn rejects_malformed_condition_id() {
-        assert!(split_position_calldata(USDC_COLLATERAL, "0x1234", &binary_partition(), 1).is_err());
+        assert!(
+            split_position_calldata(USDC_COLLATERAL, "0x1234", &binary_partition(), 1).is_err()
+        );
     }
 
     #[test]
@@ -362,8 +359,8 @@ mod tests {
     #[test]
     fn redeem_omits_amount_word() {
         let condition = format!("0x{}", "ab".repeat(32));
-        let data = redeem_positions_calldata(USDC_COLLATERAL, &condition, &binary_partition())
-            .unwrap();
+        let data =
+            redeem_positions_calldata(USDC_COLLATERAL, &condition, &binary_partition()).unwrap();
         // selector + 4 head words + (len + 2 elements) = 4 + 7*32. One word
         // shorter than split/merge because redeemPositions takes no amount.
         assert_eq!(data.len(), 4 + 7 * 32);

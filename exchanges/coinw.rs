@@ -86,7 +86,11 @@ impl CoinWExchange {
 
     /// CoinW private endpoints take the same MD5 signed-query pattern; this
     /// helper centralises the dance so cancel/get/balances stay terse.
-    async fn signed_call(&self, command: &str, mut params: HashMap<String, String>) -> ExchangeResult<Value> {
+    async fn signed_call(
+        &self,
+        command: &str,
+        mut params: HashMap<String, String>,
+    ) -> ExchangeResult<Value> {
         params.insert("api_key".to_string(), self.api_key.clone());
         let sign = self.sign(&params);
         let query = params
@@ -131,7 +135,7 @@ impl Exchange for CoinWExchange {
         &self,
         symbol: &str,
     ) -> ExchangeResult<crate::venue_filters::SymbolFilters> {
-        use crate::venue_filters::{step_to_scale, SymbolFilters};
+        use crate::venue_filters::{SymbolFilters, step_to_scale};
 
         // CoinW's `returnSymbol` is the only public source of per-pair trading
         // metadata. Unlike `get_symbols` (which keys off the same endpoint),
@@ -273,7 +277,11 @@ impl Exchange for CoinWExchange {
         let order_id = response["data"]["orderNumber"]
             .as_str()
             .map(str::to_string)
-            .or_else(|| response["data"]["orderNumber"].as_i64().map(|n| n.to_string()))
+            .or_else(|| {
+                response["data"]["orderNumber"]
+                    .as_i64()
+                    .map(|n| n.to_string())
+            })
             .unwrap_or_default();
         if order_id.is_empty() {
             return Err("CoinW place_order: missing orderNumber".into());
@@ -381,16 +389,21 @@ impl Exchange for CoinWExchange {
                 let obj = entry.as_object()?;
                 // CoinW serves either array-of-arrays or array-of-objects depending
                 // on the symbol/period. Handle both with the same field names.
-                let date = obj
-                    .get("date")
-                    .and_then(|v| v.as_i64().or_else(|| v.as_str().and_then(|s| s.parse().ok())))?;
+                let date = obj.get("date").and_then(|v| {
+                    v.as_i64()
+                        .or_else(|| v.as_str().and_then(|s| s.parse().ok()))
+                })?;
                 let open = coinw_decimal(obj.get("open")?);
                 let high = coinw_decimal(obj.get("high")?);
                 let low = coinw_decimal(obj.get("low")?);
                 let close = coinw_decimal(obj.get("close")?);
                 let volume = coinw_decimal(obj.get("volume").unwrap_or(&Value::Null));
                 // CoinW's `date` is seconds; convert to millis for parity.
-                let open_time = if date < 10_000_000_000 { date * 1000 } else { date };
+                let open_time = if date < 10_000_000_000 {
+                    date * 1000
+                } else {
+                    date
+                };
                 Some(Kline {
                     open_time,
                     close_time: open_time + interval_ms,

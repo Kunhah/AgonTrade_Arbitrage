@@ -1,4 +1,6 @@
-use crate::exchanges::http_client::{build_low_latency_client, fmt_decimal_wire, parse_level_pairs};
+use crate::exchanges::http_client::{
+    build_low_latency_client, fmt_decimal_wire, parse_level_pairs,
+};
 use crate::exchanges::traits::*;
 use crate::exchanges::websocket_manager::{
     ParsedQuote, WsKeepAlive, connect_with_retry, start_combined_json_quotes,
@@ -265,7 +267,9 @@ impl Exchange for BybitExchange {
         let bids = parse_level_pairs(&book["b"]);
         let asks = parse_level_pairs(&book["a"]);
         if bids.is_empty() && asks.is_empty() {
-            return Err(format!("bybit orderbook {symbol}: empty/invalid book ({response})").into());
+            return Err(
+                format!("bybit orderbook {symbol}: empty/invalid book ({response})").into(),
+            );
         }
         Ok(OrderBookData {
             symbol: symbol.to_string(),

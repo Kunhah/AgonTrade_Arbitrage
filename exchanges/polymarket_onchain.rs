@@ -113,10 +113,7 @@ impl PolymarketOnchain {
     /// Native MATIC balance (18 decimals) as a whole-unit decimal.
     pub async fn matic_balance(&self) -> ExchangeResult<Decimal> {
         let raw = self
-            .rpc_u256(
-                "eth_getBalance",
-                json!([self.address(), "latest"]),
-            )
+            .rpc_u256("eth_getBalance", json!([self.address(), "latest"]))
             .await?;
         Ok(scale_down(raw, 18))
     }
@@ -149,7 +146,9 @@ impl PolymarketOnchain {
     /// Outcome-token (ERC-1155) balance for one CLOB token id, in shares.
     pub async fn position_balance(&self, token_id: &str) -> ExchangeResult<Decimal> {
         let calldata = ctf::erc1155_balance_of_calldata(&self.address(), token_id)?;
-        let raw = self.eth_call_u256(ctf::CONDITIONAL_TOKENS, &calldata).await?;
+        let raw = self
+            .eth_call_u256(ctf::CONDITIONAL_TOKENS, &calldata)
+            .await?;
         Ok(scale_down(raw, 6))
     }
 
@@ -171,7 +170,10 @@ impl PolymarketOnchain {
         let mut erc1155 = Vec::new();
         for operator in ctf::ERC1155_OPERATORS {
             let calldata = ctf::erc1155_is_approved_calldata(&owner, operator)?;
-            let approved = self.eth_call_u256(ctf::CONDITIONAL_TOKENS, &calldata).await? != 0;
+            let approved = self
+                .eth_call_u256(ctf::CONDITIONAL_TOKENS, &calldata)
+                .await?
+                != 0;
             erc1155.push(ApprovalStatus {
                 spender: operator.to_string(),
                 approved,
@@ -341,7 +343,9 @@ impl PolymarketOnchain {
             "payoutDenominator(bytes32)",
         ));
         calldata.extend_from_slice(&bytes32_word(condition_id)?);
-        let denominator = self.eth_call_u256(ctf::CONDITIONAL_TOKENS, &calldata).await?;
+        let denominator = self
+            .eth_call_u256(ctf::CONDITIONAL_TOKENS, &calldata)
+            .await?;
         if denominator == 0 {
             return Ok(None); // not resolved yet
         }

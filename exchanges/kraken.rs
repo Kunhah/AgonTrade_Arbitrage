@@ -1,4 +1,6 @@
-use crate::exchanges::http_client::{build_low_latency_client, fmt_decimal_wire, parse_level_pairs};
+use crate::exchanges::http_client::{
+    build_low_latency_client, fmt_decimal_wire, parse_level_pairs,
+};
 use crate::exchanges::traits::*;
 use crate::exchanges::websocket_manager::*;
 use async_trait::async_trait;

@@ -381,7 +381,11 @@ pub fn spawn_direct_trader(pg: PgClient, mut shutdown: watch::Receiver<bool>) {
         info!(
             live = live.is_some(),
             "polymarket direct trading started{}",
-            if live.is_some() { " (LIVE)" } else { " (paper — no orders placed)" }
+            if live.is_some() {
+                " (LIVE)"
+            } else {
+                " (paper — no orders placed)"
+            }
         );
 
         let mut cycle =
@@ -651,14 +655,7 @@ async fn submit(
     use crate::exchanges::polymarket_sign::ClobSide;
     let side = if buy { ClobSide::Buy } else { ClobSide::Sell };
     let fill = submit_clob_order(
-        clob_base,
-        cfg,
-        token_id,
-        side,
-        price,
-        shares,
-        neg_risk,
-        "FOK",
+        clob_base, cfg, token_id, side, price, shares, neg_risk, "FOK",
     )
     .await
     .map_err(|e| anyhow::anyhow!("clob order failed: {e}"))?;
@@ -723,7 +720,11 @@ pub async fn redeem_resolved(
             Ok(Some(_winner)) => {
                 done.push(position.condition_id.clone());
                 let outcome = onchain
-                    .redeem(&position.condition_id, position.neg_risk, &[position.shares])
+                    .redeem(
+                        &position.condition_id,
+                        position.neg_risk,
+                        &[position.shares],
+                    )
                     .await
                     .map_err(|e| e.to_string());
                 results.push((position.condition_id.clone(), outcome));
@@ -817,7 +818,12 @@ mod tests {
     #[test]
     fn no_exit_while_inside_every_band() {
         assert_eq!(
-            check_exit(&position(), dec!(0.52), T0 + 1000, &ProtectiveExit::default()),
+            check_exit(
+                &position(),
+                dec!(0.52),
+                T0 + 1000,
+                &ProtectiveExit::default()
+            ),
             None
         );
     }
@@ -884,7 +890,10 @@ mod tests {
     fn max_hold_fires_on_a_flat_position() {
         let policy = ProtectiveExit::default();
         let seven_days = 7 * 86_400_000;
-        assert_eq!(check_exit(&position(), dec!(0.50), T0 + seven_days - 1, &policy), None);
+        assert_eq!(
+            check_exit(&position(), dec!(0.50), T0 + seven_days - 1, &policy),
+            None
+        );
         assert_eq!(
             check_exit(&position(), dec!(0.50), T0 + seven_days, &policy),
             Some(ExitReason::MaxHold)
@@ -899,7 +908,10 @@ mod tests {
             trailing_stop_pct: Decimal::ZERO,
             max_hold_days: 0,
         };
-        assert_eq!(check_exit(&position(), dec!(0.01), T0 + 999_999_999, &policy), None);
+        assert_eq!(
+            check_exit(&position(), dec!(0.01), T0 + 999_999_999, &policy),
+            None
+        );
     }
 
     #[test]
@@ -925,9 +937,18 @@ mod tests {
 
     #[test]
     fn underlying_detection_is_word_aware() {
-        assert_eq!(market_underlying("Will BTC close above 100k?"), Some(Underlying::Btc));
-        assert_eq!(market_underlying("Ethereum ETF approved?"), Some(Underlying::Eth));
-        assert_eq!(market_underlying("Will SOL flip ETH?"), Some(Underlying::Sol));
+        assert_eq!(
+            market_underlying("Will BTC close above 100k?"),
+            Some(Underlying::Btc)
+        );
+        assert_eq!(
+            market_underlying("Ethereum ETF approved?"),
+            Some(Underlying::Eth)
+        );
+        assert_eq!(
+            market_underlying("Will SOL flip ETH?"),
+            Some(Underlying::Sol)
+        );
         // "whether" contains "eth" — a substring match would tag this as an
         // Ethereum market and trade a US-election question on the ETH trend.
         assert_eq!(market_underlying("Whether the bill passes"), None);

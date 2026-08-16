@@ -136,8 +136,8 @@ impl AtomicArbExecutor {
         let operator_address = secret_key_to_address(&operator_key);
         let executor_address = hex_address(&config.executor_address)
             .map_err(|e| anyhow!("invalid executor_address: {e}"))?;
-        let user_address = hex_address(&config.user_address)
-            .map_err(|e| anyhow!("invalid user_address: {e}"))?;
+        let user_address =
+            hex_address(&config.user_address).map_err(|e| anyhow!("invalid user_address: {e}"))?;
 
         let mut tokens = HashMap::new();
         for token in &config.tokens {
@@ -419,8 +419,12 @@ impl AtomicArbExecutor {
                 serde_json::json!([to_prefixed_hex(&self.operator_address), "pending"]),
             )
             .await?;
-        parse_hex_u128(response.as_str().context("eth_getTransactionCount not a hex string")?)
-            .map_err(|e| anyhow!("bad nonce: {e}"))
+        parse_hex_u128(
+            response
+                .as_str()
+                .context("eth_getTransactionCount not a hex string")?,
+        )
+        .map_err(|e| anyhow!("bad nonce: {e}"))
     }
 
     async fn gas_price(&self) -> Result<u128> {
@@ -431,8 +435,12 @@ impl AtomicArbExecutor {
 
     async fn block_number(&self) -> Result<u128> {
         let response = self.rpc("eth_blockNumber", serde_json::json!([])).await?;
-        parse_hex_u128(response.as_str().context("eth_blockNumber not a hex string")?)
-            .map_err(|e| anyhow!("bad block number: {e}"))
+        parse_hex_u128(
+            response
+                .as_str()
+                .context("eth_blockNumber not a hex string")?,
+        )
+        .map_err(|e| anyhow!("bad block number: {e}"))
     }
 
     /// Poll `eth_getTransactionReceipt` until mined. Status `0x1` = success; a
@@ -456,7 +464,9 @@ impl AtomicArbExecutor {
             }
             tokio::time::sleep(Duration::from_millis(1500)).await;
         }
-        Err(anyhow!("atomic arbitrage not confirmed within timeout (tx {tx_hash})"))
+        Err(anyhow!(
+            "atomic arbitrage not confirmed within timeout (tx {tx_hash})"
+        ))
     }
 }
 

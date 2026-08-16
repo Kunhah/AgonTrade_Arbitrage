@@ -297,7 +297,9 @@ impl LatencyMonitor {
         let selected = self.selected.read().await;
         self.venues
             .iter()
-            .map(|venue| build_venue_snapshot(venue, &store, selected.get(&venue.id).map(String::as_str)))
+            .map(|venue| {
+                build_venue_snapshot(venue, &store, selected.get(&venue.id).map(String::as_str))
+            })
             .collect()
     }
 
@@ -433,7 +435,11 @@ fn fold_stats(samples: Option<&VecDeque<Sample>>) -> Stats {
     let ok_count = samples.iter().filter(|s| s.ok).count();
     let success_rate = ok_count as f64 / samples.len() as f64;
 
-    let mut oks: Vec<f64> = samples.iter().filter(|s| s.ok).map(|s| s.latency_ms).collect();
+    let mut oks: Vec<f64> = samples
+        .iter()
+        .filter(|s| s.ok)
+        .map(|s| s.latency_ms)
+        .collect();
 
     let (min_ms, avg_ms, p50_ms, p95_ms, max_ms) = if oks.is_empty() {
         (None, None, None, None, None)
@@ -561,7 +567,9 @@ fn build_venue_snapshot(
                 f64::MAX
             }
         };
-        key(a).partial_cmp(&key(b)).unwrap_or(std::cmp::Ordering::Equal)
+        key(a)
+            .partial_cmp(&key(b))
+            .unwrap_or(std::cmp::Ordering::Equal)
     });
 
     let selected = endpoints.iter().find(|e| e.selected).cloned();
@@ -737,7 +745,11 @@ fn default_cex_venues() -> Vec<Venue> {
         cex(
             "binance_futures",
             "Binance (Futures)",
-            vec![ep_cex("https://fapi.binance.com", "/fapi/v1/ping", "global")],
+            vec![ep_cex(
+                "https://fapi.binance.com",
+                "/fapi/v1/ping",
+                "global",
+            )],
         ),
         cex(
             "bybit",
@@ -750,7 +762,11 @@ fn default_cex_venues() -> Vec<Venue> {
         cex(
             "coinbase",
             "Coinbase",
-            vec![ep_cex("https://api.exchange.coinbase.com", "/time", "global")],
+            vec![ep_cex(
+                "https://api.exchange.coinbase.com",
+                "/time",
+                "global",
+            )],
         ),
         cex(
             "okx",
@@ -768,12 +784,20 @@ fn default_cex_venues() -> Vec<Venue> {
         cex(
             "kraken_futures",
             "Kraken (Futures)",
-            vec![ep_cex("https://futures.kraken.com", "/derivatives/api/v3/tickers", "global")],
+            vec![ep_cex(
+                "https://futures.kraken.com",
+                "/derivatives/api/v3/tickers",
+                "global",
+            )],
         ),
         cex(
             "kucoin",
             "KuCoin",
-            vec![ep_cex("https://api.kucoin.com", "/api/v1/timestamp", "global")],
+            vec![ep_cex(
+                "https://api.kucoin.com",
+                "/api/v1/timestamp",
+                "global",
+            )],
         ),
         cex(
             "mexc",
@@ -788,7 +812,11 @@ fn default_cex_venues() -> Vec<Venue> {
         cex(
             "coinw",
             "CoinW",
-            vec![ep_cex("https://api.coinw.com", "/api/v1/public?command=returnTicker", "global")],
+            vec![ep_cex(
+                "https://api.coinw.com",
+                "/api/v1/public?command=returnTicker",
+                "global",
+            )],
         ),
     ]
 }
@@ -1044,7 +1072,10 @@ mod tests {
 
     #[test]
     fn region_from_url_extracts_sld() {
-        assert_eq!(region_from_url("https://ethereum-rpc.publicnode.com"), "publicnode");
+        assert_eq!(
+            region_from_url("https://ethereum-rpc.publicnode.com"),
+            "publicnode"
+        );
         assert_eq!(region_from_url("https://arb1.arbitrum.io/rpc"), "arbitrum");
         assert_eq!(region_from_url("https://api.coinex.com/v2/time"), "coinex");
     }
@@ -1084,14 +1115,20 @@ mod tests {
         assert_eq!(best_endpoint(vid).as_deref(), Some("https://fast.example"));
         // Re-publishing a new winner overwrites.
         publish_base(vid, "https://faster.example");
-        assert_eq!(best_endpoint(vid).as_deref(), Some("https://faster.example"));
+        assert_eq!(
+            best_endpoint(vid).as_deref(),
+            Some("https://faster.example")
+        );
     }
 
     #[test]
     fn best_rpc_for_chain_reads_published_base() {
         // Publish under a real chain's venue id and resolve by chain id.
         publish_base("optimism", "https://op.example");
-        assert_eq!(best_rpc_for_chain(10).as_deref(), Some("https://op.example"));
+        assert_eq!(
+            best_rpc_for_chain(10).as_deref(),
+            Some("https://op.example")
+        );
         // Untracked chain never resolves.
         assert_eq!(best_rpc_for_chain(123_456), None);
     }
@@ -1101,7 +1138,14 @@ mod tests {
         let cex = default_cex_venues();
         let rpc = default_rpc_venues();
         // Binance spot races several mirrors; every chain has >1 provider.
-        assert!(cex.iter().find(|v| v.id == "binance_spot").unwrap().endpoints.len() >= 3);
+        assert!(
+            cex.iter()
+                .find(|v| v.id == "binance_spot")
+                .unwrap()
+                .endpoints
+                .len()
+                >= 3
+        );
         assert!(rpc.iter().all(|v| !v.endpoints.is_empty()));
         assert!(rpc.iter().any(|v| v.endpoints.len() >= 3));
     }

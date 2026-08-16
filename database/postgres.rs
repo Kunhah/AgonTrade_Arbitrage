@@ -255,9 +255,7 @@ fn arb_schema() -> String {
 /// than `[A-Za-z0-9_]` is rejected so the env var can't smuggle SQL.
 fn sanitize_ident(name: &str) -> Result<String> {
     if !name.is_empty()
-        && name
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || c == '_')
+        && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
         && !name.chars().next().unwrap().is_ascii_digit()
     {
         Ok(name.to_string())
@@ -501,14 +499,17 @@ impl PgClient {
                 "applying bot schema migration"
             );
             for (idx, stmt) in statements.iter().enumerate() {
-                sqlx::query(stmt).execute(&self.pool).await.with_context(|| {
-                    format!(
-                        "migration {} statement #{} failed (first line: {})",
-                        name,
-                        idx + 1,
-                        stmt.lines().next().unwrap_or("").trim()
-                    )
-                })?;
+                sqlx::query(stmt)
+                    .execute(&self.pool)
+                    .await
+                    .with_context(|| {
+                        format!(
+                            "migration {} statement #{} failed (first line: {})",
+                            name,
+                            idx + 1,
+                            stmt.lines().next().unwrap_or("").trim()
+                        )
+                    })?;
             }
         }
         debug!("postgres migrations applied");
@@ -705,11 +706,7 @@ impl PgClient {
             .collect()
     }
 
-    pub async fn delete_exchange_account(
-        &self,
-        user_id: &str,
-        account_id: Uuid,
-    ) -> Result<bool> {
+    pub async fn delete_exchange_account(&self, user_id: &str, account_id: Uuid) -> Result<bool> {
         let result = sqlx::query(
             r#"
             DELETE FROM exchange_accounts
@@ -783,7 +780,9 @@ impl PgClient {
         .context("failed to fetch EpochalQuant Vault account")?;
 
         match row {
-            Some(row) => Ok(Some(self.vault_row_to_account(user_uuid, user_id, &row).await?)),
+            Some(row) => Ok(Some(
+                self.vault_row_to_account(user_uuid, user_id, &row).await?,
+            )),
             None => Ok(None),
         }
     }
@@ -879,11 +878,7 @@ impl PgClient {
     /// responsible for stopping any running bot for this profile first
     /// (`UserBotManager::stop_profile`) so the runtime task winds down before
     /// the row vanishes from under it.
-    pub async fn delete_arbitrage_profile(
-        &self,
-        user_id: &str,
-        profile_id: Uuid,
-    ) -> Result<bool> {
+    pub async fn delete_arbitrage_profile(&self, user_id: &str, profile_id: Uuid) -> Result<bool> {
         let result = sqlx::query(
             r#"
             DELETE FROM arbitrage_profiles
@@ -1064,7 +1059,8 @@ impl PgClient {
         let depth_profitable: i64 = row.try_get("depth_profitable_episodes").unwrap_or(0);
         let fillable: i64 = row.try_get("fillable_episodes").unwrap_or(0);
         let dec = |name: &str| -> rust_decimal::Decimal {
-            row.try_get::<rust_decimal::Decimal, _>(name).unwrap_or_default()
+            row.try_get::<rust_decimal::Decimal, _>(name)
+                .unwrap_or_default()
         };
 
         // A blunt, honest verdict. "fillable" = clears the depth edge AND stood
@@ -1287,9 +1283,11 @@ impl PgClient {
     // --- Prediction bots (per-user Polymarket prediction-arb bots) ---------
 
     /// Create or update a prediction bot (upsert by `bot_id`).
-    pub async fn upsert_prediction_bot(&self, bot: &crate::prediction::PredictionBot) -> Result<()> {
-        let config =
-            serde_json::to_value(&bot.config).context("failed to serialize bot config")?;
+    pub async fn upsert_prediction_bot(
+        &self,
+        bot: &crate::prediction::PredictionBot,
+    ) -> Result<()> {
+        let config = serde_json::to_value(&bot.config).context("failed to serialize bot config")?;
         sqlx::query(
             r#"
             INSERT INTO prediction_bots (bot_id, user_id, name, is_active, paper, config, updated_at)
@@ -1467,10 +1465,10 @@ impl PgClient {
         profile_id: &str,
         pos: &crate::carry_position::CarryPosition,
     ) -> Result<i64> {
-        let opened_at = DateTime::<Utc>::from_timestamp_millis(pos.opened_at_ms)
-            .unwrap_or_else(Utc::now);
-        let last_accrual_at = DateTime::<Utc>::from_timestamp_millis(pos.last_accrual_ms)
-            .unwrap_or(opened_at);
+        let opened_at =
+            DateTime::<Utc>::from_timestamp_millis(pos.opened_at_ms).unwrap_or_else(Utc::now);
+        let last_accrual_at =
+            DateTime::<Utc>::from_timestamp_millis(pos.last_accrual_ms).unwrap_or(opened_at);
         let row = sqlx::query(
             r#"
             INSERT INTO carry_positions (
@@ -1516,8 +1514,8 @@ impl PgClient {
         status: &str,
         close_reason: Option<&str>,
     ) -> Result<()> {
-        let last_accrual = DateTime::<Utc>::from_timestamp_millis(last_accrual_ms)
-            .unwrap_or_else(Utc::now);
+        let last_accrual =
+            DateTime::<Utc>::from_timestamp_millis(last_accrual_ms).unwrap_or_else(Utc::now);
         // Scope by user_id + profile_id (not just the carry_id PK) so a stale or
         // crossed id can never mutate another tenant's row — defense-in-depth
         // matching every other mutation in this file.
@@ -1572,7 +1570,9 @@ impl PgClient {
             sql.push_str(&format!(" AND status = ${idx}"));
             idx += 1;
         }
-        sql.push_str(&format!(" ORDER BY opened_at DESC, carry_id DESC LIMIT ${idx}"));
+        sql.push_str(&format!(
+            " ORDER BY opened_at DESC, carry_id DESC LIMIT ${idx}"
+        ));
 
         let mut q = sqlx::query(&sql).bind(user_id);
         if let Some(pid) = profile_id {
@@ -2178,9 +2178,7 @@ fn row_to_arbitrage_profile(row: sqlx::postgres::PgRow) -> Result<StoredArbitrag
     })
 }
 
-fn row_to_prediction_bot(
-    row: sqlx::postgres::PgRow,
-) -> Result<crate::prediction::PredictionBot> {
+fn row_to_prediction_bot(row: sqlx::postgres::PgRow) -> Result<crate::prediction::PredictionBot> {
     let config_json: Value = row.try_get("config")?;
     let config = serde_json::from_value(config_json)
         .context("failed to deserialize prediction bot config")?;
@@ -2314,4 +2312,3 @@ mod tests {
         assert!(function_stmt.contains("LANGUAGE plpgsql"));
     }
 }
-

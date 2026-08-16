@@ -237,14 +237,12 @@ impl Exchange for BinanceFuturesExchange {
         let response: Value = self.client.get(&url).send().await?.json().await?;
 
         let parse_decimal = |key: &str| -> ExchangeResult<Decimal> {
-            let raw = response
-                .get(key)
-                .and_then(Value::as_str)
-                .ok_or_else(|| {
-                    format!("binance futures premiumIndex {symbol}: missing {key} ({response})")
-                })?;
-            raw.parse::<Decimal>()
-                .map_err(|e| format!("binance futures premiumIndex {symbol}: bad {key} '{raw}': {e}").into())
+            let raw = response.get(key).and_then(Value::as_str).ok_or_else(|| {
+                format!("binance futures premiumIndex {symbol}: missing {key} ({response})")
+            })?;
+            raw.parse::<Decimal>().map_err(|e| {
+                format!("binance futures premiumIndex {symbol}: bad {key} '{raw}': {e}").into()
+            })
         };
 
         let mark_price = parse_decimal("markPrice")?;
@@ -303,23 +301,14 @@ impl Exchange for BinanceFuturesExchange {
             };
             params.insert("timeInForce".to_string(), tif.to_string());
         }
-        params.insert(
-            "quantity".to_string(),
-            fmt_decimal_wire(order.quantity),
-        );
+        params.insert("quantity".to_string(), fmt_decimal_wire(order.quantity));
 
         if let Some(price) = order.price {
-            params.insert(
-                "price".to_string(),
-                fmt_decimal_wire(price),
-            );
+            params.insert("price".to_string(), fmt_decimal_wire(price));
         }
 
         if let Some(stop_price) = order.stop_price {
-            params.insert(
-                "stopPrice".to_string(),
-                fmt_decimal_wire(stop_price),
-            );
+            params.insert("stopPrice".to_string(), fmt_decimal_wire(stop_price));
         }
 
         let response = self
@@ -332,7 +321,12 @@ impl Exchange for BinanceFuturesExchange {
         // an empty id propagate to the executor.
         let order_id = response
             .get("orderId")
-            .and_then(|value| value.as_i64().map(|n| n.to_string()).or_else(|| value.as_str().map(str::to_string)))
+            .and_then(|value| {
+                value
+                    .as_i64()
+                    .map(|n| n.to_string())
+                    .or_else(|| value.as_str().map(str::to_string))
+            })
             .unwrap_or_default();
         if order_id.is_empty() {
             let msg = response

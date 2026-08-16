@@ -363,11 +363,7 @@ impl RiskManager {
         }
         TradeGate::Paused {
             until_ms: self.state.paused_until_ms,
-            reason: self
-                .state
-                .pause_reason
-                .clone()
-                .unwrap_or(reason),
+            reason: self.state.pause_reason.clone().unwrap_or(reason),
         }
     }
 

@@ -249,10 +249,7 @@ pub fn compute_stats(positions: &[DataPosition], consistency_window: usize) -> T
     };
 
     let recent = &positions[..consistency_window.max(1).min(positions.len())];
-    let recent_wins = recent
-        .iter()
-        .filter(|p| p.cash_pnl > Decimal::ZERO)
-        .count();
+    let recent_wins = recent.iter().filter(|p| p.cash_pnl > Decimal::ZERO).count();
     let consistency = if recent.is_empty() {
         Decimal::ZERO
     } else {
@@ -312,7 +309,11 @@ pub fn qualify(
         ));
     }
     if entry.pnl < screen.min_pnl_usd {
-        failures.push(format!("pnl ${} < ${}", entry.pnl.round_dp(0), screen.min_pnl_usd));
+        failures.push(format!(
+            "pnl ${} < ${}",
+            entry.pnl.round_dp(0),
+            screen.min_pnl_usd
+        ));
     }
     match stats.profit_factor {
         Some(factor) if factor >= screen.min_profit_factor => {}
@@ -535,7 +536,11 @@ pub fn spawn_copy_trader(pg: PgClient, mut shutdown: watch::Receiver<bool>) {
         info!(
             live = live.is_some(),
             "polymarket copy trading started{}",
-            if live.is_some() { " (LIVE)" } else { " (paper — no orders placed)" }
+            if live.is_some() {
+                " (LIVE)"
+            } else {
+                " (paper — no orders placed)"
+            }
         );
 
         let mut refresh =
@@ -762,7 +767,11 @@ mod tests {
         // Not "infinitely good" — undefined, so the screen can reject it.
         let stats = compute_stats(&history(40, dec!(10), 0, dec!(0)), 10);
         assert_eq!(stats.profit_factor, None);
-        let verdict = qualify(&entry(dec!(5000)), &history(40, dec!(10), 0, dec!(0)), &TraderScreen::default());
+        let verdict = qualify(
+            &entry(dec!(5000)),
+            &history(40, dec!(10), 0, dec!(0)),
+            &TraderScreen::default(),
+        );
         assert!(!verdict.qualified);
         assert!(
             verdict.failures.iter().any(|f| f.contains("undefined")),
@@ -801,7 +810,10 @@ mod tests {
         let verdict = qualify(&entry(dec!(5000)), &positions, &TraderScreen::default());
         assert!(!verdict.qualified);
         assert!(
-            verdict.failures.iter().any(|f| f.contains("one-hit wonder")),
+            verdict
+                .failures
+                .iter()
+                .any(|f| f.contains("one-hit wonder")),
             "got {:?}",
             verdict.failures
         );
@@ -885,7 +897,11 @@ mod tests {
         .expect("copies");
         assert_eq!(order.notional_usd, dec!(10));
         assert_eq!(order.size, dec!(20), "$10 at $0.50 = 20 shares");
-        assert_eq!(order.limit_price, dec!(0.515), "3% slippage paid up on a buy");
+        assert_eq!(
+            order.limit_price,
+            dec!(0.515),
+            "3% slippage paid up on a buy"
+        );
     }
 
     #[test]
@@ -1045,6 +1061,10 @@ mod tests {
             None,
         )
         .expect("copies");
-        assert!(order.limit_price < Decimal::ONE, "got {}", order.limit_price);
+        assert!(
+            order.limit_price < Decimal::ONE,
+            "got {}",
+            order.limit_price
+        );
     }
 }

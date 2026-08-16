@@ -25,7 +25,9 @@ pub fn parse_binance_filters(entry: &Value) -> ExchangeResult<SymbolFilters> {
             .find(|f| f["filterType"].as_str() == Some(kind))
     };
     let decimal_field = |f: &Value, key: &str| -> Option<Decimal> {
-        f.get(key).and_then(Value::as_str).and_then(|s| s.parse().ok())
+        f.get(key)
+            .and_then(Value::as_str)
+            .and_then(|s| s.parse().ok())
     };
 
     let price_scale = find("PRICE_FILTER")

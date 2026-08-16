@@ -1,9 +1,9 @@
 use crate::exchanges::{
-    binance_futures::BinanceFuturesExchange, binance_spot::BinanceSpotExchange, bybit::BybitExchange,
-    coinbase::CoinbaseExchange, coinex::CoinExExchange, coinw::CoinWExchange, gmx_v2::GmxV2Exchange,
-    kraken::KrakenExchange, kraken_futures::KrakenFuturesExchange, kucoin::KuCoinExchange,
-    mexc::MexcExchange, okx::OkxExchange, onchain::OnChainConfig, onchain::OnChainDexExchange,
-    pancakeswap::PancakeSwapExchange, polymarket::PolymarketExchange,
+    binance_futures::BinanceFuturesExchange, binance_spot::BinanceSpotExchange,
+    bybit::BybitExchange, coinbase::CoinbaseExchange, coinex::CoinExExchange, coinw::CoinWExchange,
+    gmx_v2::GmxV2Exchange, kraken::KrakenExchange, kraken_futures::KrakenFuturesExchange,
+    kucoin::KuCoinExchange, mexc::MexcExchange, okx::OkxExchange, onchain::OnChainConfig,
+    onchain::OnChainDexExchange, pancakeswap::PancakeSwapExchange, polymarket::PolymarketExchange,
     sushiswap::SushiSwapExchange, traits::*,
 };
 use serde::{Deserialize, Serialize};
@@ -69,7 +69,10 @@ impl ExchangeFactory {
                         config.secret_key,
                     ))
                 } else {
-                    Arc::new(BinanceFuturesExchange::new(config.api_key, config.secret_key))
+                    Arc::new(BinanceFuturesExchange::new(
+                        config.api_key,
+                        config.secret_key,
+                    ))
                 }
             }
             ExchangeType::Bybit => Arc::new(BybitExchange::new(config.api_key, config.secret_key)),
@@ -125,7 +128,9 @@ impl ExchangeFactory {
                     ))
                 }
             }
-            ExchangeType::Kraken => Arc::new(KrakenExchange::new(config.api_key, config.secret_key)),
+            ExchangeType::Kraken => {
+                Arc::new(KrakenExchange::new(config.api_key, config.secret_key))
+            }
             ExchangeType::KrakenFutures => {
                 if config.is_testnet {
                     Arc::new(KrakenFuturesExchange::new_demo(
@@ -147,7 +152,9 @@ impl ExchangeFactory {
                     passphrase,
                 ))
             }
-            ExchangeType::CoinEx => Arc::new(CoinExExchange::new(config.api_key, config.secret_key)),
+            ExchangeType::CoinEx => {
+                Arc::new(CoinExExchange::new(config.api_key, config.secret_key))
+            }
             ExchangeType::CoinW => Arc::new(CoinWExchange::new(config.api_key, config.secret_key)),
             ExchangeType::GmxV2 => {
                 // GMX V2 signs on the user's wallet — no api_key/secret needed,

@@ -65,11 +65,11 @@ use crate::fill_sim::simulate_taker_fill;
 use crate::record::RecordedBook;
 use crate::scoring::{PathStats, ScoringConfig};
 use anyhow::{Result, anyhow};
-use serde::Serialize;
 use flate2::read::GzDecoder;
 use rust_decimal::Decimal;
 use rust_decimal::prelude::ToPrimitive;
 use rust_decimal_macros::dec;
+use serde::Serialize;
 use std::cmp::{Ordering, Reverse};
 use std::collections::{BinaryHeap, HashMap};
 use std::fs::File;
@@ -147,7 +147,11 @@ impl Inventory {
     }
 
     fn balance(&mut self, venue: &ExchangeId, asset: &str, is_base: bool) -> Decimal {
-        let seed = if is_base { self.seed_base } else { self.seed_quote };
+        let seed = if is_base {
+            self.seed_base
+        } else {
+            self.seed_quote
+        };
         *self
             .balances
             .entry((venue.clone(), asset.to_string()))
@@ -185,8 +189,8 @@ pub fn run(config: BotConfig) -> Result<()> {
         .filter(|v| *v >= 0)
         .unwrap_or(DEFAULT_REORDER_MS);
 
-    let reader = open_reader(&path)
-        .map_err(|error| anyhow!("failed to open recording {path}: {error}"))?;
+    let reader =
+        open_reader(&path).map_err(|error| anyhow!("failed to open recording {path}: {error}"))?;
 
     let mut replay = Replay::new(&config);
     let summary = stream_ordered(reader, reorder_ms, &path, |book| replay.process(book))?;
@@ -350,7 +354,11 @@ fn stream_ordered<R: BufRead>(
         max_ts = max_ts.max(book.ts_ms);
         max_seen_ts = max_seen_ts.max(book.ts_ms);
 
-        heap.push(Reverse(Pending { ts: book.ts_ms, seq, book }));
+        heap.push(Reverse(Pending {
+            ts: book.ts_ms,
+            seq,
+            book,
+        }));
         seq += 1;
 
         // Release everything that can no longer be preceded by a later arrival.
@@ -382,6 +390,18 @@ struct Pending {
     ts: i64,
     seq: u64,
     book: RecordedBook,
+}
+
+#[derive(Debug, Clone)]
+struct DelayedPosition {
+    symbol: Symbol,
+    venue: ExchangeId,
+    quantity: Decimal,
+    buy_price: Decimal,
+    buy_fee_bps: Decimal,
+    sell_fee_bps: Decimal,
+    slippage_bps: Decimal,
+    opened_at_ms: i64,
 }
 
 impl PartialEq for Pending {
@@ -435,6 +455,10 @@ struct Replay {
     maker_fees_bps: HashMap<ExchangeId, i64>,
     /// Optional balance ledger; `None` = uncapped (historical default).
     inventory: Option<Inventory>,
+    delayed_positions: Vec<DelayedPosition>,
+    delayed_max_hold_ms: i64,
+    delayed_stop_loss_bps: Decimal,
+    delayed_safety_bps: Decimal,
     stats: Stats,
 }
 
@@ -461,7 +485,10 @@ impl Replay {
             .iter()
             .map(|venue| {
                 let bps = venue.maker_fee_bps.unwrap_or(venue.taker_fee_bps);
-                (venue.id.clone(), bps.round_dp(0).to_i64().unwrap_or_default())
+                (
+                    venue.id.clone(),
+                    bps.round_dp(0).to_i64().unwrap_or_default(),
+                )
             })
             .collect();
 
@@ -470,6 +497,7 @@ impl Replay {
         // `process` enforces a recorded-time cooldown instead (see module docs).
         let mut detector = Aggregator::new(config.symbols.clone())
             .with_maker_config(config.execution.execution_style, maker_fees_bps.clone())
+            .with_delayed_exit_config(config.execution.delayed_exit.clone())
             .with_maker_improve_ticks(config.execution.maker_improve_ticks)
             .with_edge_sizing_max_multiplier(config.execution.edge_sizing_max_multiplier);
         detector.set_cooldown(Duration::ZERO);
@@ -490,6 +518,10 @@ impl Replay {
             maker_ttl_ms: config.execution.maker_resting_ttl_ms as i64,
             maker_fees_bps,
             inventory: Inventory::from_env(),
+            delayed_positions: Vec::new(),
+            delayed_max_hold_ms: (config.execution.max_hold_secs as i64).saturating_mul(1000),
+            delayed_stop_loss_bps: config.execution.hold_stop_loss_bps,
+            delayed_safety_bps: config.execution.breakeven_safety_bps,
             stats: Stats::default(),
         }
     }
@@ -520,7 +552,12 @@ impl Replay {
                 break;
             }
             let Reverse(item) = self.scheduled.pop().expect("peeked");
-            simulate_trade(&item.opp, &self.books, &mut self.stats, self.inventory.as_mut());
+            simulate_trade(
+                &item.opp,
+                &self.books,
+                &mut self.stats,
+                self.inventory.as_mut(),
+            );
         }
     }
 
@@ -530,10 +567,18 @@ impl Replay {
     /// orders still resting at the end never traded through, so they expire.
     fn finish(&mut self) {
         while let Some(Reverse(item)) = self.scheduled.pop() {
-            simulate_trade(&item.opp, &self.books, &mut self.stats, self.inventory.as_mut());
+            simulate_trade(
+                &item.opp,
+                &self.books,
+                &mut self.stats,
+                self.inventory.as_mut(),
+            );
         }
         self.stats.maker_misses += self.resting.len() as u64;
         self.resting.clear();
+        // Mark the recording boundary as a max-age backstop so open delayed
+        // positions are valued and closed against the final recorded books.
+        self.resolve_delayed_positions(i64::MAX, None);
     }
 
     /// Feed one recorded snapshot through the detector and, if it yields an
@@ -555,11 +600,22 @@ impl Replay {
             self.last_ts.insert((exchange, symbol), event.ts_ms);
             return;
         };
-        let bid_size = book.bids.first().map(|l| l.quantity).unwrap_or(Decimal::ZERO);
-        let ask_size = book.asks.first().map(|l| l.quantity).unwrap_or(Decimal::ZERO);
+        let bid_size = book
+            .bids
+            .first()
+            .map(|l| l.quantity)
+            .unwrap_or(Decimal::ZERO);
+        let ask_size = book
+            .asks
+            .first()
+            .map(|l| l.quantity)
+            .unwrap_or(Decimal::ZERO);
 
         self.books.insert((exchange.clone(), symbol.clone()), book);
-        self.last_ts.insert((exchange.clone(), symbol.clone()), event.ts_ms);
+        self.last_ts
+            .insert((exchange.clone(), symbol.clone()), event.ts_ms);
+
+        self.resolve_delayed_positions(event.ts_ms, Some((&exchange, &symbol)));
 
         // Resolve resting maker orders against the freshly-updated book before
         // looking for new opportunities.
@@ -663,10 +719,145 @@ impl Replay {
                     }));
                 }
             }
+            ExecutionPlan::BuyAndHold | ExecutionPlan::StablecoinRepeg { .. } => {
+                self.simulate_delayed_entry(&opp, event.ts_ms);
+            }
             // The backtester models 2-leg cross-venue fills only; triangular
             // cycles aren't replayed here yet. Skip so 2-leg replays are
             // unaffected (live/paper triangular runs through the executor).
             ExecutionPlan::Triangular { .. } => {}
+        }
+    }
+
+    fn simulate_delayed_entry(&mut self, opp: &ArbOpportunity, now_ms: i64) {
+        let Some(book) = self
+            .books
+            .get(&(opp.buy_exchange.clone(), opp.symbol.clone()))
+        else {
+            return;
+        };
+        let slip = opp.slippage_tolerance_bps / dec!(10_000);
+        let limit = opp.buy_price * (Decimal::ONE + slip);
+        let mut requested = opp.quantity;
+        if let Some(inv) = self.inventory.as_mut() {
+            if let Some((_, quote)) = split_symbol(&opp.symbol) {
+                let fee = opp.buy_fee_bps / dec!(10_000);
+                let affordable = inv.balance(&opp.buy_exchange, &quote, false)
+                    / (limit * (Decimal::ONE + fee));
+                requested = requested.min(affordable);
+            }
+        }
+        if requested <= Decimal::ZERO {
+            self.stats.skipped_no_funds += 1;
+            return;
+        }
+        let fill = simulate_taker_fill(book, Side::Buy, requested, limit);
+        if fill.is_empty() {
+            self.stats.buy_misses += 1;
+            return;
+        }
+        if let (Some(inv), Some((base, quote))) =
+            (self.inventory.as_mut(), split_symbol(&opp.symbol))
+        {
+            let fee = opp.buy_fee_bps / dec!(10_000);
+            let cost = fill.filled_quantity * fill.avg_price * (Decimal::ONE + fee);
+            inv.adjust(&opp.buy_exchange, &quote, false, -cost);
+            inv.adjust(&opp.buy_exchange, &base, true, fill.filled_quantity);
+        }
+        self.delayed_positions.push(DelayedPosition {
+            symbol: opp.symbol.clone(),
+            venue: opp.buy_exchange.clone(),
+            quantity: fill.filled_quantity,
+            buy_price: fill.avg_price,
+            buy_fee_bps: opp.buy_fee_bps,
+            sell_fee_bps: opp.sell_fee_bps,
+            slippage_bps: opp.slippage_tolerance_bps,
+            opened_at_ms: now_ms,
+        });
+    }
+
+    fn resolve_delayed_positions(
+        &mut self,
+        now_ms: i64,
+        updated: Option<(&ExchangeId, &Symbol)>,
+    ) {
+        if self.delayed_positions.is_empty() {
+            return;
+        }
+        let positions = std::mem::take(&mut self.delayed_positions);
+        for mut position in positions {
+            if updated.is_some_and(|(venue, symbol)| {
+                venue != &position.venue || symbol != &position.symbol
+            }) {
+                self.delayed_positions.push(position);
+                continue;
+            }
+            let Some(book) = self
+                .books
+                .get(&(position.venue.clone(), position.symbol.clone()))
+            else {
+                self.delayed_positions.push(position);
+                continue;
+            };
+            let Some(best_bid) = book.best_bid() else {
+                self.delayed_positions.push(position);
+                continue;
+            };
+            let buy_fee = position.buy_fee_bps / dec!(10_000);
+            let sell_fee = position.sell_fee_bps / dec!(10_000);
+            let target = position.buy_price
+                * (Decimal::ONE + buy_fee + self.delayed_safety_bps / dec!(10_000))
+                / (Decimal::ONE - sell_fee);
+            let stop = position.buy_price
+                * (Decimal::ONE - self.delayed_stop_loss_bps / dec!(10_000));
+            let forced = now_ms == i64::MAX
+                || (self.delayed_max_hold_ms > 0
+                    && now_ms.saturating_sub(position.opened_at_ms)
+                        >= self.delayed_max_hold_ms)
+                || (self.delayed_stop_loss_bps > Decimal::ZERO && best_bid <= stop);
+            if !forced && best_bid < target {
+                self.delayed_positions.push(position);
+                continue;
+            }
+            let limit = if forced {
+                Decimal::ZERO
+            } else {
+                target * (Decimal::ONE - position.slippage_bps / dec!(10_000))
+            };
+            let fill = simulate_taker_fill(book, Side::Sell, position.quantity, limit);
+            if fill.is_empty() {
+                self.delayed_positions.push(position);
+                continue;
+            }
+            let sold = fill.filled_quantity.min(position.quantity);
+            let pnl = sold
+                * (fill.avg_price * (Decimal::ONE - sell_fee)
+                    - position.buy_price * (Decimal::ONE + buy_fee));
+            if let (Some(inv), Some((base, quote))) =
+                (self.inventory.as_mut(), split_symbol(&position.symbol))
+            {
+                inv.adjust(&position.venue, &base, true, -sold);
+                inv.adjust(
+                    &position.venue,
+                    &quote,
+                    false,
+                    sold * fill.avg_price * (Decimal::ONE - sell_fee),
+                );
+            }
+            self.stats.filled += 1;
+            self.stats.clean_fills += 1;
+            self.stats.net_pnl_quote += pnl;
+            self.stats.gross_edge_bps_sum +=
+                (fill.avg_price - position.buy_price) / position.buy_price * dec!(10_000);
+            if pnl > Decimal::ZERO {
+                self.stats.wins += 1;
+            } else {
+                self.stats.losses += 1;
+            }
+            position.quantity -= sold;
+            if position.quantity > Decimal::ZERO {
+                self.delayed_positions.push(position);
+            }
         }
     }
 
@@ -872,7 +1063,8 @@ fn simulate_trade(
         if let Some((base, quote)) = split_symbol(&opp.symbol) {
             let buy_fee = opp.buy_fee_bps / dec!(10000);
             let affordable = if buy_limit > Decimal::ZERO {
-                inv.balance(&opp.buy_exchange, &quote, false) / (buy_limit * (Decimal::ONE + buy_fee))
+                inv.balance(&opp.buy_exchange, &quote, false)
+                    / (buy_limit * (Decimal::ONE + buy_fee))
             } else {
                 Decimal::ZERO
             };
@@ -1081,15 +1273,15 @@ fn print_report(path: &str, span_ms: i64, snapshots: usize, bad_lines: u64, stat
     println!("  maker fills    : {}", stats.maker_fills);
     println!("---------------------------------------");
     println!("wins / losses    : {} / {}", stats.wins, stats.losses);
-    println!("win rate         : {:.1}%", win_rate.to_f64().unwrap_or(0.0));
+    println!(
+        "win rate         : {:.1}%",
+        win_rate.to_f64().unwrap_or(0.0)
+    );
     println!(
         "avg gross edge   : {:.2} bps",
         avg_edge.to_f64().unwrap_or(0.0)
     );
-    println!(
-        "NET P&L (quote)  : {}",
-        stats.net_pnl_quote.round_dp(4)
-    );
+    println!("NET P&L (quote)  : {}", stats.net_pnl_quote.round_dp(4));
     println!("=======================================\n");
 }
 
@@ -1132,6 +1324,9 @@ mod tests {
             miss_penalty_bps: dec!(6),
             warmup_attempts: 5,
             require_breakeven_edge: false,
+            min_fill_rate: dec!(0.10),
+            skip_penalty_bps: Decimal::ZERO,
+            stats_half_life_secs: 1800,
         };
         config
     }
@@ -1191,7 +1386,54 @@ mod tests {
         assert_eq!(stats.opportunities, 1, "should detect exactly one edge");
         assert_eq!(stats.filled, 1, "the edge should fill");
         assert_eq!(stats.wins, 1);
-        assert!(stats.net_pnl_quote > Decimal::ZERO, "net P&L should be positive");
+        assert!(
+            stats.net_pnl_quote > Decimal::ZERO,
+            "net P&L should be positive"
+        );
+    }
+
+    #[test]
+    fn delayed_position_is_bought_then_sold_on_a_later_book() {
+        let mut config = min_config();
+        config.execution.delayed_exit = crate::config::DelayedExitConfig {
+            enabled: true,
+            stablecoin_repeg_enabled: false,
+            stablecoin_min_consensus_venues: 3,
+            stablecoin_max_consensus_deviation_bps: dec!(100),
+            stablecoin_grid_levels: 3,
+            stablecoin_wall_multiple: dec!(3),
+            stablecoin_min_wall_notional: dec!(10000),
+            stablecoin_grid_order_ttl_secs: 300,
+            min_entry_discount_bps: dec!(30),
+            max_entry_discount_bps: dec!(100),
+            persistence_ticks: 3,
+            max_local_spread_bps: dec!(20),
+        };
+        config.execution.breakeven_safety_bps = dec!(3);
+        config.execution.max_hold_secs = 3600;
+        config.execution.hold_stop_loss_bps = dec!(50);
+
+        config.mock_exchanges[0].id = ExchangeId::new("fair-a");
+        config.mock_exchanges[0].taker_fee_bps = dec!(25);
+        config.mock_exchanges[1].id = ExchangeId::new("fair-b");
+        config.mock_exchanges[1].taker_fee_bps = dec!(25);
+        config.mock_exchanges[2].id = ExchangeId::new("cheap");
+        config.mock_exchanges[2].taker_fee_bps = dec!(1);
+
+        let mut replay = Replay::new(&config);
+        replay.process(&book("fair-a", "BTC/USDT", 0, (9999, 10), (10001, 10)));
+        replay.process(&book("fair-b", "BTC/USDT", 100, (9999, 10), (10001, 10)));
+        for ts in [200, 300, 400] {
+            replay.process(&book("cheap", "BTC/USDT", ts, (9949, 10), (9950, 10)));
+        }
+        assert_eq!(replay.delayed_positions.len(), 1);
+        assert_eq!(replay.stats.filled, 0, "entry alone must not book profit");
+
+        replay.process(&book("cheap", "BTC/USDT", 500, (10010, 10), (10011, 10)));
+        assert!(replay.delayed_positions.is_empty());
+        assert_eq!(replay.stats.filled, 1);
+        assert_eq!(replay.stats.wins, 1);
+        assert!(replay.stats.net_pnl_quote > Decimal::ZERO);
     }
 
     fn jsonl(events: &[RecordedBook]) -> Vec<u8> {
@@ -1254,8 +1496,7 @@ mod tests {
 
         let reader = open_reader(&path_str).unwrap();
         let mut seen = Vec::new();
-        let summary =
-            stream_ordered(reader, 0, &path_str, |book| seen.push(book.ts_ms)).unwrap();
+        let summary = stream_ordered(reader, 0, &path_str, |book| seen.push(book.ts_ms)).unwrap();
         let _ = std::fs::remove_file(&path);
 
         assert_eq!(summary.snapshots, 2);
@@ -1299,7 +1540,10 @@ mod tests {
         replay.finish();
 
         assert_eq!(replay.stats.opportunities, 1, "edge detected once, at t=1");
-        assert_eq!(replay.stats.filled, 1, "the in-flight order still completes");
+        assert_eq!(
+            replay.stats.filled, 1,
+            "the in-flight order still completes"
+        );
         assert_eq!(
             replay.stats.hedged_fills, 1,
             "sell can't make its limit → market hedge against the drifted bid"
@@ -1340,7 +1584,10 @@ mod tests {
         )
     }
 
-    fn books_ab(a: OrderBookSnapshot, b: OrderBookSnapshot) -> HashMap<(ExchangeId, Symbol), OrderBookSnapshot> {
+    fn books_ab(
+        a: OrderBookSnapshot,
+        b: OrderBookSnapshot,
+    ) -> HashMap<(ExchangeId, Symbol), OrderBookSnapshot> {
         let sym = Symbol::new("BTC/USDT");
         let mut books = HashMap::new();
         books.insert((ExchangeId::new("a"), sym.clone()), a);
@@ -1353,7 +1600,10 @@ mod tests {
     #[test]
     fn inventory_caps_trade_size_to_available_funds() {
         let opp = mk_opp("a", "b", 100, 110, 10);
-        let books = books_ab(snap("a", (99, 100), (100, 100)), snap("b", (110, 100), (111, 100)));
+        let books = books_ab(
+            snap("a", (99, 100), (100, 100)),
+            snap("b", (110, 100), (111, 100)),
+        );
         // 500 quote on the buy venue affords 5 units at 100; plenty of base to sell.
         let mut inv = Inventory {
             seed_base: dec!(1000),
@@ -1367,7 +1617,10 @@ mod tests {
         assert_eq!(stats.filled, 1);
         // 5 units * (110 - 100) spread, zero fees.
         assert_eq!(stats.net_pnl_quote, dec!(50));
-        assert_eq!(inv.balance(&ExchangeId::new("a"), "USDT", false), Decimal::ZERO);
+        assert_eq!(
+            inv.balance(&ExchangeId::new("a"), "USDT", false),
+            Decimal::ZERO
+        );
         assert_eq!(inv.balance(&ExchangeId::new("b"), "BTC", true), dec!(995));
     }
 
@@ -1375,7 +1628,10 @@ mod tests {
     #[test]
     fn inventory_skips_when_no_funds() {
         let opp = mk_opp("a", "b", 100, 110, 10);
-        let books = books_ab(snap("a", (99, 100), (100, 100)), snap("b", (110, 100), (111, 100)));
+        let books = books_ab(
+            snap("a", (99, 100), (100, 100)),
+            snap("b", (110, 100), (111, 100)),
+        );
         let mut inv = Inventory {
             seed_base: dec!(1000),
             seed_quote: dec!(0),
@@ -1397,12 +1653,14 @@ mod tests {
         let mut replay = Replay::new(&config);
         let sym = Symbol::new("BTC/USDT");
         // a's ask is at 100 (== our resting bid) → trade-through; b bids 110.
-        replay
-            .books
-            .insert((ExchangeId::new("a"), sym.clone()), snap("a", (99, 100), (100, 100)));
-        replay
-            .books
-            .insert((ExchangeId::new("b"), sym), snap("b", (110, 100), (111, 100)));
+        replay.books.insert(
+            (ExchangeId::new("a"), sym.clone()),
+            snap("a", (99, 100), (100, 100)),
+        );
+        replay.books.insert(
+            (ExchangeId::new("b"), sym),
+            snap("b", (110, 100), (111, 100)),
+        );
         replay.resting.push(RestingMaker {
             maker_leg: Side::Buy,
             maker_price: dec!(100),
@@ -1426,12 +1684,14 @@ mod tests {
         let mut replay = Replay::new(&config);
         let sym = Symbol::new("BTC/USDT");
         // a's ask stays at 200, well above the 100 resting bid → never fills.
-        replay
-            .books
-            .insert((ExchangeId::new("a"), sym.clone()), snap("a", (99, 100), (200, 100)));
-        replay
-            .books
-            .insert((ExchangeId::new("b"), sym), snap("b", (110, 100), (111, 100)));
+        replay.books.insert(
+            (ExchangeId::new("a"), sym.clone()),
+            snap("a", (99, 100), (200, 100)),
+        );
+        replay.books.insert(
+            (ExchangeId::new("b"), sym),
+            snap("b", (110, 100), (111, 100)),
+        );
         replay.resting.push(RestingMaker {
             maker_leg: Side::Buy,
             maker_price: dec!(100),

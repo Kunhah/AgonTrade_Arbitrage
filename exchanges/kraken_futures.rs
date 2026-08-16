@@ -132,11 +132,13 @@ impl KrakenFuturesExchange {
     }
 
     async fn signed_get(&self, endpoint_path: &str) -> ExchangeResult<Value> {
-        self.signed_request(reqwest::Method::GET, endpoint_path, "").await
+        self.signed_request(reqwest::Method::GET, endpoint_path, "")
+            .await
     }
 
     async fn signed_post(&self, endpoint_path: &str, body: &str) -> ExchangeResult<Value> {
-        self.signed_request(reqwest::Method::POST, endpoint_path, body).await
+        self.signed_request(reqwest::Method::POST, endpoint_path, body)
+            .await
     }
 
     async fn signed_request(
@@ -176,10 +178,7 @@ impl KrakenFuturesExchange {
             )
         })?;
         if !status.is_success() {
-            return Err(format!(
-                "Kraken Futures HTTP {status} on {endpoint_path}: {text}"
-            )
-            .into());
+            return Err(format!("Kraken Futures HTTP {status} on {endpoint_path}: {text}").into());
         }
         Ok(json)
     }
@@ -350,10 +349,9 @@ impl Exchange for KrakenFuturesExchange {
             .unwrap_or_default()
             .to_string();
         if order_id.is_empty() {
-            return Err(format!(
-                "Kraken Futures place_order: missing order_id ({send_status})"
-            )
-            .into());
+            return Err(
+                format!("Kraken Futures place_order: missing order_id ({send_status})").into(),
+            );
         }
 
         Ok(OrderResponse {
@@ -500,7 +498,10 @@ impl Exchange for KrakenFuturesExchange {
     }
 
     async fn set_leverage(&self, symbol: &str, leverage: u32) -> ExchangeResult<()> {
-        let body = form_encode([("symbol", symbol.to_string()), ("maxLeverage", leverage.to_string())]);
+        let body = form_encode([
+            ("symbol", symbol.to_string()),
+            ("maxLeverage", leverage.to_string()),
+        ]);
         let response = self
             .signed_post("/api/v3/leveragepreferences", &body)
             .await?;

@@ -87,6 +87,30 @@ pub struct HeldPositionEntry {
     pub current_bid: Option<Decimal>,
     pub unrealized_pnl_quote: Option<Decimal>,
     pub profile_id: Option<String>,
+    #[serde(default)]
+    pub target_exit_price: Decimal,
+    #[serde(default)]
+    pub strategy: String,
+    #[serde(default)]
+    pub held_since_ms: i64,
+    #[serde(default)]
+    pub venue_fee_bps: Decimal,
+    #[serde(default)]
+    pub price_scale: u32,
+    #[serde(default)]
+    pub opportunity_db_id: Option<i64>,
+    #[serde(default)]
+    pub expected_edge_bps: Decimal,
+    /// A post-only exit still working on the venue. Persisted so a restart can
+    /// adopt the order: its inventory is locked in the order rather than free,
+    /// so free-balance reconciliation alone would discard the position and
+    /// leave the sell unattended.
+    #[serde(default)]
+    pub resting_exit_order_id: Option<String>,
+    #[serde(default)]
+    pub resting_exit_price: Option<Decimal>,
+    #[serde(default)]
+    pub resting_exit_quantity: Option<Decimal>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -138,6 +162,10 @@ pub struct ExecutionEntry {
     pub sell_exchange: String,
     pub status: String,
     pub realized_edge_bps: Option<Decimal>,
+    /// Detected edge stored alongside the fill result so live consumers can
+    /// show the route allocator's captured-edge quality.
+    #[serde(default)]
+    pub expected_edge_bps: Decimal,
     pub recorded_at: DateTime<Utc>,
     pub profile_id: Option<String>,
 }
@@ -170,8 +198,8 @@ const NEAR_MISS_CAP: isize = 500;
 
 impl RedisStateClient {
     pub async fn from_env() -> Result<Self> {
-        let url = std::env::var("REDIS_URL")
-            .context("REDIS_URL must be set for the bot to start")?;
+        let url =
+            std::env::var("REDIS_URL").context("REDIS_URL must be set for the bot to start")?;
         let client = redis::Client::open(url).context("invalid REDIS_URL")?;
         let conn = ConnectionManager::new(client)
             .await
@@ -213,15 +241,41 @@ impl RedisStateClient {
     pub async fn record_held_positions(
         &self,
         user_id: &str,
+        profile_id: &str,
         entries: Vec<HeldPositionEntry>,
     ) -> Result<()> {
         let mut conn = self.conn.clone();
         let key = format!("state:{user_id}:held");
+        let encoded = serde_json::to_string(&entries)?;
         let _: () = conn
-            .set(&key, serde_json::to_string(&entries)?)
+            .set(&key, &encoded)
             .await
             .context("redis set held_positions")?;
+        let durable_key = format!("state:{user_id}:profile:{profile_id}:held");
+        let _: () = conn
+            .set(durable_key, &encoded)
+            .await
+            .context("redis set profile held_positions journal")?;
         Ok(())
+    }
+
+    pub async fn load_held_positions(
+        &self,
+        user_id: &str,
+        profile_id: &str,
+    ) -> Result<Vec<HeldPositionEntry>> {
+        let mut conn = self.conn.clone();
+        let raw: Option<String> = conn
+            .get(format!("state:{user_id}:profile:{profile_id}:held"))
+            .await
+            .context("redis get held_positions journal")?;
+        let rows: Vec<HeldPositionEntry> = raw
+            .and_then(|value| serde_json::from_str(&value).ok())
+            .unwrap_or_default();
+        Ok(rows
+            .into_iter()
+            .filter(|row| row.profile_id.as_deref() == Some(profile_id))
+            .collect())
     }
 
     pub async fn record_balances(
@@ -282,8 +336,7 @@ impl RedisStateClient {
             .await
             .context("redis hincr opportunities_detected")?;
         if let Some(profile_id) = profile_id {
-            let profile_totals_key =
-                format!("state:{user_id}:profile:{profile_id}:totals");
+            let profile_totals_key = format!("state:{user_id}:profile:{profile_id}:totals");
             let _: () = conn
                 .hincr(&profile_totals_key, "opportunities_detected", 1_i64)
                 .await
@@ -381,6 +434,7 @@ impl RedisStateClient {
             sell_exchange: feedback.path.sell_exchange.0.clone(),
             status: status_str.to_string(),
             realized_edge_bps: feedback.realized_edge_bps,
+            expected_edge_bps: feedback.trade.expected_edge_bps,
             recorded_at: Utc::now(),
             profile_id: profile_id.map(|s| s.to_string()),
         };
@@ -420,8 +474,7 @@ impl RedisStateClient {
         }
 
         if let Some(profile_id) = profile_id {
-            let profile_totals_key =
-                format!("state:{user_id}:profile:{profile_id}:totals");
+            let profile_totals_key = format!("state:{user_id}:profile:{profile_id}:totals");
             if let Some(counter) = counter {
                 let _: () = conn
                     .hincr(&profile_totals_key, "execution_attempts", 1_i64)
@@ -448,10 +501,7 @@ impl RedisStateClient {
             "updated_at": Utc::now(),
         })
         .to_string();
-        let _: () = conn
-            .set(&key, payload)
-            .await
-            .context("redis set status")?;
+        let _: () = conn.set(&key, payload).await.context("redis set status")?;
         Ok(())
     }
 
@@ -495,7 +545,16 @@ impl RedisStateClient {
             message: message.to_string(),
             profile_id: profile_id.map(|s| s.to_string()),
         };
-        let key = format!("state:{user_id}:logs");
+        // Per-profile list, for the same reason near-misses got one: the
+        // dashboard's activity log is scoped strictly to the selected bot and
+        // drops untagged lines, so on a shared user-level list a chatty bot
+        // silently evicts every other bot's history. The operator then sees an
+        // empty log for a bot that is running and logging normally. Falls back
+        // to the user-level list when no profile is known.
+        let key = match profile_id {
+            Some(pid) => format!("state:{user_id}:profile:{pid}:logs"),
+            None => format!("state:{user_id}:logs"),
+        };
         let _: () = conn
             .lpush(&key, serde_json::to_string(&entry)?)
             .await
@@ -518,10 +577,7 @@ impl RedisStateClient {
     pub async fn set_mode(&self, user_id: &str, mode: &str) -> Result<()> {
         let mut conn = self.conn.clone();
         let key = format!("state:{user_id}:mode");
-        let _: () = conn
-            .set(&key, mode)
-            .await
-            .context("redis set mode")?;
+        let _: () = conn.set(&key, mode).await.context("redis set mode")?;
         Ok(())
     }
 
@@ -542,7 +598,10 @@ impl RedisStateClient {
             .get(format!("state:{user_id}:started_at"))
             .await
             .context("redis get started_at")?;
-        let log_entries: Vec<String> = conn
+        // Start with the legacy user-level list (older entries / no-profile
+        // writes); each profile's own list is folded in below, mirroring
+        // near-misses.
+        let mut log_entries: Vec<String> = conn
             .lrange(format!("state:{user_id}:logs"), 0, self.list_cap - 1)
             .await
             .context("redis lrange logs")?;
@@ -594,18 +653,11 @@ impl RedisStateClient {
             profile_totals.insert(
                 profile_id.clone(),
                 Totals {
-                    opportunities_detected: map
-                        .get("opportunities_detected")
-                        .copied()
-                        .unwrap_or(0) as u64,
-                    execution_attempts: map
-                        .get("execution_attempts")
-                        .copied()
-                        .unwrap_or(0) as u64,
-                    execution_successes: map
-                        .get("execution_successes")
-                        .copied()
-                        .unwrap_or(0) as u64,
+                    opportunities_detected: map.get("opportunities_detected").copied().unwrap_or(0)
+                        as u64,
+                    execution_attempts: map.get("execution_attempts").copied().unwrap_or(0) as u64,
+                    execution_successes: map.get("execution_successes").copied().unwrap_or(0)
+                        as u64,
                     hedged_failures: map.get("hedged_failures").copied().unwrap_or(0) as u64,
                     hard_failures: map.get("hard_failures").copied().unwrap_or(0) as u64,
                 },
@@ -621,6 +673,16 @@ impl RedisStateClient {
                 .await
                 .context("redis lrange profile nearmiss")?;
             near_miss_raw.extend(profile_misses);
+            // Same for this profile's activity log.
+            let profile_logs: Vec<String> = conn
+                .lrange(
+                    format!("state:{user_id}:profile:{profile_id}:logs"),
+                    0,
+                    self.list_cap - 1,
+                )
+                .await
+                .context("redis lrange profile logs")?;
+            log_entries.extend(profile_logs);
         }
 
         if status_raw.is_none()
@@ -675,10 +737,16 @@ impl RedisStateClient {
             .into_iter()
             .filter_map(|raw| serde_json::from_str::<NearMissEntry>(&raw).ok())
             .collect();
-        let logs: Vec<LogEntry> = log_entries
+        let mut logs: Vec<LogEntry> = log_entries
             .into_iter()
             .filter_map(|raw| serde_json::from_str::<LogEntry>(&raw).ok())
             .collect();
+        // Each source list is newest-first on its own, but concatenating the
+        // legacy user-level list with the per-profile ones does not preserve
+        // that across the whole vector - and the dashboard reverses the array
+        // wholesale to read chronologically. Restore the contract explicitly.
+        logs.sort_by(|left, right| right.timestamp.cmp(&left.timestamp));
+        logs.truncate(self.list_cap.max(0) as usize);
         let started_at = started_raw
             .and_then(|raw| DateTime::parse_from_rfc3339(&raw).ok())
             .map(|dt| dt.with_timezone(&Utc));
@@ -689,11 +757,16 @@ impl RedisStateClient {
         let latest_quote = quotes.iter().map(|q| q.observed_at).max();
         let latest_opp = opportunities.iter().map(|o| o.detected_at).max();
         let latest_exec = executions.iter().map(|e| e.recorded_at).max();
-        let updated_at = [Some(status_updated_at), latest_quote, latest_opp, latest_exec]
-            .into_iter()
-            .flatten()
-            .max()
-            .unwrap_or(status_updated_at);
+        let updated_at = [
+            Some(status_updated_at),
+            latest_quote,
+            latest_opp,
+            latest_exec,
+        ]
+        .into_iter()
+        .flatten()
+        .max()
+        .unwrap_or(status_updated_at);
 
         Ok(Some(SnapshotEntry {
             // Mode is set explicitly by the bot at startup (`set_mode`). Fall
@@ -715,18 +788,13 @@ impl RedisStateClient {
                     .get("opportunities_detected")
                     .copied()
                     .unwrap_or(0) as u64,
-                execution_attempts: totals_map
-                    .get("execution_attempts")
-                    .copied()
-                    .unwrap_or(0) as u64,
-                execution_successes: totals_map
-                    .get("execution_successes")
-                    .copied()
-                    .unwrap_or(0) as u64,
+                execution_attempts: totals_map.get("execution_attempts").copied().unwrap_or(0)
+                    as u64,
+                execution_successes: totals_map.get("execution_successes").copied().unwrap_or(0)
+                    as u64,
                 hedged_failures: totals_map.get("hedged_failures").copied().unwrap_or(0) as u64,
                 hard_failures: totals_map.get("hard_failures").copied().unwrap_or(0) as u64,
             },
         }))
     }
 }
-

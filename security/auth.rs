@@ -84,7 +84,9 @@ impl AuthService {
         Ok(Self {
             decoding_key,
             issuer: env::var("JWT_ISSUER").ok().filter(|v| !v.trim().is_empty()),
-            audience: env::var("JWT_AUDIENCE").ok().filter(|v| !v.trim().is_empty()),
+            audience: env::var("JWT_AUDIENCE")
+                .ok()
+                .filter(|v| !v.trim().is_empty()),
         })
     }
 

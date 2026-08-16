@@ -223,11 +223,19 @@ mod tests {
 
     #[test]
     fn paid_tiers_scale_up_and_allow_live() {
-        for tier in [UserTier::Basic, UserTier::Pro, UserTier::VIP, UserTier::Fund] {
+        for tier in [
+            UserTier::Basic,
+            UserTier::Pro,
+            UserTier::VIP,
+            UserTier::Fund,
+        ] {
             let e = UserEntitlement::new(tier, false, None);
             assert!(e.limits.allow_live, "{} should allow live", tier.label());
         }
-        assert!(ArbTierLimits::for_tier(UserTier::VIP).max_profiles > ArbTierLimits::for_tier(UserTier::Pro).max_profiles);
+        assert!(
+            ArbTierLimits::for_tier(UserTier::VIP).max_profiles
+                > ArbTierLimits::for_tier(UserTier::Pro).max_profiles
+        );
     }
 
     #[test]
