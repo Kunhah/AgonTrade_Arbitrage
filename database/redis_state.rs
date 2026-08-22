@@ -31,7 +31,7 @@ pub struct SnapshotEntry {
     pub logs: Vec<LogEntry>,
     /// Currently-held positions across all bots. Each entry includes the
     /// unrealized P&L the bot would realize if it sold at the venue's
-    /// current bid right now — gives the operator a "money locked up
+    /// current bid right now - gives the operator a "money locked up
     /// in pending holds" view at a glance.
     #[serde(default)]
     pub held_positions: Vec<HeldPositionEntry>,
@@ -46,7 +46,7 @@ pub struct SnapshotEntry {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct NearMissEntry {
     pub symbol: String,
-    /// "taker" or "maker" — which execution path evaluated this miss, so the
+    /// "taker" or "maker" - which execution path evaluated this miss, so the
     /// dashboard can show the mode (and thus which fees applied) per row.
     #[serde(default)]
     pub execution_style: String,
@@ -58,18 +58,18 @@ pub struct NearMissEntry {
     pub buy_fee_bps: i64,
     pub sell_fee_bps: i64,
     pub net_edge_bps: i64,
-    /// Configured min-edge — one input to the required-edge bar.
+    /// Configured min-edge - one input to the required-edge bar.
     #[serde(default)]
     pub min_edge_bps: i64,
     /// Raw per-leg slippage tolerance the breakeven cushion is built from.
     #[serde(default)]
     pub slippage_bps: i64,
-    /// Breakeven cushion (multiplier × slippage; 0 when the gate is off).
+    /// Breakeven cushion (multiplier x slippage; 0 when the gate is off).
     #[serde(default)]
     pub breakeven_bps: i64,
     /// The edge bar the net edge had to clear: max(min_edge, breakeven).
     pub required_edge_bps: i64,
-    /// How far short the net edge fell of `required_edge_bps` (≥ 0).
+    /// How far short the net edge fell of `required_edge_bps` (>= 0).
     pub short_by_bps: i64,
     /// Human-readable classification of the blocking gate.
     pub reason: String,
@@ -180,7 +180,7 @@ pub struct Totals {
 }
 
 /// Async Redis client wrapper with the operations the bot performs on every
-/// market event. Cloning is cheap — `ConnectionManager` is internally `Arc`-ed.
+/// market event. Cloning is cheap - `ConnectionManager` is internally `Arc`-ed.
 #[derive(Clone)]
 pub struct RedisStateClient {
     conn: ConnectionManager,
@@ -259,6 +259,9 @@ impl RedisStateClient {
         Ok(())
     }
 
+    /// Load only one profile's durable held-position journal. The execution
+    /// engine performs a second reconciliation against live balances before
+    /// accepting any row.
     pub async fn load_held_positions(
         &self,
         user_id: &str,
@@ -350,7 +353,7 @@ impl RedisStateClient {
     }
 
     /// Push a near-miss to the user's capped near-miss list (newest first).
-    /// Mirrors `record_opportunity` but without the lifetime counters — a
+    /// Mirrors `record_opportunity` but without the lifetime counters - a
     /// near-miss is a diagnostic, not a detected opportunity.
     pub async fn record_near_miss(
         &self,
@@ -384,11 +387,9 @@ impl RedisStateClient {
             detected_at: Utc::now(),
             profile_id: profile_id.map(|s| s.to_string()),
         };
-        // Per-profile list so one bot's near-misses aren't crowded out of the
-        // shared cap by other bots — each bot keeps its own `NEAR_MISS_CAP`
-        // history. Falls back to a user-level list when no profile is known.
-        // `NEAR_MISS_CAP` is larger than the generic list cap because this is a
-        // debugging surface the operator scrolls through.
+        // Per-profile list so one bot's near-misses aren't crowded out of a shared
+        // cap. Falls back to a user-level list when no profile is known. NEAR_MISS_CAP
+        // is larger than the generic cap because the operator scrolls this.
         let key = match profile_id {
             Some(pid) => format!("state:{user_id}:profile:{pid}:nearmiss"),
             None => format!("state:{user_id}:nearmiss"),
@@ -449,11 +450,9 @@ impl RedisStateClient {
             .context("redis ltrim executions")?;
 
         let totals_key = format!("state:{user_id}:totals");
-        // Skipped (IOC didn't cross) and BuyOnlyHeld (opted to hold
-        // inventory) are not bot failures — see `OpportunityScorer::record`
-        // for the matching policy. Don't bump attempts/outcome counters
-        // for those; they're tracked as their own rows in the activity
-        // log but don't pollute success-rate metrics.
+        // Skipped (IOC didn't cross) and BuyOnlyHeld are not bot failures, see
+        // OpportunityScorer::record. They get their own activity-log rows but don't
+        // bump attempt/outcome counters.
         let counter = match feedback.status {
             ExecutionStatus::Success => Some("execution_successes"),
             ExecutionStatus::BuyOnlyHedged | ExecutionStatus::SellOnlyHedged => {
@@ -583,106 +582,172 @@ impl RedisStateClient {
 
     /// Assemble the snapshot for one user. Returns `None` if no state has
     /// ever been written for that user.
-    pub async fn read_snapshot(&self, user_id: &str) -> Result<Option<SnapshotEntry>> {
+    ///
+    /// `profile_filter` scopes the two per-profile scroll-back lists
+    /// (near-misses and activity log) to a single bot. The dashboard shows one
+    /// bot at a time and discards the rest client-side, so without it a user
+    /// with five bots paid five near-miss histories a second to render one.
+    /// It also repairs a real loss of information: the merged log list is
+    /// truncated to `list_cap` *after* every profile is folded in, so one
+    /// chatty bot could evict the selected bot's lines entirely before the
+    /// panel ever saw them. Pass `None` for the whole-account view.
+    pub async fn read_snapshot(
+        &self,
+        user_id: &str,
+        profile_filter: Option<&str>,
+    ) -> Result<Option<SnapshotEntry>> {
         let mut conn = self.conn.clone();
 
-        let status_raw: Option<String> = conn
+        // The dashboard polls this once a second per open session, so the cost
+        // that matters is round trips, not per-command work: issued one at a
+        // time these ten reads paid ten sequential network hops before the
+        // first byte reached the browser. They have no data dependency on each
+        // other, so they go out as a single pipeline; only the per-profile
+        // reads below have to wait, because their keys are built from the
+        // profile ids this batch returns.
+        let (
+            status_raw,
+            mode_raw,
+            started_raw,
+            mut log_entries,
+            quote_map,
+            balance_map,
+            opps,
+            execs,
+            mut near_miss_raw,
+            totals_map,
+            held_raw,
+            profile_ids,
+        ): (
+            Option<String>,
+            Option<String>,
+            Option<String>,
+            Vec<String>,
+            std::collections::HashMap<String, String>,
+            std::collections::HashMap<String, String>,
+            Vec<String>,
+            Vec<String>,
+            Vec<String>,
+            std::collections::HashMap<String, i64>,
+            Option<String>,
+            Vec<String>,
+        ) = redis::pipe()
             .get(format!("state:{user_id}:status"))
-            .await
-            .context("redis get status")?;
-        let mode_raw: Option<String> = conn
             .get(format!("state:{user_id}:mode"))
-            .await
-            .context("redis get mode")?;
-        let started_raw: Option<String> = conn
             .get(format!("state:{user_id}:started_at"))
-            .await
-            .context("redis get started_at")?;
-        // Start with the legacy user-level list (older entries / no-profile
-        // writes); each profile's own list is folded in below, mirroring
-        // near-misses.
-        let mut log_entries: Vec<String> = conn
+            // Start with the legacy user-level list (older entries / no-profile
+            // writes); each profile's own list is folded in below, mirroring
+            // near-misses.
             .lrange(format!("state:{user_id}:logs"), 0, self.list_cap - 1)
-            .await
-            .context("redis lrange logs")?;
-        let quote_map: std::collections::HashMap<String, String> = conn
             .hgetall(format!("state:{user_id}:quotes"))
-            .await
-            .context("redis hgetall quotes")?;
-        let balance_map: std::collections::HashMap<String, String> = conn
             .hgetall(format!("state:{user_id}:balances"))
-            .await
-            .context("redis hgetall balances")?;
-        let opps: Vec<String> = conn
             .lrange(format!("state:{user_id}:opps"), 0, self.list_cap - 1)
-            .await
-            .context("redis lrange opps")?;
-        let execs: Vec<String> = conn
             .lrange(format!("state:{user_id}:execs"), 0, self.list_cap - 1)
-            .await
-            .context("redis lrange execs")?;
-        // Near-misses are stored per-profile (see `record_near_miss`). Start
-        // with the legacy user-level list (older entries / no-profile writes),
-        // then fold in each profile's list below once we know the profile ids.
-        let mut near_miss_raw: Vec<String> = conn
+            // Near-misses are stored per-profile (see `record_near_miss`). This
+            // is the legacy user-level list (older entries / no-profile
+            // writes); each profile's list is folded in below.
             .lrange(format!("state:{user_id}:nearmiss"), 0, NEAR_MISS_CAP - 1)
-            .await
-            .context("redis lrange nearmiss")?;
-        let totals_map: std::collections::HashMap<String, i64> = conn
             .hgetall(format!("state:{user_id}:totals"))
-            .await
-            .context("redis hgetall totals")?;
-        let held_raw: Option<String> = conn
             .get(format!("state:{user_id}:held"))
+            .smembers(format!("state:{user_id}:profiles"))
+            .query_async(&mut conn)
             .await
-            .context("redis get held")?;
+            .context("redis pipeline snapshot")?;
+
         let held_positions: Vec<HeldPositionEntry> = held_raw
             .and_then(|raw| serde_json::from_str(&raw).ok())
             .unwrap_or_default();
-        let profile_ids: Vec<String> = conn
-            .smembers(format!("state:{user_id}:profiles"))
-            .await
-            .context("redis smembers profiles")?;
+
+        // Three reads per profile, previously serialised into 3N round trips
+        // for a user with N bots. Order is fixed (totals, near-misses, logs per
+        // profile, in `profile_ids` order) so the replies can be walked back
+        // out in the same shape.
+        //
+        // Totals are read for every profile whatever the filter: they are a
+        // handful of counters each and the bot list renders all of them. Only
+        // the two unbounded scroll-back lists are scoped.
         let mut profile_totals: std::collections::HashMap<String, Totals> =
             std::collections::HashMap::new();
-        for profile_id in &profile_ids {
-            let map: std::collections::HashMap<String, i64> = conn
-                .hgetall(format!("state:{user_id}:profile:{profile_id}:totals"))
+        if !profile_ids.is_empty() {
+            // A filter that matches no known bot would scope every scroll-back
+            // list down to nothing and render as an empty dashboard - a silent,
+            // and near-undiagnosable, failure if the caller's notion of a
+            // profile id ever drifts from the one the bot journals under. Fall
+            // back to the unfiltered read instead: a busier panel is a far
+            // better failure than a blank one.
+            let profile_filter =
+                profile_filter.filter(|filter| profile_ids.iter().any(|known| known == filter));
+            let wanted = |profile_id: &String| {
+                profile_filter.is_none_or(|filter| filter == profile_id.as_str())
+            };
+            let mut profile_pipe = redis::pipe();
+            for profile_id in &profile_ids {
+                profile_pipe.hgetall(format!("state:{user_id}:profile:{profile_id}:totals"));
+                if wanted(profile_id) {
+                    profile_pipe
+                        // Each bot keeps its own `NEAR_MISS_CAP` history, so a
+                        // busy bot can't crowd another out.
+                        .lrange(
+                            format!("state:{user_id}:profile:{profile_id}:nearmiss"),
+                            0,
+                            NEAR_MISS_CAP - 1,
+                        )
+                        .lrange(
+                            format!("state:{user_id}:profile:{profile_id}:logs"),
+                            0,
+                            self.list_cap - 1,
+                        );
+                }
+            }
+            let replies: Vec<redis::Value> = profile_pipe
+                .query_async(&mut conn)
                 .await
-                .context("redis hgetall profile totals")?;
-            profile_totals.insert(
-                profile_id.clone(),
-                Totals {
-                    opportunities_detected: map.get("opportunities_detected").copied().unwrap_or(0)
-                        as u64,
-                    execution_attempts: map.get("execution_attempts").copied().unwrap_or(0) as u64,
-                    execution_successes: map.get("execution_successes").copied().unwrap_or(0)
-                        as u64,
-                    hedged_failures: map.get("hedged_failures").copied().unwrap_or(0) as u64,
-                    hard_failures: map.get("hard_failures").copied().unwrap_or(0) as u64,
-                },
-            );
-            // Fold in this profile's near-miss list. Each bot keeps its own
-            // `NEAR_MISS_CAP` history, so a busy bot can't crowd another out.
-            let profile_misses: Vec<String> = conn
-                .lrange(
-                    format!("state:{user_id}:profile:{profile_id}:nearmiss"),
-                    0,
-                    NEAR_MISS_CAP - 1,
-                )
-                .await
-                .context("redis lrange profile nearmiss")?;
-            near_miss_raw.extend(profile_misses);
-            // Same for this profile's activity log.
-            let profile_logs: Vec<String> = conn
-                .lrange(
-                    format!("state:{user_id}:profile:{profile_id}:logs"),
-                    0,
-                    self.list_cap - 1,
-                )
-                .await
-                .context("redis lrange profile logs")?;
-            log_entries.extend(profile_logs);
+                .context("redis pipeline profile snapshot")?;
+
+            // A filtered request queues one reply for most profiles and three
+            // for the selected one, so the cursor advances by what was actually
+            // asked for rather than a fixed stride.
+            let mut cursor = 0usize;
+            for profile_id in &profile_ids {
+                let Some(totals_reply) = replies.get(cursor) else {
+                    break;
+                };
+                cursor += 1;
+                let map: std::collections::HashMap<String, i64> =
+                    redis::FromRedisValue::from_redis_value(totals_reply)
+                        .context("redis hgetall profile totals")?;
+                profile_totals.insert(
+                    profile_id.clone(),
+                    Totals {
+                        opportunities_detected: map
+                            .get("opportunities_detected")
+                            .copied()
+                            .unwrap_or(0) as u64,
+                        execution_attempts: map.get("execution_attempts").copied().unwrap_or(0)
+                            as u64,
+                        execution_successes: map.get("execution_successes").copied().unwrap_or(0)
+                            as u64,
+                        hedged_failures: map.get("hedged_failures").copied().unwrap_or(0) as u64,
+                        hard_failures: map.get("hard_failures").copied().unwrap_or(0) as u64,
+                    },
+                );
+                if !wanted(profile_id) {
+                    continue;
+                }
+                if let Some(reply) = replies.get(cursor) {
+                    let profile_misses: Vec<String> =
+                        redis::FromRedisValue::from_redis_value(reply)
+                            .context("redis lrange profile nearmiss")?;
+                    near_miss_raw.extend(profile_misses);
+                }
+                cursor += 1;
+                if let Some(reply) = replies.get(cursor) {
+                    let profile_logs: Vec<String> = redis::FromRedisValue::from_redis_value(reply)
+                        .context("redis lrange profile logs")?;
+                    log_entries.extend(profile_logs);
+                }
+                cursor += 1;
+            }
         }
 
         if status_raw.is_none()

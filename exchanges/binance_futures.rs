@@ -1,6 +1,4 @@
-use crate::exchanges::http_client::{
-    build_low_latency_client, fmt_decimal_wire, parse_book_ticker_array,
-};
+use crate::exchanges::http_client::{build_low_latency_client, fmt_decimal_wire};
 use crate::exchanges::traits::*;
 use crate::exchanges::websocket_manager::*;
 use async_trait::async_trait;
@@ -58,10 +56,8 @@ impl BinanceFuturesExchange {
             client: build_low_latency_client(),
             api_key,
             secret_key,
-            // Adopt the latency optimizer's fastest measured mirror when CEX
-            // endpoint auto-adoption is enabled; otherwise the canonical host.
-            base_url: crate::latency::resolve_cex_base_url(
-                "binance_futures",
+            base_url: crate::exchanges::endpoints::resolve_base_url(
+                ExchangeType::BinanceFutures,
                 "https://fapi.binance.com",
             ),
         }
@@ -163,10 +159,8 @@ impl Exchange for BinanceFuturesExchange {
         &self,
         symbol: &str,
     ) -> ExchangeResult<crate::venue_filters::SymbolFilters> {
-        // Futures `exchangeInfo` doesn't accept a `?symbol=` query like
-        // spot does, so we fetch the full list and pick out our entry.
-        // Called once per (venue, symbol) at startup, so the extra bytes
-        // aren't a concern.
+        // Futures exchangeInfo doesn't accept ?symbol= like spot does, so fetch the
+        // full list and pick our entry. Called once per (venue, symbol) at startup.
         let url = format!("{}/fapi/v1/exchangeInfo", self.base_url);
         let response: Value = self.client.get(&url).send().await?.json().await?;
         let entry = response["symbols"]
@@ -176,6 +170,28 @@ impl Exchange for BinanceFuturesExchange {
             .find(|s| s["symbol"].as_str() == Some(symbol))
             .ok_or_else(|| format!("binance futures exchangeInfo: no entry for {symbol}"))?;
         crate::exchanges::http_client::parse_binance_filters(entry)
+    }
+
+    fn supports_batch_quotes(&self) -> bool {
+        true
+    }
+
+    async fn get_market_data_batch(
+        &self,
+        _symbols: &[String],
+    ) -> ExchangeResult<HashMap<String, MarketData>> {
+        // No symbol param means USD-M returns the whole book-ticker array in one
+        // request. Polling per-symbol is what was tripping the -1003 IP ban.
+        let url = format!("{}/fapi/v1/ticker/bookTicker", self.base_url);
+        let response: Value = self.client.get(&url).send().await?.json().await?;
+        let map = crate::exchanges::http_client::parse_book_ticker_array(&response);
+        if map.is_empty() {
+            return Err(format!(
+                "binance futures bookTicker batch: empty/invalid response ({response})"
+            )
+            .into());
+        }
+        Ok(map)
     }
 
     async fn get_market_data(&self, symbol: &str) -> ExchangeResult<MarketData> {
@@ -213,23 +229,6 @@ impl Exchange for BinanceFuturesExchange {
         })
     }
 
-    fn supports_batch_quotes(&self) -> bool {
-        true
-    }
-
-    async fn get_market_data_batch(
-        &self,
-        _symbols: &[String],
-    ) -> ExchangeResult<HashMap<String, MarketData>> {
-        // No `symbol` param → USDⓈ-M futures bookTicker returns the entire
-        // book array in one request. This is the root-cause fix for the
-        // `-1003` IP ban: a wide universe × per-symbol polling blew the
-        // request-weight budget; one batched call per tick stays well inside it.
-        let url = format!("{}/fapi/v1/ticker/bookTicker", self.base_url);
-        let response: Value = self.client.get(&url).send().await?.json().await?;
-        Ok(parse_book_ticker_array(&response))
-    }
-
     async fn get_funding_rate(&self, symbol: &str) -> ExchangeResult<FundingInfo> {
         // `premiumIndex` is public (unsigned) and returns markPrice,
         // indexPrice, lastFundingRate, and nextFundingTime in one call.
@@ -257,10 +256,8 @@ impl Exchange for BinanceFuturesExchange {
         Ok(FundingInfo {
             symbol: symbol.to_string(),
             rate,
-            // Binance USDⓈ-M settles every 8h for the vast majority of
-            // symbols. A handful use 4h; refining per-symbol would require a
-            // separate `/fapi/v1/fundingInfo` call — deferred until the carry
-            // scorer needs that precision (tracked for stage 3).
+            // Binance USD-M settles every 8h for the vast majority of symbols; a handful
+            // use 4h. Refining per-symbol needs a separate /fapi/v1/fundingInfo call.
             interval_hours: 8,
             mark_price,
             index_price,
@@ -278,10 +275,8 @@ impl Exchange for BinanceFuturesExchange {
                 OrderSide::Sell => "SELL".to_string(),
             },
         );
-        // Binance Futures expresses post-only via `timeInForce: GTX` rather
-        // than a separate order type, unlike Binance Spot (`LIMIT_MAKER`).
-        // Resolve (order_type, time_in_force) here so callers don't have to
-        // know that wire detail.
+        // Binance Futures expresses post-only via timeInForce: GTX rather than a
+        // separate order type, unlike Binance Spot (LIMIT_MAKER).
         params.insert(
             "type".to_string(),
             match order.order_type {
@@ -315,10 +310,8 @@ impl Exchange for BinanceFuturesExchange {
             .signed_request(reqwest::Method::POST, "order", &mut params)
             .await?;
 
-        // `signed_request` only checks HTTP status, not the JSON body. A 200
-        // response with an error payload (rare but possible) still has an
-        // empty/missing orderId — surface it as an Err instead of letting
-        // an empty id propagate to the executor.
+        // signed_request only checks HTTP status. A 200 carrying an error payload
+        // still has no orderId, so surface it as Err rather than propagating an empty id.
         let order_id = response
             .get("orderId")
             .and_then(|value| {
@@ -386,7 +379,7 @@ impl Exchange for BinanceFuturesExchange {
             quantity: response["origQty"].as_str().unwrap_or("0").parse()?,
             filled_quantity: response["executedQty"].as_str().unwrap_or("0").parse()?,
             price: response["avgPrice"].as_str().unwrap_or("0").parse()?,
-            // See parse_binance_futures_order_status — needed for the
+            // See parse_binance_futures_order_status - needed for the
             // exchange_adapter polling loop to distinguish pending vs final.
             status: parse_binance_futures_order_status(response["status"].as_str().unwrap_or("")),
             created_at: chrono::Utc::now(),
@@ -553,7 +546,7 @@ impl Exchange for BinanceFuturesExchange {
                 }
                 match connect_with_retry_binance(&ws_url).await {
                     Ok((ws_stream, _)) => {
-                        println!("✅ Connected to Binance Futures WebSocket: {}", stream_name);
+                        println!("Connected to Binance Futures WebSocket: {}", stream_name);
                         let (mut write, mut read) = ws_stream.split();
 
                         let mut last_ping = tokio::time::Instant::now();
@@ -577,7 +570,7 @@ impl Exchange for BinanceFuturesExchange {
                                                 };
 
                                                 if signal_sender.send(signal).is_err() {
-                                                    println!("❌ Signal sender closed for bot {}", bot_id);
+                                                    println!("Signal sender closed for bot {}", bot_id);
                                                     return;
                                                 }
                                                 }
@@ -586,7 +579,7 @@ impl Exchange for BinanceFuturesExchange {
                                         Some(Ok(Message::Ping(payload))) => {
                                             binance_wait_for_send_slot(&mut last_send_at).await;
                                             if let Err(e) = write.send(Message::Pong(payload)).await {
-                                                println!("⚠️ Failed to send pong: {}", e);
+                                                println!("Failed to send pong: {}", e);
                                                 break;
                                             }
                                         }
@@ -595,11 +588,11 @@ impl Exchange for BinanceFuturesExchange {
                                             break;
                                         }
                                         Some(Err(e)) => {
-                                            println!("⚠️ WebSocket error: {}", e);
+                                            println!("WebSocket error: {}", e);
                                             break;
                                         }
                                         None => {
-                                            println!("⚠️ WebSocket stream ended");
+                                            println!("WebSocket stream ended");
                                             break;
                                         }
                                         _ => {}
@@ -609,7 +602,7 @@ impl Exchange for BinanceFuturesExchange {
                                 _ = tokio::time::sleep_until(last_ping + ping_interval) => {
                                     binance_wait_for_send_slot(&mut last_send_at).await;
                                     if let Err(e) = send_ping(&mut write).await {
-                                        println!("⚠️ Failed to send ping: {}", e);
+                                        println!("Failed to send ping: {}", e);
                                         break;
                                     }
                                     last_ping = tokio::time::Instant::now();
@@ -620,7 +613,7 @@ impl Exchange for BinanceFuturesExchange {
                         println!("🔄 Reconnecting Binance Futures WebSocket...");
                     }
                     Err(e) => {
-                        println!("❌ Failed to connect to Binance Futures WebSocket: {}", e);
+                        println!("Failed to connect to Binance Futures WebSocket: {}", e);
                         tokio::time::sleep(tokio::time::Duration::from_secs(5)).await;
                     }
                 }
@@ -628,6 +621,25 @@ impl Exchange for BinanceFuturesExchange {
         });
 
         Ok(())
+    }
+
+    async fn start_quote_websocket_batch(
+        &self,
+        symbols: &[String],
+        signal_sender: broadcast::Sender<QuoteSignal>,
+    ) -> ExchangeResult<bool> {
+        if symbols.is_empty() {
+            return Ok(false);
+        }
+        // One combined connection for the whole futures universe instead of a
+        // socket per symbol - see `start_binance_combined_book_ticker`.
+        start_binance_combined_book_ticker(
+            "wss://fstream.binance.com",
+            symbols,
+            ExchangeType::BinanceFutures,
+            signal_sender,
+        );
+        Ok(true)
     }
 
     async fn start_quote_websocket(
@@ -657,10 +669,8 @@ impl Exchange for BinanceFuturesExchange {
                                 msg = read.next() => {
                                     match msg {
                                         Some(Ok(Message::Text(text))) => {
-                                            // Borrow the four price/size strings directly out of
-                                            // the message buffer instead of building a full Value
-                                            // tree per tick — this is the single hottest parse in
-                                            // the bot.
+                                            // Borrow the four price/size strings straight out of the message buffer rather
+                                            // than building a Value tree per tick; this is the hottest parse in the bot.
                                             if let Ok(parsed) = serde_json::from_str::<BookTickerMsg>(&text) {
                                                 if let (Ok(bid_price), Ok(ask_price), Ok(bid_size), Ok(ask_size)) = (
                                                     parsed.b.parse(),
@@ -710,26 +720,6 @@ impl Exchange for BinanceFuturesExchange {
         });
 
         Ok(())
-    }
-
-    /// Collapse the whole symbol universe onto a few combined sockets instead of
-    /// one connection per symbol. Returns `true` (handled) so the orchestrator
-    /// skips the per-symbol path.
-    async fn start_quote_websocket_batch(
-        &self,
-        exchange_symbols: &[String],
-        signal_sender: broadcast::Sender<QuoteSignal>,
-    ) -> ExchangeResult<bool> {
-        if exchange_symbols.is_empty() {
-            return Ok(false);
-        }
-        start_binance_combined_book_ticker(
-            "wss://fstream.binance.com",
-            exchange_symbols,
-            ExchangeType::BinanceFutures,
-            signal_sender,
-        );
-        Ok(true)
     }
 
     async fn stop_kline_websocket(

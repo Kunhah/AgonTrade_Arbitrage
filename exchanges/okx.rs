@@ -2,9 +2,7 @@ use crate::exchanges::http_client::{
     build_low_latency_client, fmt_decimal_wire, parse_level_pairs,
 };
 use crate::exchanges::traits::*;
-use crate::exchanges::websocket_manager::{
-    ParsedQuote, WsKeepAlive, connect_with_retry, start_combined_json_quotes,
-};
+use crate::exchanges::websocket_manager::*;
 use async_trait::async_trait;
 use futures_util::{SinkExt, StreamExt};
 use reqwest::Client;
@@ -30,7 +28,7 @@ type OkxWsStream = WebSocketStream<MaybeTlsStream<TcpStream>>;
 /// State machine for the persistent private WS used by `place_order_fast`.
 /// `logged_in` is set once after the auth round-trip succeeds; if any step
 /// fails we drop the whole `OkxWsState` so the next call rebuilds it. Single
-/// mutex, single in-flight request — same pattern as the Binance Spot WS.
+/// mutex, single in-flight request - same pattern as the Binance Spot WS.
 struct OkxWsState {
     socket: OkxWsStream,
     logged_in: bool,
@@ -42,7 +40,7 @@ pub struct OkxExchange {
     secret_key: String,
     passphrase: String,
     base_url: String,
-    /// Demo trading mode. OKX has no separate testnet host — REST calls use
+    /// Demo trading mode. OKX has no separate testnet host - REST calls use
     /// the same base URL with an `x-simulated-trading: 1` header, and the
     /// public/business WebSockets use the `wspap.okx.com` host.
     is_demo: bool,
@@ -56,9 +54,12 @@ impl OkxExchange {
             api_key,
             secret_key,
             passphrase,
-            // Adopt the latency optimizer's fastest measured mirror (e.g. the
-            // AWS endpoint) when CEX auto-adoption is enabled; else canonical.
-            base_url: crate::latency::resolve_cex_base_url("okx", "https://www.okx.com"),
+            // aws.okx.com is materially faster from AWS-hosted deployments;
+            // raced against www.okx.com and adopted only if clearly ahead.
+            base_url: crate::exchanges::endpoints::resolve_base_url(
+                ExchangeType::OKX,
+                "https://www.okx.com",
+            ),
             is_demo: false,
             order_ws: Arc::new(Mutex::new(None)),
         }
@@ -177,7 +178,7 @@ impl OkxExchange {
                         }
                         // Pings/keepalives are sent server-side as Ping
                         // frames; text messages other than the login ack
-                        // are unexpected — log via continue and keep reading.
+                        // are unexpected - log via continue and keep reading.
                     }
                     Some(Ok(Message::Ping(payload))) => {
                         if state.socket.send(Message::Pong(payload)).await.is_err() {
@@ -234,13 +235,9 @@ impl OkxExchange {
                     if value["id"].as_str() != Some(req_id.as_str()) {
                         continue;
                     }
-                    // OKX has two codes: top-level `code` is "the WS message
-                    // was processed", inner `data[0].sCode` is "the order
-                    // itself succeeded". A rejected order (insufficient
-                    // balance, bad tick, etc.) returns code="0", sCode!="0".
-                    // The previous version only checked the top-level code
-                    // and silently passed rejected orders through as empty
-                    // ordId responses.
+                    // OKX has two codes: top-level code means the WS message was processed, inner
+                    // data[0].sCode means the order succeeded. A rejected order returns code="0"
+                    // with sCode!="0", so checking only the top level passes rejections through.
                     let top_code = value["code"].as_str().unwrap_or_default();
                     let inner_code = value["data"][0]["sCode"].as_str().unwrap_or_default();
                     let order_failed =
@@ -267,10 +264,8 @@ impl OkxExchange {
                         symbol: order.symbol,
                         side: order.side,
                         quantity: order.quantity,
-                        // OKX's WS order ack doesn't include fill state;
-                        // exchange_adapter's zero-fill guard will round-trip
-                        // get_order to confirm the actual fill before
-                        // reporting success to the executor.
+                        // OKX's WS order ack carries no fill state; exchange_adapter's zero-fill guard
+                        // round-trips get_order before reporting success.
                         filled_quantity: Decimal::ZERO,
                         price: order.price.unwrap_or(Decimal::ZERO),
                         status: OrderStatus::New,
@@ -438,12 +433,9 @@ impl Exchange for OkxExchange {
         &self,
         symbol: &str,
     ) -> ExchangeResult<crate::venue_filters::SymbolFilters> {
-        // OKX returns one entry per instId when we scope the request, so
-        // we don't pull the full SPOT universe just to read one row.
-        // Fields of interest: `lotSz` (LOT_SIZE.stepSize), `tickSz`
-        // (PRICE_FILTER.tickSize), `minSz` (LOT_SIZE.minQty). OKX
-        // doesn't expose a separate min-notional filter — pairs are
-        // gated by `minSz` alone, which we surface to the merge step.
+        // Scoping the request returns one entry per instId instead of the full SPOT
+        // universe. lotSz is stepSize, tickSz the price tick, minSz the min quantity.
+        // OKX has no separate min-notional filter, so minSz alone gates a pair.
         let url = format!(
             "{}/api/v5/public/instruments?instType=SPOT&instId={}",
             self.base_url, symbol
@@ -491,6 +483,10 @@ impl Exchange for OkxExchange {
         })
     }
 
+    fn supports_order_book(&self) -> bool {
+        true
+    }
+
     async fn get_order_book(&self, symbol: &str, depth: u32) -> ExchangeResult<OrderBookData> {
         let url = format!(
             "{}/api/v5/market/books?instId={}&sz={}",
@@ -498,7 +494,7 @@ impl Exchange for OkxExchange {
         );
         let response: Value = self.client.get(url).send().await?.json().await?;
         // OKX nests the book under data[0]; each level is
-        // [px, sz, liqOrders, numOrders] — parse_level_pairs reads the first
+        // [px, sz, liqOrders, numOrders] - parse_level_pairs reads the first
         // two and ignores the order-count tail.
         let book = &response["data"][0];
         let bids = parse_level_pairs(&book["bids"]);
@@ -516,10 +512,8 @@ impl Exchange for OkxExchange {
     async fn place_order(&self, order: OrderRequest) -> ExchangeResult<OrderResponse> {
         let timestamp = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
         let request_path = "/api/v5/trade/order";
-        // OKX folds time-in-force semantics into `ordType` rather than a
-        // separate field — `ioc`/`fok`/`post_only` are first-class order
-        // types alongside `market`/`limit`. A plain `limit` order rests on
-        // the book (GTC), which is what we get when no TIF is supplied.
+        // OKX folds time-in-force into ordType rather than a separate field: ioc, fok
+        // and post_only are first-class order types. A plain limit rests as GTC.
         let ord_type = match order.order_type {
             OrderType::Market => "market",
             _ => match order.time_in_force {
@@ -553,10 +547,8 @@ impl Exchange for OkxExchange {
             request = request.header("x-simulated-trading", "1");
         }
         let response: Value = request.send().await?.json().await?;
-        // Surface the venue's per-order rejection reason instead of
-        // silently returning an empty-id response that becomes a generic
-        // "zero-fill" error two layers up. See the WS path for the full
-        // explanation of OKX's top-level `code` vs inner `data[0].sCode`.
+        // Surface the venue's per-order rejection reason rather than an empty-id
+        // response that becomes a generic zero-fill error two layers up. See the WS path.
         let top_code = response["code"].as_str().unwrap_or_default();
         let inner_code = response["data"][0]["sCode"].as_str().unwrap_or_default();
         let order_failed = top_code != "0" || (!inner_code.is_empty() && inner_code != "0");
@@ -590,10 +582,9 @@ impl Exchange for OkxExchange {
     }
 
     async fn place_order_fast(&self, order: OrderRequest) -> ExchangeResult<OrderResponse> {
-        // Limit orders with a price benefit from the WS path (lower latency
-        // than REST for both IOC and PostOnly). Market orders fall straight
-        // through to REST. WS attempt is bounded by WS_ORDER_PLACE_TIMEOUT
-        // so a stalled session can't sink the entire place_order.
+        // Limit orders with a price take the lower-latency WS path; market orders go
+        // straight to REST. The attempt is bounded by WS_ORDER_PLACE_TIMEOUT so a
+        // stalled session can't sink place_order.
         let is_fast_limit = matches!(order.order_type, OrderType::Limit) && order.price.is_some();
         if is_fast_limit {
             if let Ok(Ok(response)) = timeout(
@@ -734,7 +725,7 @@ impl Exchange for OkxExchange {
                 }
                 match connect_with_retry(ws_url).await {
                     Ok((stream, _)) => {
-                        println!("✅ Connected to OKX kline WebSocket: {}", channel);
+                        println!("Connected to OKX kline WebSocket: {}", channel);
                         let (mut write, mut read) = stream.split();
                         let payload = json!({
                             "op": "subscribe",
@@ -820,6 +811,52 @@ impl Exchange for OkxExchange {
         Ok(())
     }
 
+    async fn start_quote_websocket_batch(
+        &self,
+        symbols: &[String],
+        signal_sender: broadcast::Sender<QuoteSignal>,
+    ) -> ExchangeResult<bool> {
+        if symbols.is_empty() {
+            return Ok(false);
+        }
+        // OKX echoes `instId` in every tick, so one connection subscribed to
+        // all instruments routes cleanly. See `start_combined_json_quotes`.
+        fn parse(value: &Value) -> Option<ParsedQuote> {
+            let data = value.get("data")?.as_array()?.first()?;
+            Some(ParsedQuote {
+                symbol: data.get("instId")?.as_str()?.to_string(),
+                bid_price: data.get("bidPx")?.as_str()?.parse().ok()?,
+                ask_price: data.get("askPx")?.as_str()?.parse().ok()?,
+                bid_size: data
+                    .get("bidSz")
+                    .and_then(|v| v.as_str())
+                    .and_then(|s| s.parse().ok())
+                    .unwrap_or(Decimal::ONE),
+                ask_size: data
+                    .get("askSz")
+                    .and_then(|v| v.as_str())
+                    .and_then(|s| s.parse().ok())
+                    .unwrap_or(Decimal::ONE),
+            })
+        }
+        let args: Vec<Value> = symbols
+            .iter()
+            .map(|s| json!({"channel": "tickers", "instId": s}))
+            .collect();
+        start_combined_json_quotes(
+            self.ws_public_url().to_string(),
+            vec![json!({"op": "subscribe", "args": args})],
+            WsKeepAlive::Text {
+                payload: "ping".to_string(),
+                interval: Duration::from_secs(20),
+            },
+            ExchangeType::OKX,
+            parse,
+            signal_sender,
+        );
+        Ok(true)
+    }
+
     async fn start_quote_websocket(
         &self,
         symbol: &str,
@@ -883,17 +920,9 @@ impl Exchange for OkxExchange {
                                                 .and_then(|v| v.parse().ok())
                                                 .unwrap_or(Decimal::ONE);
                                             if let (Some(bid_price), Some(ask_price)) = (bid, ask) {
-                                                // `send` returns Err iff there
-                                                // are no live receivers — i.e.
-                                                // the parent dropped quote_rx
-                                                // and this task should exit.
-                                                // Without this check the WS
-                                                // connection stays open
-                                                // forever (the ping-timer
-                                                // arm keeps it alive), so
-                                                // every parent restart leaks
-                                                // the old socket until the
-                                                // FD table is exhausted.
+                                                // send returns Err only when there are no live receivers, i.e. the parent
+                                                // dropped quote_rx and this task should exit. Without the check the ping timer
+                                                // keeps the socket alive forever and every parent restart leaks one.
                                                 if signal_sender
                                                     .send(QuoteSignal {
                                                         symbol: symbol.clone(),
@@ -927,83 +956,6 @@ impl Exchange for OkxExchange {
             }
         });
         Ok(())
-    }
-
-    /// Collapse the whole symbol universe onto ONE combined socket instead of
-    /// one connection per symbol. OKX multiplexes any number of `tickers`
-    /// subscriptions on a single public WS, so we subscribe to every instId in
-    /// a single `subscribe` message. Returns `true` (handled) so the
-    /// orchestrator skips the per-symbol path; `false` only when there is
-    /// nothing to subscribe.
-    async fn start_quote_websocket_batch(
-        &self,
-        exchange_symbols: &[String],
-        signal_sender: broadcast::Sender<QuoteSignal>,
-    ) -> ExchangeResult<bool> {
-        if exchange_symbols.is_empty() {
-            return Ok(false);
-        }
-
-        // One subscribe frame carrying the whole universe:
-        // {"op":"subscribe","args":[{"channel":"tickers","instId":S}, ...]}
-        let args: Vec<Value> = exchange_symbols
-            .iter()
-            .map(|s| json!({"channel": "tickers", "instId": s}))
-            .collect();
-        let subscribe_msg = json!({"op": "subscribe", "args": args}).to_string();
-
-        let parse: Arc<dyn Fn(&str) -> Vec<ParsedQuote> + Send + Sync> = Arc::new(|text: &str| {
-            // Acks/pong carry no "data" array — return empty so the driver
-            // skips them.
-            if text == "pong" {
-                return Vec::new();
-            }
-            let Ok(json_msg) = serde_json::from_str::<Value>(text) else {
-                return Vec::new();
-            };
-            let Some(data) = json_msg.get("data").and_then(|v| v.as_array()) else {
-                return Vec::new();
-            };
-            let mut quotes = Vec::with_capacity(data.len());
-            for entry in data {
-                let Some(symbol) = entry.get("instId").and_then(|v| v.as_str()) else {
-                    continue;
-                };
-                let bid = entry["bidPx"].as_str().and_then(|v| v.parse().ok());
-                let ask = entry["askPx"].as_str().and_then(|v| v.parse().ok());
-                let bid_size = entry["bidSz"]
-                    .as_str()
-                    .and_then(|v| v.parse().ok())
-                    .unwrap_or(Decimal::ONE);
-                let ask_size = entry["askSz"]
-                    .as_str()
-                    .and_then(|v| v.parse().ok())
-                    .unwrap_or(Decimal::ONE);
-                if let (Some(bid_price), Some(ask_price)) = (bid, ask) {
-                    quotes.push(ParsedQuote {
-                        symbol: symbol.to_string(),
-                        bid_price,
-                        ask_price,
-                        bid_size,
-                        ask_size,
-                    });
-                }
-            }
-            quotes
-        });
-
-        start_combined_json_quotes(
-            self.ws_public_url().to_string(),
-            vec![subscribe_msg],
-            // OKX expects a verbatim "ping" text frame; closes idle conns at
-            // 30s, so drive a 20s ping (mirrors the single-symbol path).
-            WsKeepAlive::Text("ping".to_string()),
-            Duration::from_secs(20),
-            parse,
-            signal_sender,
-            ExchangeType::OKX,
-        );
-        Ok(true)
     }
 
     async fn stop_kline_websocket(&self, _bot_id: Uuid) -> ExchangeResult<()> {

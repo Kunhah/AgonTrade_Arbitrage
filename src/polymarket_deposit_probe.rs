@@ -1,4 +1,4 @@
-//! Deposit-wallet forensics probe — closes the Phase-2 "approve once" pivot.
+//! Deposit-wallet forensics probe - closes the Phase-2 "approve once" pivot.
 //!
 //! The custody research (see `POLYMARKET_CUSTODY.md`) established that a
 //! Polymarket **deposit wallet** is a standard `GnosisSafeProxy` with a
@@ -8,14 +8,14 @@
 //! contract detail we could not read from public sources:
 //!
 //! > does the deposit wallet authorize a **non-owner** key as the order signer
-//! > (→ can sign orders, cannot move funds = withdraw-safe), or must the signer
-//! > be a **Safe owner** (→ can also withdraw = custody)?
+//! > (-> can sign orders, cannot move funds = withdraw-safe), or must the signer
+//! > be a **Safe owner** (-> can also withdraw = custody)?
 //!
-//! The answer lives in the deposit wallet's **fallback handler** contract — the
+//! The answer lives in the deposit wallet's **fallback handler** contract - the
 //! thing whose `isValidSignature` the CLOB calls. This probe reads that address
 //! (and the singleton, guard, owners, threshold) straight off-chain so the
 //! operator can pull the handler's verified source and read its delegation
-//! logic. It is **read-only** — one RPC endpoint, no funds, no gate — so it is
+//! logic. It is **read-only** - one RPC endpoint, no funds, no gate - so it is
 //! safe to run against any real deposit wallet.
 //!
 //! Run it with `ARB_RUN_MODE=probe-deposit-wallet` and
@@ -40,7 +40,7 @@ use crate::exchanges::traits::ExchangeResult;
 pub const FALLBACK_HANDLER_SLOT: &str =
     "0x6c9a6c4a39284e37ed1cf53d337577d14212a4870fb976a4366c693b939918d5";
 
-/// `keccak256("guard_manager.guard.address")` — a Safe guard, if set, can
+/// `keccak256("guard_manager.guard.address")` - a Safe guard, if set, can
 /// restrict what even owners are allowed to execute. Relevant because a guard
 /// is one way a deposit wallet could be withdraw-restricted.
 pub const GUARD_SLOT: &str = "0x4a204f620c8c5ccdca3fd54d003badd85ba500436a431f0cbda4f558c93c34c8";
@@ -51,7 +51,7 @@ pub const MASTERCOPY_SLOT: &str =
 
 /// Canonical Gnosis Safe `CompatibilityFallbackHandler` deployments. If a
 /// deposit wallet points at one of these, its `isValidSignature` is the **stock
-/// owner-only** implementation — i.e. no non-owner order-signer, so D3 would not
+/// owner-only** implementation - i.e. no non-owner order-signer, so D3 would not
 /// be withdraw-safe through the handler. Anything else is a **custom** handler
 /// and is exactly the contract to read. Treated as a hint, not gospel: the
 /// verdict always tells the operator to read the handler source regardless.
@@ -67,7 +67,7 @@ pub struct DepositWalletReport {
     pub wallet: String,
     /// Safe singleton (implementation) the proxy delegates to.
     pub master_copy: String,
-    /// The custom (or stock) EIP-1271 handler — the contract to read.
+    /// The custom (or stock) EIP-1271 handler - the contract to read.
     pub fallback_handler: String,
     /// Zero address when no guard is set.
     pub guard: String,
@@ -102,7 +102,7 @@ pub fn verdict(report: &DepositWalletReport, candidate_signer: Option<&str>) -> 
             summary: "NOT withdraw-safe (candidate is a Safe owner)",
             detail:
                 "The signer you'd delegate to is an OWNER of this Safe. A Safe owner can execute \
-                 arbitrary transactions, including moving funds out — so delegating to it is \
+                 arbitrary transactions, including moving funds out - so delegating to it is \
                  custody, not a scoped trade-only session signer."
                     .into(),
             next: "Use a NON-owner key as the session signer, then re-run the probe.".into(),
@@ -116,16 +116,16 @@ pub fn verdict(report: &DepositWalletReport, candidate_signer: Option<&str>) -> 
                 "The fallback handler {} matches a canonical Gnosis Safe CompatibilityFallbackHandler, \
                  whose isValidSignature validates OWNER signatures only. A non-owner session signer \
                  would not be accepted, so hands-off delegation here needs owner rights (custody) or \
-                 a guard/module — check the guard below.",
+                 a guard/module - check the guard below.",
                 report.fallback_handler
             ),
             next: if is_zero_address(&report.guard) {
-                "No guard set. Non-owner order signing is not supported by a stock handler → prefer \
+                "No guard set. Non-owner order signing is not supported by a stock handler -> prefer \
                  D1 (user runs the signer), or D2 (custom module)."
                     .into()
             } else {
                 format!(
-                    "A guard IS set ({}). Read its source — a guard can restrict owners to \
+                    "A guard IS set ({}). Read its source - a guard can restrict owners to \
                      trade-only, which would make even the owner path withdraw-safe.",
                     report.guard
                 )
@@ -135,7 +135,7 @@ pub fn verdict(report: &DepositWalletReport, candidate_signer: Option<&str>) -> 
 
     // Custom handler + non-owner candidate: this is the promising case.
     ProbeVerdict {
-        summary: "Custom handler — withdraw-safe delegation is PLAUSIBLE, read the source",
+        summary: "Custom handler - withdraw-safe delegation is PLAUSIBLE, read the source",
         detail: format!(
             "The fallback handler {} is NOT a known stock Safe handler, so its isValidSignature is \
              custom (consistent with the ERC-7739 \"DepositWallet\" domain). It MAY authorize a \
@@ -143,7 +143,7 @@ pub fn verdict(report: &DepositWalletReport, candidate_signer: Option<&str>) -> 
             report.fallback_handler
         ),
         next: format!(
-            "Read the verified source at https://polygonscan.com/address/{}#code — look for a \
+            "Read the verified source at https://polygonscan.com/address/{}#code - look for a \
              settable, non-owner signer/delegate role and confirm it CANNOT execute transfers. \
              If present, D3 (approve-once) is real; confirm with an on-chain register-then-\
              attempt-transfer test.",
@@ -206,7 +206,7 @@ pub async fn run_from_env() -> anyhow::Result<()> {
         if report.handler_is_known_stock {
             "  (stock Safe handler)"
         } else {
-            "  (CUSTOM — read this)"
+            "  (CUSTOM - read this)"
         }
     ));
     out.push_str(&format!(
@@ -314,7 +314,7 @@ async fn call_u64(
     Ok(u64::from_str_radix(trimmed, 16).unwrap_or(u64::MAX))
 }
 
-/// The low 20 bytes of a 32-byte ABI word as a `0x…` address.
+/// The low 20 bytes of a 32-byte ABI word as a `0x...` address.
 fn address_from_word(word_hex: &str) -> String {
     let h = word_hex.strip_prefix("0x").unwrap_or(word_hex);
     // A 32-byte word is 64 hex chars; the address is the last 40.
@@ -322,7 +322,7 @@ fn address_from_word(word_hex: &str) -> String {
     format!("0x{}", addr.to_ascii_lowercase())
 }
 
-/// Decode an ABI-encoded `address[]` return: [offset][len][addr…].
+/// Decode an ABI-encoded `address[]` return: [offset][len][addr...].
 fn decode_address_array(hex_result: &str) -> Vec<String> {
     let h = hex_result.strip_prefix("0x").unwrap_or(hex_result);
     // Need at least offset (32) + length (32) words.

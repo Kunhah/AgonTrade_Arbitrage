@@ -1,7 +1,7 @@
 //! Capital protection for the Polymarket strategy stack.
 //!
-//! Every Polymarket strategy in this crate — arb, dip-arb, copy-trading,
-//! trend — routes its "may I open a position, and how big?" question through
+//! Every Polymarket strategy in this crate - arb, dip-arb, copy-trading,
+//! trend - routes its "may I open a position, and how big?" question through
 //! one [`RiskManager`]. That is the point: per-strategy limits let four
 //! strategies each lose "only" their own budget and jointly bust the account.
 //!
@@ -9,10 +9,10 @@
 //!
 //! | Layer | Trigger | Action |
 //! |-------|---------|--------|
-//! | 1. Daily loss | day PnL ≤ −5% of capital | pause 60 min |
-//! | 2. Monthly loss | 30-day PnL ≤ −15% | pause 30 days |
-//! | 3. Drawdown | equity ≤ −25% from peak | pause 7 days |
-//! | 4. Total loss | lifetime PnL ≤ −40% | **permanent halt** |
+//! | 1. Daily loss | day PnL <= -5% of capital | pause 60 min |
+//! | 2. Monthly loss | 30-day PnL <= -15% | pause 30 days |
+//! | 3. Drawdown | equity <= -25% from peak | pause 7 days |
+//! | 4. Total loss | lifetime PnL <= -40% | **permanent halt** |
 //!
 //! Layer 4 is deliberately not self-clearing: reaching it means the strategy
 //! set is wrong, not that the market is temporarily unkind, so it requires an
@@ -39,7 +39,7 @@ const MS_PER_MINUTE: i64 = 60_000;
 #[serde(default)]
 pub struct RiskConfig {
     /// Risk budget the percentages are taken against. This is *not* the wallet
-    /// balance — it's what the operator is willing to lose.
+    /// balance - it's what the operator is willing to lose.
     pub capital_usd: Decimal,
 
     // Layer 1-4 thresholds.
@@ -50,7 +50,7 @@ pub struct RiskConfig {
 
     /// How long a daily breach pauses trading.
     pub pause_on_breach_minutes: i64,
-    /// A losing streak this long pauses trading even if no PnL limit is hit —
+    /// A losing streak this long pauses trading even if no PnL limit is hit -
     /// it usually means the edge has stopped working, not that we've been
     /// unlucky.
     pub max_consecutive_losses: u32,
@@ -66,7 +66,7 @@ pub struct RiskConfig {
     /// Additive growth per consecutive win beyond the third.
     pub win_sizing_increase: Decimal,
 
-    /// Never open a position smaller than this — Polymarket rejects orders
+    /// Never open a position smaller than this - Polymarket rejects orders
     /// under \$1, and a position that can't be exited is worse than no
     /// position.
     pub min_order_usd: Decimal,
@@ -160,7 +160,7 @@ impl TradeGate {
 }
 
 /// Running PnL/streak state. Serializable so a restart doesn't silently reset
-/// a breach — a bot that forgets it hit its monthly limit is not risk-managed.
+/// a breach - a bot that forgets it hit its monthly limit is not risk-managed.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RiskState {
     pub daily_pnl: Decimal,
@@ -258,12 +258,12 @@ impl RiskManager {
             };
         }
 
-        // Layer 4 — total loss. Latched: once set it survives restarts via
+        // Layer 4 - total loss. Latched: once set it survives restarts via
         // the serialized state and only an operator can clear it.
         let total_limit = self.config.capital_usd * self.config.total_max_loss_pct;
         if total_limit > Decimal::ZERO && self.state.total_pnl <= -total_limit {
             let reason = format!(
-                "total loss limit reached: {} vs limit -{} ({}% of capital) — permanent halt, \
+                "total loss limit reached: {} vs limit -{} ({}% of capital) - permanent halt, \
                  review the strategy before restarting with new capital",
                 self.state.total_pnl,
                 total_limit,
@@ -274,7 +274,7 @@ impl RiskManager {
             return TradeGate::Halted { reason };
         }
 
-        // Layer 3 — drawdown from peak equity.
+        // Layer 3 - drawdown from peak equity.
         if self.config.max_drawdown_pct > Decimal::ZERO
             && self.state.current_drawdown >= self.config.max_drawdown_pct
         {
@@ -282,7 +282,7 @@ impl RiskManager {
                 now_ms,
                 7 * MS_PER_DAY,
                 format!(
-                    "max drawdown {}% reached (peak {}, now {}) — paused 7 days",
+                    "max drawdown {}% reached (peak {}, now {}) - paused 7 days",
                     (self.state.current_drawdown * dec!(100)).round_dp(1),
                     self.state.peak_capital.round_dp(2),
                     self.state.current_capital.round_dp(2)
@@ -290,28 +290,28 @@ impl RiskManager {
             );
         }
 
-        // Layer 2 — monthly loss.
+        // Layer 2 - monthly loss.
         let monthly_limit = self.config.capital_usd * self.config.monthly_max_loss_pct;
         if monthly_limit > Decimal::ZERO && self.state.monthly_pnl <= -monthly_limit {
             return self.pause(
                 now_ms,
                 30 * MS_PER_DAY,
                 format!(
-                    "monthly loss limit breached: {} vs limit -{} — paused until next month",
+                    "monthly loss limit breached: {} vs limit -{} - paused until next month",
                     self.state.monthly_pnl.round_dp(2),
                     monthly_limit.round_dp(2)
                 ),
             );
         }
 
-        // Layer 1 — daily loss.
+        // Layer 1 - daily loss.
         let daily_limit = self.config.capital_usd * self.config.daily_max_loss_pct;
         if daily_limit > Decimal::ZERO && self.state.daily_pnl <= -daily_limit {
             return self.pause(
                 now_ms,
                 self.config.pause_on_breach_minutes * MS_PER_MINUTE,
                 format!(
-                    "daily loss limit breached: {} vs limit -{} — paused {} minutes",
+                    "daily loss limit breached: {} vs limit -{} - paused {} minutes",
                     self.state.daily_pnl.round_dp(2),
                     daily_limit.round_dp(2),
                     self.config.pause_on_breach_minutes
@@ -327,7 +327,7 @@ impl RiskManager {
                 now_ms,
                 self.config.pause_on_breach_minutes * MS_PER_MINUTE,
                 format!(
-                    "{} consecutive losses — paused {} minutes",
+                    "{} consecutive losses - paused {} minutes",
                     self.state.consecutive_losses, self.config.pause_on_breach_minutes
                 ),
             );
@@ -344,7 +344,7 @@ impl RiskManager {
                     .unwrap_or_else(|| "paused".into()),
             };
         }
-        // Pause elapsed — clear it so the reason doesn't linger in status.
+        // Pause elapsed - clear it so the reason doesn't linger in status.
         if self.state.paused_until_ms > 0 {
             self.state.paused_until_ms = 0;
             self.state.pause_reason = None;
@@ -414,7 +414,7 @@ impl RiskManager {
     /// USD size for the next position, after streak sizing, the exposure cap
     /// and the venue minimum.
     ///
-    /// Returns `None` when the trade cannot be opened safely — including the
+    /// Returns `None` when the trade cannot be opened safely - including the
     /// case where the remaining exposure headroom is *below the venue
     /// minimum*, because a position too small to exit is worse than none.
     pub fn position_size_usd(&self) -> Option<Decimal> {
@@ -445,7 +445,7 @@ impl RiskManager {
             (self.state.open_exposure_usd - notional_usd).max(Decimal::ZERO);
     }
 
-    /// Operator reset of a permanent halt. Deliberately explicit — nothing in
+    /// Operator reset of a permanent halt. Deliberately explicit - nothing in
     /// the automated path may call this.
     pub fn clear_halt(&mut self) {
         self.state.permanently_halted = false;
@@ -521,7 +521,7 @@ mod tests {
             panic!("expected a drawdown pause");
         };
         assert!(reason.contains("drawdown"), "got: {reason}");
-        // Total PnL is still positive (+$12) — only the peak-relative drop
+        // Total PnL is still positive (+$12) - only the peak-relative drop
         // trips this layer.
         assert!(m.state.total_pnl > Decimal::ZERO);
     }
@@ -533,7 +533,7 @@ mod tests {
         m.record_trade(dec!(-101));
         let gate = m.can_trade(T0);
         assert!(matches!(gate, TradeGate::Halted { .. }), "got {gate:?}");
-        // A year later it is still halted — this layer never expires.
+        // A year later it is still halted - this layer never expires.
         assert!(matches!(
             m.can_trade(T0 + 365 * MS_PER_DAY),
             TradeGate::Halted { .. }
@@ -580,9 +580,9 @@ mod tests {
         m.record_trade(dec!(-1));
         assert_eq!(m.position_size_pct(), dec!(0.02));
         m.record_trade(dec!(-1));
-        assert_eq!(m.position_size_pct(), dec!(0.016), "0.02 × 0.8");
+        assert_eq!(m.position_size_pct(), dec!(0.016), "0.02 x 0.8");
         m.record_trade(dec!(-1));
-        assert_eq!(m.position_size_pct(), dec!(0.0128), "0.02 × 0.8²");
+        assert_eq!(m.position_size_pct(), dec!(0.0128), "0.02 x 0.8^2");
 
         // A long losing streak floors at min_position_pct, never zero.
         for _ in 0..40 {
@@ -594,9 +594,9 @@ mod tests {
         for _ in 0..4 {
             m.record_trade(dec!(1));
         }
-        assert_eq!(m.position_size_pct(), dec!(0.022), "0.02 × 1.1");
-        // Growth stops at 5 increments (×1.5), so from a 2% base the streak
-        // cap binds at 3% — well below the 5% ceiling. However hot the run
+        assert_eq!(m.position_size_pct(), dec!(0.022), "0.02 x 1.1");
+        // Growth stops at 5 increments (x1.5), so from a 2% base the streak
+        // cap binds at 3% - well below the 5% ceiling. However hot the run
         // gets, size never ladders to the maximum on wins alone.
         for _ in 0..50 {
             m.record_trade(dec!(1));
@@ -626,7 +626,7 @@ mod tests {
         // Cap is 30% of $250 = $75. Base size is 2% = $5.
         assert_eq!(m.position_size_usd(), Some(dec!(5)));
 
-        // With $74 open, headroom is $1 — below the $1.50 venue minimum, so
+        // With $74 open, headroom is $1 - below the $1.50 venue minimum, so
         // no position at all rather than one we couldn't exit.
         m.add_exposure(dec!(74));
         assert_eq!(m.position_size_usd(), None);

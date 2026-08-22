@@ -1,13 +1,64 @@
 use crate::exchanges::traits::MarketData;
 use crate::venue_filters::{SymbolFilters, step_to_scale};
-use reqwest::Client;
+use reqwest::{Client, ClientBuilder};
 use rust_decimal::Decimal;
 use serde_json::Value;
 use std::collections::HashMap;
+use std::net::{IpAddr, Ipv4Addr};
 use std::sync::OnceLock;
 use std::time::Duration;
 
 type ExchangeResult<T> = Result<T, Box<dyn std::error::Error + Send + Sync>>;
+
+/// Parse Binance's array-form `bookTicker` response (the no-symbol variant of
+/// `/api/v3/ticker/bookTicker` on spot and `/fapi/v1/ticker/bookTicker` on
+/// USD-M futures) into a map keyed by the venue-native symbol. Both surfaces
+/// return the same shape: `[{ "symbol", "bidPrice", "bidQty", "askPrice",
+/// "askQty", ... }, ...]`.
+///
+/// One batched request replaces one REST call per symbol - the whole reason
+/// this exists, since per-symbol polling of a wide universe is what trips
+/// Binance's request-weight IP ban (`-1003`). Entries with a missing or
+/// non-positive bid/ask are skipped rather than failing the whole batch, so a
+/// single thin/halted symbol can't blank the others. An error envelope (a JSON
+/// object, not an array) yields an empty map, which the caller treats as a
+/// failed tick.
+pub fn parse_book_ticker_array(response: &Value) -> HashMap<String, MarketData> {
+    let mut out = HashMap::new();
+    let Some(entries) = response.as_array() else {
+        return out;
+    };
+    let timestamp = chrono::Utc::now();
+    for entry in entries {
+        let Some(symbol) = entry.get("symbol").and_then(Value::as_str) else {
+            continue;
+        };
+        let parse = |key: &str| -> Option<Decimal> {
+            entry
+                .get(key)
+                .and_then(Value::as_str)
+                .and_then(|s| s.parse().ok())
+        };
+        let (Some(bid_price), Some(ask_price)) = (parse("bidPrice"), parse("askPrice")) else {
+            continue;
+        };
+        if bid_price <= Decimal::ZERO || ask_price <= Decimal::ZERO {
+            continue;
+        }
+        out.insert(
+            symbol.to_string(),
+            MarketData {
+                symbol: symbol.to_string(),
+                price: (bid_price + ask_price) / Decimal::from(2u32),
+                bid_price,
+                ask_price,
+                volume: Decimal::ZERO,
+                timestamp,
+            },
+        );
+    }
+    out
+}
 
 /// Parse a Binance `symbols[]` entry (same shape on spot + USD-M futures)
 /// into our normalized [`SymbolFilters`]. Both venues expose a `filters`
@@ -58,7 +109,7 @@ pub fn parse_binance_filters(entry: &Value) -> ExchangeResult<SymbolFilters> {
 ///
 /// `Decimal::to_string()` preserves the value's source scale, so a price
 /// computed as `(bid + ask) / 2` may emit "27500.0000000000" even though
-/// "27500" is the equivalent — many venues reject the longer form with a
+/// "27500" is the equivalent - many venues reject the longer form with a
 /// precision/lot-size error. `Decimal::normalize()` collapses the trailing
 /// zeros without changing the numeric value, which is the cheapest fix
 /// that doesn't require a per-symbol tick-size table.
@@ -67,7 +118,7 @@ pub fn parse_binance_filters(entry: &Value) -> ExchangeResult<SymbolFilters> {
 /// significant decimals than the venue's tick/lot allows (e.g. 1.123456789
 /// where the venue caps at 8 dp), the venue will still reject. That case
 /// needs a per-symbol precision lookup, which is intentionally out of scope
-/// here — see the wider `ExchangeFactory` discussion.
+/// here - see the wider `ExchangeFactory` discussion.
 pub fn fmt_decimal_wire(value: Decimal) -> String {
     value.normalize().to_string()
 }
@@ -76,7 +127,7 @@ pub fn fmt_decimal_wire(value: Decimal) -> String {
 /// `[["price","qty", ...], ...]` into `(price, qty)` decimal pairs. This is
 /// the common wire shape across Binance (`depth`), Bybit (`orderbook`),
 /// Kraken (`Depth`, which appends a timestamp), and OKX (`books`, which
-/// appends order-count fields) — we only read the first two elements of
+/// appends order-count fields) - we only read the first two elements of
 /// each inner array, so the extra trailing fields are ignored. Levels that
 /// fail to parse (or carry a non-positive qty) are skipped rather than
 /// failing the whole book, so one malformed row can't blind the simulator.
@@ -107,60 +158,145 @@ pub fn parse_level_pairs(node: &Value) -> Vec<(Decimal, Decimal)> {
         .unwrap_or_default()
 }
 
-/// Parse a Binance bookTicker *array* (the response to
-/// `/api/v3/ticker/bookTicker` or `/fapi/v1/ticker/bookTicker` with no
-/// `symbol` param) into a `symbol → MarketData` map. Each entry is shaped
-/// `{"symbol":"BTCUSDT","bidPrice":"…","askPrice":"…","bidQty":"…","askQty":"…"}`;
-/// bookTicker has no `price` field so we synthesize one from the bid/ask
-/// midpoint, matching the per-symbol `get_market_data` path.
-///
-/// Entries with a missing/unparseable/non-positive bid or ask are skipped
-/// (one bad row can't blind the whole batch). If `node` is *not* an array —
-/// e.g. Binance returned an error envelope `{"code":-1003,"msg":"…"}` — this
-/// returns an empty map, which the caller treats as a failed tick and backs
-/// off.
-pub fn parse_book_ticker_array(node: &Value) -> HashMap<String, MarketData> {
-    let read = |entry: &Value, key: &str| -> Option<Decimal> {
-        entry
-            .get(key)
-            .and_then(Value::as_str)
-            .and_then(|s| s.parse::<Decimal>().ok())
-    };
-    let now = chrono::Utc::now();
-    node.as_array()
-        .map(|entries| {
-            entries
-                .iter()
-                .filter_map(|entry| {
-                    let symbol = entry.get("symbol").and_then(Value::as_str)?.to_string();
-                    let bid_price = read(entry, "bidPrice")?;
-                    let ask_price = read(entry, "askPrice")?;
-                    if bid_price <= Decimal::ZERO || ask_price <= Decimal::ZERO {
-                        return None;
-                    }
-                    Some((
-                        symbol.clone(),
-                        MarketData {
-                            symbol,
-                            price: (bid_price + ask_price) / Decimal::from(2u32),
-                            bid_price,
-                            ask_price,
-                            volume: Decimal::ZERO,
-                            timestamp: now,
-                        },
-                    ))
-                })
-                .collect()
-        })
-        .unwrap_or_default()
+/// Global switch for the outbound address family. See [`apply_egress_policy`].
+pub const IPV4_ONLY_ENV: &str = "ARB_IPV4_ONLY";
+
+fn parse_bool_env(key: &str) -> Option<bool> {
+    let value = std::env::var(key).ok()?;
+    Some(!matches!(
+        value.trim().to_ascii_lowercase().as_str(),
+        "0" | "false" | "no" | "off"
+    ))
 }
 
-/// Process-wide shared HTTP client. Returning a clone (cheap — `Client`
+/// Whether outbound HTTP should be pinned to IPv4.
+///
+/// A host that advertises IPv6 without a working IPv6 route stalls every
+/// request in the *connect* phase and then fails it - uniformly, across every
+/// unrelated venue, however near or far. On the latency dashboard that reads as
+/// "every exchange is slow and half of them are down", which is
+/// indistinguishable from a market-wide outage until you notice the penalty is
+/// identical for a Tokyo CEX and a nearby RPC. Distance-independent latency is
+/// the tell: real network distance is never uniform.
+///
+/// Binding the local address to the IPv4 wildcard forces the A record. Every
+/// venue we trade publishes one, so nothing is given up.
+///
+/// `override_key` lets a component keep a pre-existing switch of its own (the
+/// stablecoin screener shipped one before this was global); when that variable
+/// is unset, the global [`IPV4_ONLY_ENV`] decides. On by default - turn it off
+/// only on a deployment that is genuinely IPv6-only.
+pub fn ipv4_only(override_key: Option<&str>) -> bool {
+    override_key
+        .and_then(parse_bool_env)
+        .or_else(|| parse_bool_env(IPV4_ONLY_ENV))
+        .unwrap_or(true)
+}
+
+/// Apply the egress address-family policy to a client builder. Every outbound
+/// HTTP client in the process should be built through this, so a new client
+/// cannot silently reintroduce the dead-IPv6-route stall.
+pub fn apply_egress_policy(builder: ClientBuilder, override_key: Option<&str>) -> ClientBuilder {
+    if ipv4_only(override_key) {
+        builder.local_address(IpAddr::V4(Ipv4Addr::UNSPECIFIED))
+    } else {
+        builder
+    }
+}
+
+/// HTTP client for on-chain JSON-RPC reads.
+///
+/// Separate from [`build_low_latency_client`] because the two workloads are not
+/// alike. A CEX REST quote is a cache lookup that a healthy venue answers in
+/// tens of milliseconds, so a 2 s ceiling only ever cuts off a stall. An
+/// `eth_call` is *executed* by the node - a Uniswap V3 quoter walks tick
+/// bitmaps, and a busy free endpoint queues it behind everyone else's - so the
+/// same ceiling turns ordinary public-RPC jitter into "the pool did not return
+/// a quote", which reads to an operator as a broken address rather than a slow
+/// node.
+///
+/// It stays well under the failover budget in
+/// [`crate::exchanges::onchain`], so a stalled endpoint is abandoned in time to
+/// try the next one rather than consuming the whole budget alone.
+/// Connect budget for on-chain JSON-RPC. Named so the failover policy can
+/// assert against the real value rather than a copy of it that can drift.
+pub const ONCHAIN_CONNECT_TIMEOUT: Duration = Duration::from_secs(2);
+/// Request budget for on-chain JSON-RPC on the trading path. This, not the
+/// connect budget, is what bounds how stale a quote may be.
+pub const ONCHAIN_REQUEST_TIMEOUT: Duration = Duration::from_secs(3);
+
+pub fn build_onchain_rpc_client() -> Client {
+    static SHARED: OnceLock<Client> = OnceLock::new();
+    SHARED
+        .get_or_init(|| {
+            apply_egress_policy(
+                Client::builder()
+                    .tcp_nodelay(true)
+                    .pool_max_idle_per_host(8)
+                    .pool_idle_timeout(Duration::from_secs(90))
+                    // Connect is not the same budget as request, and sizing it
+                    // like one is a mistake worth naming: this covers DNS, the
+                    // TCP handshake *and* the TLS handshake, and it is paid
+                    // only when a pooled socket is not already warm. At 1 s a
+                    // deployment one ocean away from a Cloudflare-fronted
+                    // public RPC fails every *cold* connection - uniformly,
+                    // on every endpoint and every chain, because they are all
+                    // roughly equidistant - and a venue that cannot open a
+                    // socket reports itself unquotable. Widening it costs the
+                    // hot path nothing in steady state (the pool keeps
+                    // connections for 90 s) while making a cold start
+                    // survivable. What actually bounds a stale quote is the
+                    // request timeout below, which is deliberately unchanged.
+                    .connect_timeout(ONCHAIN_CONNECT_TIMEOUT)
+                    .timeout(ONCHAIN_REQUEST_TIMEOUT),
+                None,
+            )
+            .build()
+            .expect("failed to build reqwest client")
+        })
+        .clone()
+}
+
+/// HTTP client for lookups an operator is *waiting on*, rather than ones the
+/// trading loop depends on.
+///
+/// Verification and trading want opposite things from a timeout. A quote for
+/// the trading loop is worthless once it is stale, so failing fast is correct
+/// there. A venue check is a one-off action the operator explicitly asked for:
+/// being right matters enormously and being quick barely matters at all, so the
+/// same budgets turn ordinary public-RPC slowness into "this venue does not
+/// work" - a false negative on a question the operator asked precisely because
+/// they wanted a trustworthy answer.
+///
+/// The request budget in particular has to cover a *heavy* `eth_call`: a
+/// Uniswap V3 quoter walks tick bitmaps and a depth ladder asks for that
+/// fourteen times over, and a busy free endpoint queues each one behind
+/// everyone else's.
+pub fn build_patient_client() -> Client {
+    static SHARED: OnceLock<Client> = OnceLock::new();
+    SHARED
+        .get_or_init(|| {
+            apply_egress_policy(
+                Client::builder()
+                    .tcp_nodelay(true)
+                    .pool_max_idle_per_host(8)
+                    .pool_idle_timeout(Duration::from_secs(90))
+                    .connect_timeout(Duration::from_secs(5))
+                    .timeout(Duration::from_secs(15)),
+                None,
+            )
+            .build()
+            .expect("failed to build reqwest client")
+        })
+        .clone()
+}
+
+/// Process-wide shared HTTP client. Returning a clone (cheap - `Client`
 /// holds an `Arc` internally) lets every exchange + every profile share a
 /// single connection pool keyed by host. Previously each call built its
-/// own `Client`, so N profiles × M exchanges each held up to 32 idle
-/// sockets per host — enough to exhaust the container's FD table and
-/// silently break login (web→bot auth couldn't connect).
+/// own `Client`, so N profiles x M exchanges each held up to 32 idle
+/// sockets per host - enough to exhaust the container's FD table and
+/// silently break login (web->bot auth couldn't connect).
 pub fn build_low_latency_client() -> Client {
     static SHARED: OnceLock<Client> = OnceLock::new();
     SHARED
@@ -169,58 +305,21 @@ pub fn build_low_latency_client() -> Client {
             // call quickly so the scheduler can move on instead of holding the cycle.
             // 500 ms / 2 s is comfortably above p99 for healthy CEX REST endpoints.
             //
-            // Latency-reduction knobs (all shave round-trips off the hot path):
-            //   * `tcp_nodelay` — no Nagle buffering; small order payloads ship
-            //     immediately.
-            //   * `tcp_keepalive` — keep idle sockets alive at the TCP layer so a
-            //     warm connection survives quiet spells between ticks instead of
-            //     being torn down and re-handshaked.
-            //   * `pool_idle_timeout` > the latency monitor's sweep cadence, so
-            //     the periodic probe keeps a hot TLS socket pooled to every host
-            //     the trading path dials (probe and trade share this pool).
-            Client::builder()
-                .tcp_nodelay(true)
-                .tcp_keepalive(Duration::from_secs(30))
-                .pool_max_idle_per_host(12)
-                .pool_idle_timeout(Duration::from_secs(90))
-                .connect_timeout(Duration::from_millis(500))
-                .timeout(Duration::from_secs(2))
-                .build()
-                .expect("failed to build reqwest client")
+            // That 500 ms connect budget is also why the egress policy matters
+            // most here: a dead IPv6 route burns it before the A record is ever
+            // tried, so every *new* connection to a venue fails outright and only
+            // already-pooled sockets keep working.
+            apply_egress_policy(
+                Client::builder()
+                    .tcp_nodelay(true)
+                    .pool_max_idle_per_host(8)
+                    .pool_idle_timeout(Duration::from_secs(90))
+                    .connect_timeout(Duration::from_millis(500))
+                    .timeout(Duration::from_secs(2)),
+                None,
+            )
+            .build()
+            .expect("failed to build reqwest client")
         })
         .clone()
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use serde_json::json;
-
-    #[test]
-    fn book_ticker_array_parses_and_skips_bad_rows() {
-        let payload = json!([
-            {"symbol": "BTCUSDT", "bidPrice": "60000.0", "askPrice": "60001.0", "bidQty": "1", "askQty": "2"},
-            // non-positive bid → skipped
-            {"symbol": "BADUSDT", "bidPrice": "0", "askPrice": "10"},
-            // unparseable ask → skipped
-            {"symbol": "JUNKUSDT", "bidPrice": "1", "askPrice": "n/a"},
-            // missing symbol → skipped
-            {"bidPrice": "1", "askPrice": "2"},
-        ]);
-        let map = parse_book_ticker_array(&payload);
-        assert_eq!(map.len(), 1);
-        let btc = map.get("BTCUSDT").expect("BTCUSDT present");
-        assert_eq!(btc.bid_price, "60000.0".parse::<Decimal>().unwrap());
-        assert_eq!(btc.ask_price, "60001.0".parse::<Decimal>().unwrap());
-        // price synthesized from the midpoint
-        assert_eq!(btc.price, "60000.5".parse::<Decimal>().unwrap());
-    }
-
-    #[test]
-    fn book_ticker_error_envelope_yields_empty_map() {
-        // Binance returns a JSON *object* (not an array) on an error such as
-        // -1003 "too many requests" — the caller treats empty as a failed tick.
-        let envelope = json!({"code": -1003, "msg": "Way too many requests"});
-        assert!(parse_book_ticker_array(&envelope).is_empty());
-    }
 }

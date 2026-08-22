@@ -16,13 +16,10 @@ pub struct UserBotManager {
     pg: PgClient,
     redis: RedisStateClient,
     handles: Arc<Mutex<HashMap<Uuid, RunningProfile>>>,
-    // Per-profile serialization lock. Without this, two concurrent
-    // sync_profile/stop_profile calls for the same profile_id could both
-    // pass the stop step (because the handle lock is released between
-    // remove and join), each spawn a fresh task, and the last insert would
-    // overwrite the prior handle — leaking a running profile worker that
-    // would in turn open its own set of exchange sockets and contribute
-    // to FD exhaustion.
+    // Per-profile serialization lock. The handle lock is released between remove and
+    // join, so without this two concurrent sync/stop calls for one profile could
+    // both pass the stop step, each spawn a task, and leak the overwritten one along
+    // with its exchange sockets.
     sync_locks: Arc<Mutex<HashMap<Uuid, Arc<Mutex<()>>>>>,
 }
 
@@ -42,14 +39,10 @@ impl UserBotManager {
     }
 
     pub async fn start_active_profiles(&self) -> Result<()> {
-        // Stagger bulk profile starts so they don't all hit the same
-        // exchange hosts within microseconds of each other. With N profiles
-        // all syncing simultaneously each one fans out per-(venue,symbol)
-        // tasks for filter fetches, balance snapshots, WS connects, and
-        // REST polls — easily ~70 concurrent connects on a small handful
-        // of exchange domains, which trips the 500ms connect_timeout for
-        // many of them and produces the post-restart error burst (venue
-        // filter / snapshot balances / REST poll all timing out at once).
+        // Stagger bulk profile starts so they don't hit the same exchange hosts within
+        // microseconds of each other. N profiles syncing at once fan out per-(venue,
+        // symbol) tasks for filters, balances, WS connects and REST polls, easily ~70
+        // concurrent connects on a few domains, tripping the 500ms connect_timeout.
         const START_STAGGER: std::time::Duration = std::time::Duration::from_millis(500);
         let profiles = self.pg.load_all_active_profiles().await?;
         for (idx, profile) in profiles.into_iter().enumerate() {
@@ -141,13 +134,9 @@ impl UserBotManager {
         let existing = self.handles.lock().await.remove(&profile_id);
         if let Some(existing) = existing {
             let _ = existing.shutdown_tx.send(true);
-            // Bound the graceful-shutdown wait. If the worker ignores or
-            // is slow to react to the shutdown signal, we abort rather
-            // than blocking the sync indefinitely — a leaked-but-aborting
-            // task is strictly better than the caller deadlocking here.
-            // Hold the AbortHandle so we can still kill the task after
-            // tokio::time::timeout consumes (and on timeout, drops, i.e.
-            // detaches) the JoinHandle.
+            // Bound the graceful-shutdown wait: a leaked-but-aborting task beats deadlocking
+            // the caller. Hold the AbortHandle so we can still kill the task after
+            // tokio::time::timeout consumes and drops the JoinHandle.
             let abort_handle = existing.join_handle.abort_handle();
             if tokio::time::timeout(std::time::Duration::from_secs(10), existing.join_handle)
                 .await

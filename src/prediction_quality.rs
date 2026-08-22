@@ -2,7 +2,7 @@
 //!
 //! The detector in [`crate::prediction`] fires on the *touch*: `ask(YES) +
 //! ask(NO) < $1` at the top of each book. That number is honest about one
-//! thing only — the edge on the **first share**. It says nothing about the
+//! thing only - the edge on the **first share**. It says nothing about the
 //! edge on a real-sized position, because the touch price holds for whatever
 //! size rests at the best level and no further. A market can show a juicy 400
 //! bps touch edge on 3 shares and be flat by share 20.
@@ -10,15 +10,15 @@
 //! This module answers the question that decides whether the strategy is worth
 //! any money at all: **walk the book(s) and see how many complete sets you can
 //! actually buy while the marginal set still clears $1, and at what real
-//! average cost.** The `net_edge_bps` it returns — computed from the *average*
-//! fill cost, not the touch — is the number to judge the edge on.
+//! average cost.** The `net_edge_bps` it returns - computed from the *average*
+//! fill cost, not the touch - is the number to judge the edge on.
 //!
 //! It is pure: a total function of the order-book levels, so every fill
 //! scenario is unit-tested rather than discovered in production.
 
 use rust_decimal::Decimal;
 
-/// One dollar — the guaranteed redemption value of a full outcome set.
+/// One dollar - the guaranteed redemption value of a full outcome set.
 const ONE: Decimal = Decimal::ONE;
 
 /// Basis-point scale (10 000).
@@ -33,8 +33,8 @@ pub struct FillQuality {
     /// Complete sets fillable while the marginal set still clears \$1, capped
     /// by the notional budget. Zero when the touch itself isn't profitable.
     pub sets: Decimal,
-    /// Average cost per set across that fill. Always ≥ the touch cost for a
-    /// buy (worse levels drag it up) and ≤ the touch proceeds for a sell.
+    /// Average cost per set across that fill. Always >= the touch cost for a
+    /// buy (worse levels drag it up) and <= the touch proceeds for a sell.
     pub avg_price_per_set: Decimal,
     /// Net edge in bps of \$1, using the *average* price, after the winner
     /// fee. The honest edge for a real-sized position: touch edge is what one
@@ -43,7 +43,7 @@ pub struct FillQuality {
 }
 
 impl FillQuality {
-    /// The empty result — nothing fillable.
+    /// The empty result - nothing fillable.
     fn none() -> Self {
         Self {
             sets: Decimal::ZERO,
@@ -117,7 +117,7 @@ fn walk(
     // A depth walk over bounded venue books is short, but guard against a
     // pathological feed so this can never spin.
     for _ in 0..100_000 {
-        // Any ladder exhausted → no more complete sets possible.
+        // Any ladder exhausted -> no more complete sets possible.
         if level.iter().zip(ladders).any(|(i, l)| *i >= l.len()) {
             break;
         }
@@ -139,7 +139,7 @@ fn walk(
 
         // Clamp to the notional budget. Buying spends `marginal` per set;
         // selling first mints the set for \$1, so the capital at risk is \$1
-        // per set either way — budget in $ / $-per-set.
+        // per set either way - budget in $ / $-per-set.
         let per_set_notional = match direction {
             Direction::Buy => marginal,
             Direction::Sell => ONE,
@@ -210,13 +210,13 @@ mod tests {
 
     #[test]
     fn single_level_each_matches_the_touch() {
-        // YES 0.46×100, NO 0.48×80 → set 0.94, fillable to the thin side (80).
+        // YES 0.46x100, NO 0.48x80 -> set 0.94, fillable to the thin side (80).
         let yes = ladder(&[(0.46, 100.0)]);
         let no = ladder(&[(0.48, 80.0)]);
         let q = buy_fill_quality(&[&yes, &no], dec!(200), dec!(100000));
         assert_eq!(q.sets, dec!(80));
         assert_eq!(q.avg_price_per_set, dec!(0.94));
-        // gross 600 bps − 200 fee = 400 net.
+        // gross 600 bps - 200 fee = 400 net.
         assert_eq!(q.net_edge_bps, dec!(400));
     }
 
@@ -242,7 +242,7 @@ mod tests {
         let yes = ladder(&[(0.40, 2.0), (0.55, 1000.0)]);
         let no = ladder(&[(0.40, 2.0), (0.55, 1000.0)]);
         let q = buy_fill_quality(&[&yes, &no], dec!(0), dec!(100000));
-        // Only 2 sets clear (0.80); the next level is 1.10 → stop. So despite a
+        // Only 2 sets clear (0.80); the next level is 1.10 -> stop. So despite a
         // 2000 bps touch, you can realize the edge on just 2 sets.
         assert_eq!(q.sets, dec!(2));
         assert_eq!(q.avg_price_per_set, dec!(0.80));
@@ -284,7 +284,7 @@ mod tests {
 
     #[test]
     fn fee_can_erase_a_real_depth_edge() {
-        // 0.97 set → 300 bps gross. A 350 bps fee makes the honest net edge
+        // 0.97 set -> 300 bps gross. A 350 bps fee makes the honest net edge
         // negative even though the raw sum is under $1.
         let yes = ladder(&[(0.485, 100.0)]);
         let no = ladder(&[(0.485, 100.0)]);
@@ -307,13 +307,13 @@ mod tests {
 
     #[test]
     fn sell_side_walks_bids_above_a_dollar() {
-        // Bids 0.53 + 0.53 = 1.06 → sell the set for more than $1.
+        // Bids 0.53 + 0.53 = 1.06 -> sell the set for more than $1.
         let yes = ladder(&[(0.53, 50.0)]);
         let no = ladder(&[(0.53, 70.0)]);
         let q = sell_fill_quality(&[&yes, &no], dec!(200), dec!(100000));
         assert_eq!(q.sets, dec!(50));
         assert_eq!(q.avg_price_per_set, dec!(1.06));
-        // gross 600 − 200 = 400 net.
+        // gross 600 - 200 = 400 net.
         assert_eq!(q.net_edge_bps, dec!(400));
     }
 
@@ -322,7 +322,7 @@ mod tests {
         let yes = ladder(&[(0.55, 10.0), (0.48, 100.0)]);
         let no = ladder(&[(0.55, 10.0), (0.48, 100.0)]);
         let q = sell_fill_quality(&[&yes, &no], dec!(0), dec!(100000));
-        // Only the 10 @ 1.10 clears; 0.96 is below par → stop.
+        // Only the 10 @ 1.10 clears; 0.96 is below par -> stop.
         assert_eq!(q.sets, dec!(10));
         assert_eq!(q.avg_price_per_set, dec!(1.10));
     }

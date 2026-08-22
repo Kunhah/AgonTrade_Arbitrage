@@ -1,8 +1,6 @@
 use crate::exchanges::http_client::{build_low_latency_client, fmt_decimal_wire};
 use crate::exchanges::traits::*;
-use crate::exchanges::websocket_manager::{
-    ParsedQuote, WsKeepAlive, connect_with_retry, send_ping, start_combined_json_quotes,
-};
+use crate::exchanges::websocket_manager::*;
 use async_trait::async_trait;
 use futures_util::{SinkExt, StreamExt};
 use reqwest::Client;
@@ -20,7 +18,7 @@ use uuid::Uuid;
 /// Kraken Futures REST adapter. API docs:
 /// https://docs.kraken.com/api/docs/futures-api/
 ///
-/// Untested against the live venue from this checkout — auth, signing, and
+/// Untested against the live venue from this checkout - auth, signing, and
 /// endpoint paths follow the documented scheme but verify against the demo
 /// environment (`demo-futures.kraken.com`) before going to production.
 pub struct KrakenFuturesExchange {
@@ -30,7 +28,7 @@ pub struct KrakenFuturesExchange {
     base_url: String,
     /// Monotonic nonce. Kraken Futures rejects orders with a nonce that
     /// isn't strictly increasing per API key, so we never call
-    /// `SystemTime::now()` twice for the same nonce — instead we maintain
+    /// `SystemTime::now()` twice for the same nonce - instead we maintain
     /// our own monotonic counter seeded from the wall clock.
     nonce: AtomicU64,
 }
@@ -38,7 +36,7 @@ pub struct KrakenFuturesExchange {
 /// Build a `application/x-www-form-urlencoded` body from key/value pairs.
 /// All values we pass here are alphanumeric / `_` / `-` / `.` (order types,
 /// venue symbols, signed decimal strings, UUIDs, etc.) so a percent-encoder
-/// would be overkill — the manual `format!` is correct for our inputs and
+/// would be overkill - the manual `format!` is correct for our inputs and
 /// drops the `serde_urlencoded` dependency.
 fn form_encode<I, K, V>(pairs: I) -> String
 where
@@ -100,7 +98,7 @@ impl KrakenFuturesExchange {
     }
 
     fn next_nonce(&self) -> String {
-        // Strict monotonic increase per API key — never reuse, never go
+        // Strict monotonic increase per API key - never reuse, never go
         // backwards. `fetch_add` on AtomicU64 guarantees ordering across
         // concurrent exchange callers within the same process.
         self.nonce.fetch_add(1, Ordering::SeqCst).to_string()
@@ -110,7 +108,7 @@ impl KrakenFuturesExchange {
     ///   sign = base64( HMAC_SHA512( base64_decode(secret),
     ///                                SHA256(postData + nonce + endpoint_path) ) )
     ///
-    /// `endpoint_path` is the path *after* `/derivatives` — e.g.
+    /// `endpoint_path` is the path *after* `/derivatives` - e.g.
     /// `/api/v3/sendorder`. `postData` is the form-encoded body for POSTs or
     /// the query string for GETs (empty when neither).
     fn sign(&self, endpoint_path: &str, nonce: &str, post_data: &str) -> ExchangeResult<String> {
@@ -261,11 +259,9 @@ impl Exchange for KrakenFuturesExchange {
 
         let mark_price = to_dec("markPrice").unwrap_or_default();
         let index_price = to_dec("indexPrice").unwrap_or(mark_price);
-        // Kraken exposes `relativeFundingRate` (a fraction) on most perps;
-        // when absent, normalize the absolute `fundingRate` by the index.
-        // NOTE: Kraken's funding accrues hourly. This normalization is
-        // best-effort for the data layer — VERIFY against Kraken's funding
-        // docs before sizing a live carry position on this rate.
+        // Kraken exposes relativeFundingRate on most perps; when absent, normalize the
+        // absolute fundingRate by the index. Funding accrues hourly, so verify against
+        // Kraken's docs before sizing a live carry position on this rate.
         let rate = to_dec("relativeFundingRate").unwrap_or_else(|| {
             let absolute = to_dec("fundingRate").unwrap_or_default();
             if index_price > Decimal::ZERO {
@@ -286,7 +282,7 @@ impl Exchange for KrakenFuturesExchange {
     }
 
     async fn place_order(&self, order: OrderRequest) -> ExchangeResult<OrderResponse> {
-        // Kraken Futures folds TIF semantics into `orderType` — there's no
+        // Kraken Futures folds TIF semantics into `orderType` - there's no
         // separate timeInForce field. Mirrors OKX's model.
         let order_type = match order.order_type {
             OrderType::Market => "mkt",
@@ -325,12 +321,9 @@ impl Exchange for KrakenFuturesExchange {
         let response = self.signed_post("/api/v3/sendorder", &body).await?;
         kraken_futures_check_error(&response)?;
 
-        // The `/sendorder` response shape is `sendStatus: { order_id, status, ... }`.
-        // Top-level `kraken_futures_check_error` catches transport-level
-        // rejection; this block guards against per-order rejection (status
-        // can be "rejected", "fullyExecuted", "placed", etc.) and the
-        // missing-order_id case that previously produced phantom "zero-fill"
-        // errors at the next layer up.
+        // The /sendorder response is sendStatus: { order_id, status, ... }. The
+        // top-level check catches transport rejection; this guards per-order rejection
+        // and the missing-order_id case that produced phantom zero-fill errors above.
         let send_status = response
             .get("sendStatus")
             .ok_or("Kraken Futures: missing sendStatus")?;
@@ -427,10 +420,8 @@ impl Exchange for KrakenFuturesExchange {
     async fn get_balances(&self) -> ExchangeResult<Vec<AccountBalance>> {
         let response = self.signed_get("/api/v3/accounts").await?;
         kraken_futures_check_error(&response)?;
-        // Kraken Futures returns a map under `accounts` keyed by currency
-        // (e.g. "cash_xbt": { "balances": {...} }). Walk every flex/cash
-        // account and aggregate the per-asset balance so the arb bot sees
-        // one row per currency it can actually trade with.
+        // Kraken Futures returns a map under accounts keyed by currency. Walk every
+        // flex/cash account and aggregate so the bot sees one row per tradeable currency.
         let accounts = response
             .get("accounts")
             .and_then(Value::as_object)
@@ -516,7 +507,7 @@ impl Exchange for KrakenFuturesExchange {
         _limit: Option<u32>,
     ) -> ExchangeResult<Vec<Kline>> {
         // The historical OHLC endpoint is on a different host
-        // (futures.kraken.com/api/charts/v1) with no auth — not wired up
+        // (futures.kraken.com/api/charts/v1) with no auth - not wired up
         // here because the arb engine doesn't depend on historical bars.
         Err("Kraken Futures klines not implemented".into())
     }
@@ -531,16 +522,62 @@ impl Exchange for KrakenFuturesExchange {
         Err("Kraken Futures kline websocket not implemented".into())
     }
 
+    async fn start_quote_websocket_batch(
+        &self,
+        symbols: &[String],
+        signal_sender: broadcast::Sender<QuoteSignal>,
+    ) -> ExchangeResult<bool> {
+        if symbols.is_empty() {
+            return Ok(false);
+        }
+        // The symbols handed to us already ARE Kraken Futures product ids, and
+        // every ticker frame echoes `product_id`, so one connection subscribed
+        // to all of them routes cleanly. See `start_combined_json_quotes`.
+        fn parse(value: &Value) -> Option<ParsedQuote> {
+            if value.get("feed").and_then(Value::as_str) != Some("ticker") {
+                return None;
+            }
+            // Kraken Futures sends prices/sizes as JSON numbers, not strings.
+            let to_dec = |key: &str| {
+                value
+                    .get(key)
+                    .and_then(Value::as_f64)
+                    .and_then(Decimal::from_f64_retain)
+            };
+            Some(ParsedQuote {
+                symbol: value.get("product_id")?.as_str()?.to_string(),
+                bid_price: to_dec("bid")?,
+                ask_price: to_dec("ask")?,
+                bid_size: to_dec("bid_size").unwrap_or(Decimal::ONE),
+                ask_size: to_dec("ask_size").unwrap_or(Decimal::ONE),
+            })
+        }
+        let subscribe = vec![json!({
+            "event": "subscribe",
+            "feed": "ticker",
+            "product_ids": symbols,
+        })];
+        start_combined_json_quotes(
+            "wss://futures.kraken.com/ws/v1".to_string(),
+            subscribe,
+            WsKeepAlive::Frame {
+                interval: std::time::Duration::from_secs(20),
+            },
+            ExchangeType::KrakenFutures,
+            parse,
+            signal_sender,
+        );
+        Ok(true)
+    }
+
     async fn start_quote_websocket(
         &self,
         symbol: &str,
         signal_sender: broadcast::Sender<QuoteSignal>,
     ) -> ExchangeResult<()> {
-        // Kraken Futures keys everything by product id (e.g. "PI_XBTUSD").
-        // The canonical symbol the arb engine hands us already *is* the
-        // venue product id here — `get_symbols`/`get_market_data` use it
-        // verbatim — so we subscribe with it and echo it back unchanged in
-        // the QuoteSignal so downstream code keys quotes consistently.
+        // Kraken Futures keys everything by product id. The canonical symbol handed to
+        // us already is the venue product id, so subscribe with it and echo it back
+        // unchanged so downstream code keys quotes consistently.
         let ws_url = "wss://futures.kraken.com/ws/v1";
         let product_id = symbol.to_string();
         let symbol = symbol.to_string();
@@ -599,7 +636,7 @@ impl Exchange for KrakenFuturesExchange {
                                                 continue;
                                             }
                                             // Kraken Futures sends these as JSON numbers,
-                                            // not strings — pull as_f64 then convert to
+                                            // not strings - pull as_f64 then convert to
                                             // Decimal the same way get_market_data does.
                                             let to_dec = |key: &str| -> Option<Decimal> {
                                                 json.get(key)
@@ -657,76 +694,6 @@ impl Exchange for KrakenFuturesExchange {
         });
 
         Ok(())
-    }
-
-    /// Collapse the whole symbol universe onto ONE combined socket instead of
-    /// one connection per symbol. Returns `true` (handled) so the orchestrator
-    /// skips the per-symbol path. Kraken Futures keys everything by product id
-    /// (e.g. "PI_XBTUSD"); the symbols handed to us already *are* the venue
-    /// product ids and every ticker frame echoes `product_id`, so we route by
-    /// it directly with no translation table.
-    async fn start_quote_websocket_batch(
-        &self,
-        exchange_symbols: &[String],
-        signal_sender: broadcast::Sender<QuoteSignal>,
-    ) -> ExchangeResult<bool> {
-        if exchange_symbols.is_empty() {
-            return Ok(false);
-        }
-        let ws_url = "wss://futures.kraken.com/ws/v1".to_string();
-        // One subscribe carrying the whole universe.
-        let subscribe = json!({
-            "event": "subscribe",
-            "feed": "ticker",
-            "product_ids": exchange_symbols,
-        })
-        .to_string();
-
-        let parse = std::sync::Arc::new(|text: &str| -> Vec<ParsedQuote> {
-            let json: Value = match serde_json::from_str(text) {
-                Ok(value) => value,
-                Err(_) => return Vec::new(),
-            };
-            // Ignore subscription acks / heartbeats / the info banner and any
-            // feed we didn't ask for (e.g. an unsolicited "ticker_lite").
-            if json.get("feed").and_then(Value::as_str) != Some("ticker") {
-                return Vec::new();
-            }
-            // Snapshot/info frames without a product_id are skipped.
-            let symbol = match json.get("product_id").and_then(Value::as_str) {
-                Some(p) => p.to_string(),
-                None => return Vec::new(),
-            };
-            // Kraken Futures sends these as JSON numbers, not strings.
-            let to_dec = |key: &str| -> Option<Decimal> {
-                json.get(key)
-                    .and_then(Value::as_f64)
-                    .and_then(Decimal::from_f64_retain)
-            };
-            // Require a usable book top; sizes default to ZERO when absent.
-            let (bid_price, ask_price) = match (to_dec("bid"), to_dec("ask")) {
-                (Some(bid), Some(ask)) => (bid, ask),
-                _ => return Vec::new(),
-            };
-            vec![ParsedQuote {
-                symbol,
-                bid_price,
-                ask_price,
-                bid_size: to_dec("bid_size").unwrap_or(Decimal::ZERO),
-                ask_size: to_dec("ask_size").unwrap_or(Decimal::ZERO),
-            }]
-        });
-
-        start_combined_json_quotes(
-            ws_url,
-            vec![subscribe],
-            WsKeepAlive::Frame,
-            std::time::Duration::from_secs(20),
-            parse,
-            signal_sender,
-            ExchangeType::KrakenFutures,
-        );
-        Ok(true)
     }
 
     async fn stop_kline_websocket(&self, _bot_id: Uuid) -> ExchangeResult<()> {

@@ -4,7 +4,7 @@ use crate::exchanges::traits::{
     OrderResponse, OrderSide, OrderStatus, OrderType, Position, QuoteSignal, TimeInForce,
     WebSocketSignal,
 };
-use crate::exchanges::websocket_manager::{connect_with_retry, jittered_backoff};
+use crate::exchanges::websocket_manager::connect_with_retry;
 use async_trait::async_trait;
 use flate2::read::DeflateDecoder;
 use futures_util::{SinkExt, StreamExt};
@@ -56,10 +56,9 @@ fn coinex_decimal(value: &Value, key: &str) -> Decimal {
 }
 
 fn coinex_order_status(text: &str) -> OrderStatus {
-    // Defaulting unknown statuses to `New` keeps the executor's polling loop
-    // running rather than declaring a phantom fill. The previous default of
-    // `Filled` would mask cancelled/rejected orders as fills with zero
-    // executed quantity — exactly the "zero fill" symptom in the executor.
+    // Defaulting unknown statuses to New keeps the polling loop running rather than
+    // declaring a phantom fill. The previous Filled default masked cancelled orders
+    // as fills with zero executed quantity.
     match text {
         "open" | "active" | "new" => OrderStatus::New,
         "part_filled" | "partial_filled" | "partially_filled" => OrderStatus::PartiallyFilled,
@@ -188,12 +187,9 @@ impl Exchange for CoinExExchange {
         &self,
         symbol: &str,
     ) -> ExchangeResult<crate::venue_filters::SymbolFilters> {
-        // CoinEx V2 spot market info (`GET /v2/spot/market?market=<MKT>`)
-        // reports precision as integer DECIMAL-PLACE COUNTS, not step
-        // strings: `base_ccy_precision` (quantity dp) and
-        // `quote_ccy_precision` (price dp). They map straight onto our
-        // scales — no `step_to_scale`. `market=` reuses the same CoinEx
-        // market string the rest of this adapter passes through verbatim.
+        // CoinEx V2 spot market info reports precision as integer decimal-place counts,
+        // not step strings: base_ccy_precision (quantity) and quote_ccy_precision
+        // (price). They map straight onto our scales, no step_to_scale needed.
         let path = format!("/v2/spot/market?market={symbol}");
         let url = format!("{}{}", self.base_url, path);
         let response: Value = self.client.get(url).send().await?.json().await?;
@@ -409,7 +405,7 @@ impl Exchange for CoinExExchange {
 
     /// CoinEx V2 spot kline stream over `wss://socket.coinex.com/v2/spot`.
     /// Push frames are gzip/deflate Binary; `coinex_decode_frame` normalises
-    /// them to JSON before parsing. Heartbeat is `server.ping` every 25 s —
+    /// them to JSON before parsing. Heartbeat is `server.ping` every 25 s -
     /// CoinEx disconnects idle sockets after ~30 s.
     async fn start_kline_websocket(
         &self,
@@ -431,7 +427,7 @@ impl Exchange for CoinExExchange {
                 }
                 match connect_with_retry(&ws_url).await {
                     Ok((ws_stream, _)) => {
-                        println!("✅ Connected to CoinEx WebSocket (kline {})", symbol);
+                        println!("Connected to CoinEx WebSocket (kline {})", symbol);
                         let (mut write, mut read) = ws_stream.split();
 
                         let sub = json!({
@@ -518,7 +514,95 @@ impl Exchange for CoinExExchange {
         Ok(())
     }
 
-    /// CoinEx V2 BBO (best bid/offer) push — one frame per book-top change,
+    /// Combined form of `start_quote_websocket`: one connection subscribed to
+    /// every market's BBO. Each `bbo.update` carries `market`, so frames route
+    /// to the right pair. Replaces the one-socket-per-symbol fan-out. CoinEx
+    /// frames are deflate-compressed binary, so this can't use the shared JSON
+    /// driver - it mirrors the per-symbol loop but subscribes the whole list.
+    async fn start_quote_websocket_batch(
+        &self,
+        symbols: &[String],
+        signal_sender: broadcast::Sender<QuoteSignal>,
+    ) -> ExchangeResult<bool> {
+        if symbols.is_empty() {
+            return Ok(false);
+        }
+        let market_list = symbols.to_vec();
+        let ws_url = "wss://socket.coinex.com/v2/spot".to_string();
+
+        tokio::spawn(async move {
+            loop {
+                if signal_sender.receiver_count() == 0 {
+                    return;
+                }
+                match connect_with_retry(&ws_url).await {
+                    Ok((ws_stream, _)) => {
+                        let (mut write, mut read) = ws_stream.split();
+                        let sub = json!({
+                            "method": "bbo.subscribe",
+                            "params": {"market_list": market_list.clone()},
+                            "id": 1
+                        });
+                        if write
+                            .send(Message::Text(sub.to_string().into()))
+                            .await
+                            .is_err()
+                        {
+                            continue;
+                        }
+
+                        let mut ping_timer = tokio::time::interval(Duration::from_secs(25));
+                        ping_timer.tick().await;
+
+                        loop {
+                            tokio::select! {
+                                _ = ping_timer.tick() => {
+                                    let ping = json!({"method": "server.ping", "params": {}, "id": 0});
+                                    if write.send(Message::Text(ping.to_string().into())).await.is_err() {
+                                        break;
+                                    }
+                                }
+                                msg = read.next() => {
+                                    let Some(Ok(frame)) = msg else { break };
+                                    if matches!(frame, Message::Close(_)) { break; }
+                                    let Some(text) = coinex_decode_frame(&frame) else { continue };
+                                    let Ok(value) = serde_json::from_str::<Value>(&text) else { continue };
+                                    if value.get("method").and_then(Value::as_str) != Some("bbo.update") {
+                                        continue;
+                                    }
+                                    let Some(data) = value.get("data") else { continue };
+                                    // Route by the market in the push, not a captured symbol.
+                                    let Some(symbol) = data.get("market").and_then(Value::as_str).map(str::to_string) else { continue };
+                                    let bid = data.get("best_bid_price").and_then(Value::as_str).and_then(|s| s.parse().ok());
+                                    let ask = data.get("best_ask_price").and_then(Value::as_str).and_then(|s| s.parse().ok());
+                                    let bid_size = data.get("best_bid_size").and_then(Value::as_str).and_then(|s| s.parse().ok()).unwrap_or(Decimal::ONE);
+                                    let ask_size = data.get("best_ask_size").and_then(Value::as_str).and_then(|s| s.parse().ok()).unwrap_or(Decimal::ONE);
+                                    if let (Some(bid_price), Some(ask_price)) = (bid, ask) {
+                                        let signal = QuoteSignal {
+                                            symbol,
+                                            bid_price,
+                                            ask_price,
+                                            bid_size,
+                                            ask_size,
+                                            timestamp: chrono::Utc::now(),
+                                            exchange_type: ExchangeType::CoinEx,
+                                        };
+                                        if signal_sender.send(signal).is_err() {
+                                            return;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    Err(_) => tokio::time::sleep(Duration::from_secs(2)).await,
+                }
+            }
+        });
+        Ok(true)
+    }
+
+    /// CoinEx V2 BBO (best bid/offer) push - one frame per book-top change,
     /// with both prices and sizes. Same socket/heartbeat shape as kline.
     async fn start_quote_websocket(
         &self,
@@ -597,107 +681,6 @@ impl Exchange for CoinExExchange {
         });
 
         Ok(())
-    }
-
-    /// Combined CoinEx V2 BBO stream: ONE WebSocket subscribing the WHOLE
-    /// `market_list` instead of a socket per symbol. CoinEx push frames are
-    /// raw-deflate Binary, so this is a direct implementation (not the shared
-    /// plain-JSON combined driver). Each `bbo.update` carries its own `market`
-    /// field (already venue-native → matches `reverse_symbol_map`), so we route
-    /// per-frame by `market` and emit one `QuoteSignal` per update. Same
-    /// `server.ping` heartbeat (25 s) and self-reconnecting select! loop as the
-    /// single-symbol path, modeled on `start_binance_combined_book_ticker`.
-    async fn start_quote_websocket_batch(
-        &self,
-        exchange_symbols: &[String],
-        signal_sender: broadcast::Sender<QuoteSignal>,
-    ) -> ExchangeResult<bool> {
-        if exchange_symbols.is_empty() {
-            return Ok(false);
-        }
-        let markets: Vec<String> = exchange_symbols.to_vec();
-        let ws_url = "wss://socket.coinex.com/v2/spot".to_string();
-
-        tokio::spawn(async move {
-            let mut retry = 0u32;
-            loop {
-                if signal_sender.receiver_count() == 0 {
-                    return;
-                }
-                match connect_with_retry(&ws_url).await {
-                    Ok((ws_stream, _)) => {
-                        retry = 0;
-                        let (mut write, mut read) = ws_stream.split();
-                        let sub = json!({
-                            "method": "bbo.subscribe",
-                            "params": {"market_list": markets},
-                            "id": 1
-                        });
-                        if write
-                            .send(Message::Text(sub.to_string().into()))
-                            .await
-                            .is_err()
-                        {
-                            tokio::time::sleep(jittered_backoff(retry)).await;
-                            retry = retry.saturating_add(1);
-                            continue;
-                        }
-
-                        let mut ping_timer = tokio::time::interval(Duration::from_secs(25));
-                        ping_timer.tick().await; // skip first immediate tick
-
-                        loop {
-                            tokio::select! {
-                                _ = ping_timer.tick() => {
-                                    let ping = json!({"method": "server.ping", "params": {}, "id": 0});
-                                    if write.send(Message::Text(ping.to_string().into())).await.is_err() {
-                                        break;
-                                    }
-                                }
-                                msg = read.next() => {
-                                    let Some(Ok(frame)) = msg else { break };
-                                    if matches!(frame, Message::Close(_)) { break; }
-                                    let Some(text) = coinex_decode_frame(&frame) else { continue };
-                                    let Ok(value) = serde_json::from_str::<Value>(&text) else { continue };
-                                    if value.get("method").and_then(Value::as_str) != Some("bbo.update") {
-                                        continue;
-                                    }
-                                    let Some(data) = value.get("data") else { continue };
-                                    // Combined stream multiplexes every market on one
-                                    // socket, so route by the per-frame `market` field
-                                    // (venue-native → matches reverse_symbol_map).
-                                    let Some(market) = data.get("market").and_then(Value::as_str) else { continue };
-                                    let bid = data.get("best_bid_price").and_then(Value::as_str).and_then(|s| s.parse().ok());
-                                    let ask = data.get("best_ask_price").and_then(Value::as_str).and_then(|s| s.parse().ok());
-                                    let bid_size = data.get("best_bid_size").and_then(Value::as_str).and_then(|s| s.parse().ok()).unwrap_or(Decimal::ONE);
-                                    let ask_size = data.get("best_ask_size").and_then(Value::as_str).and_then(|s| s.parse().ok()).unwrap_or(Decimal::ONE);
-                                    if let (Some(bid_price), Some(ask_price)) = (bid, ask) {
-                                        let signal = QuoteSignal {
-                                            symbol: market.to_string(),
-                                            bid_price,
-                                            ask_price,
-                                            bid_size,
-                                            ask_size,
-                                            timestamp: chrono::Utc::now(),
-                                            exchange_type: ExchangeType::CoinEx,
-                                        };
-                                        if signal_sender.send(signal).is_err() {
-                                            return;
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
-                    Err(_) => {
-                        tokio::time::sleep(jittered_backoff(retry)).await;
-                        retry = retry.saturating_add(1);
-                    }
-                }
-            }
-        });
-
-        Ok(true)
     }
 
     async fn stop_kline_websocket(&self, _bot_id: Uuid) -> ExchangeResult<()> {

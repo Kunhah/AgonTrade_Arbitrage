@@ -1,9 +1,9 @@
 //! Historical market-data importer.
 //!
 //! Converts an external L2 order-book export into the JSONL [`RecordedBook`]
-//! format the [`crate::backtest`] replayer consumes — so you can backtest on
+//! format the [`crate::backtest`] replayer consumes - so you can backtest on
 //! months of third-party history (Tardis, Kaiko, CoinAPI, an exchange archive,
-//! a SQL dump, …) instead of only data you recorded yourself going forward.
+//! a SQL dump, ...) instead of only data you recorded yourself going forward.
 //!
 //! Rather than chase every vendor's bespoke schema, the importer reads one
 //! universal **long/tidy CSV** that anything can be massaged into with a few
@@ -25,7 +25,7 @@
 //!   emits one [`RecordedBook`] each, sorting bids best-first (desc) and asks
 //!   best-first (asc) so the fill simulator can walk them.
 //! - A leading header row is auto-detected (skipped if the first field isn't a
-//!   number) — column *order* is fixed, names are ignored.
+//!   number) - column *order* is fixed, names are ignored.
 //!
 //! Both sides stream, so multi-GB inputs convert in bounded memory. `.gz`
 //! input and `.gz` output are handled transparently by extension.
@@ -173,7 +173,7 @@ fn convert<R: BufRead, W: Write>(reader: R, sink: &mut W) -> Result<(u64, u64, u
     }
 
     if snapshots == 0 {
-        warn!("import produced no snapshots — check the input format");
+        warn!("import produced no snapshots - check the input format");
     }
     Ok((snapshots, levels, bad_lines))
 }
@@ -181,7 +181,7 @@ fn convert<R: BufRead, W: Write>(reader: R, sink: &mut W) -> Result<(u64, u64, u
 /// Sort the book best-first (bids desc, asks asc) and write it as one JSON line.
 fn write_book<W: Write>(sink: &mut W, book: &RecordedBook) -> Result<()> {
     let mut book = book.clone();
-    // Best-first: highest bid first, lowest ask first — the order the fill
+    // Best-first: highest bid first, lowest ask first - the order the fill
     // simulator assumes when walking depth.
     book.bids.sort_by(|a, b| b.0.cmp(&a.0));
     book.asks.sort_by(|a, b| a.0.cmp(&b.0));

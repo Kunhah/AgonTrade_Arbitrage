@@ -35,7 +35,7 @@ impl GmxV2Exchange {
 
     /// 30-decimal USD scaling used throughout GMX V2 contract calls.
     fn usd_scale() -> Decimal {
-        // 1e30 — too large for Decimal::new directly; build via successive
+        // 1e30 - too large for Decimal::new directly; build via successive
         // multiplication, then normalize the final product.
         let mut value = Decimal::ONE;
         for _ in 0..30 {
@@ -54,7 +54,7 @@ impl Exchange for GmxV2Exchange {
     async fn get_symbols(&self) -> ExchangeResult<Vec<String>> {
         // GMX V2 markets are addressed by GM token address rather than ticker.
         // The frontend resolves user-friendly tickers via the GMX SDK's market
-        // index — surface a representative list here for routing.
+        // index - surface a representative list here for routing.
         Ok(vec![
             "BTC-USD".to_string(),
             "ETH-USD".to_string(),
@@ -73,7 +73,7 @@ impl Exchange for GmxV2Exchange {
 
     async fn place_order(&self, _order: OrderRequest) -> ExchangeResult<OrderResponse> {
         Err(
-            "GMX V2 orders are signed on the user's wallet — call prepare_evm_order \
+            "GMX V2 orders are signed on the user's wallet - call prepare_evm_order \
              and submit the returned tx through the frontend wallet"
                 .into(),
         )
@@ -88,7 +88,7 @@ impl Exchange for GmxV2Exchange {
     }
 
     async fn get_balances(&self) -> ExchangeResult<Vec<AccountBalance>> {
-        Err("GMX V2 balances live in the user's on-chain wallet — read on the frontend".into())
+        Err("GMX V2 balances live in the user's on-chain wallet - read on the frontend".into())
     }
 
     async fn get_positions(&self) -> ExchangeResult<Vec<Position>> {
@@ -96,7 +96,7 @@ impl Exchange for GmxV2Exchange {
     }
 
     async fn set_leverage(&self, _symbol: &str, _leverage: u32) -> ExchangeResult<()> {
-        // GMX V2 has no per-symbol leverage register — the position's effective
+        // GMX V2 has no per-symbol leverage register - the position's effective
         // leverage = sizeDeltaUsd / collateralUsd at order-creation time.
         Ok(())
     }
@@ -135,7 +135,7 @@ impl Exchange for GmxV2Exchange {
             .ok_or_else(|| format!("Unsupported GMX V2 chain_id: {}", self.chain_id))?;
 
         // GMX V2 distinguishes Increase / Decrease; the bot only emits
-        // `Increase` orders here — closes/decreases are issued by the frontend
+        // `Increase` orders here - closes/decreases are issued by the frontend
         // SDK directly. Map the local OrderType taxonomy onto GMX's.
         let gmx_order_type = match order.order_type {
             OrderType::Market => "MarketIncrease",

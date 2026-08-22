@@ -2,12 +2,12 @@
 //!
 //! Reads a JSONL recording produced by [`crate::record`] and replays it
 //! through the **real** opportunity detector ([`crate::strategy::StrategyEngine`])
-//! and the **real** fill simulator ([`crate::fill_sim`]) — the same two cores
+//! and the **real** fill simulator ([`crate::fill_sim`]) - the same two cores
 //! the live bot and shadow mode use. For every market tick it reconstructs the
 //! order books, asks the strategy whether an edge exists, and if so simulates
 //! the taker buy+sell legs against the recorded depth, accumulating realistic
 //! P&L. Because it consumes recorded data with recorded timestamps, the run is
-//! fully reproducible: same recording in → same report out.
+//! fully reproducible: same recording in -> same report out.
 //!
 //! Run with `ARB_RUN_MODE=backtest` and `ARB_BACKTEST_IN=<recording.jsonl>`.
 //! A recording whose path ends in `.gz` is decompressed transparently. Set
@@ -17,8 +17,8 @@
 //! The recording is **streamed** line-by-line rather than loaded whole, so
 //! memory stays bounded regardless of file size (months-long, multi-GB
 //! recordings replay in constant memory). Recorder output is only *nearly*
-//! sorted by capture time — independent per-venue pollers interleave with a
-//! little jitter — so a bounded reorder buffer restores strict time order
+//! sorted by capture time - independent per-venue pollers interleave with a
+//! little jitter - so a bounded reorder buffer restores strict time order
 //! before replay: an event is released only once a later event more than
 //! `ARB_BACKTEST_REORDER_MS` (default 5000) ahead of it has been seen. Inputs
 //! disordered by more than that window (e.g. naively concatenated recordings)
@@ -42,7 +42,7 @@
 //!   detected at recorded time `t` is filled against the book as it has drifted
 //!   to `t + latency`, where `latency` is the slower of the two legs' per-venue
 //!   `shadow_latency_ms` (default [`DEFAULT_SHADOW_LATENCY_MS`]). Replay can do
-//!   this *exactly* — unlike live shadow it has the future books on hand — so an
+//!   this *exactly* - unlike live shadow it has the future books on hand - so an
 //!   edge that evaporates before the order lands shows up as a worse fill or a
 //!   miss. Note this only bites when the book actually re-ticks within the
 //!   latency window; with a coarse recording cadence (e.g. 250 ms polls) a
@@ -82,7 +82,7 @@ use tracing::info;
 const COOLDOWN_MS: i64 = 500;
 
 /// Default reorder-buffer window (ms). The recorder's per-venue pollers write
-/// in roughly — not strictly — capture order; this window is how far we let a
+/// in roughly - not strictly - capture order; this window is how far we let a
 /// later event run ahead before releasing an earlier buffered one, which
 /// corrects any out-of-orderness up to this many ms. Overridable via
 /// `ARB_BACKTEST_REORDER_MS`.
@@ -111,7 +111,7 @@ struct Stats {
     losses: u64,
     /// Net P&L in quote currency (after fees), summed across simulated trades.
     net_pnl_quote: Decimal,
-    /// Σ gross realized edge (bps) across filled trades, for averaging.
+    /// sum of gross realized edge (bps) across filled trades, for averaging.
     gross_edge_bps_sum: Decimal,
     filled: u64,
 }
@@ -120,8 +120,8 @@ struct Stats {
 /// and/or `ARB_BACKTEST_SEED_QUOTE` are set; otherwise trading is uncapped (the
 /// historical default, so existing runs are unchanged). Models the real
 /// cross-venue constraint: you can only buy with quote held on the buy venue
-/// and only sell base held on the sell venue. Inventory drifts every trade —
-/// the buy venue gains base and loses quote, the sell venue the reverse — until
+/// and only sell base held on the sell venue. Inventory drifts every trade -
+/// the buy venue gains base and loses quote, the sell venue the reverse - until
 /// a side runs dry, which is exactly the capacity limit that forces rebalancing
 /// in live trading.
 struct Inventory {
@@ -492,14 +492,16 @@ impl Replay {
             })
             .collect();
 
-        // Build the live detector so replay detection — taker *and*
-        // maker-then-hedge — matches production. Zero the wall-clock cooldown;
+        // Build the live detector so replay detection - taker *and*
+        // maker-then-hedge - matches production. Zero the wall-clock cooldown;
         // `process` enforces a recorded-time cooldown instead (see module docs).
         let mut detector = Aggregator::new(config.symbols.clone())
             .with_maker_config(config.execution.execution_style, maker_fees_bps.clone())
-            .with_delayed_exit_config(config.execution.delayed_exit.clone())
             .with_maker_improve_ticks(config.execution.maker_improve_ticks)
-            .with_edge_sizing_max_multiplier(config.execution.edge_sizing_max_multiplier);
+            .with_delayed_exit_config(config.execution.delayed_exit.clone())
+            .with_allocation(crate::config::AllocationConfig::from_execution(
+                &config.execution,
+            ));
         detector.set_cooldown(Duration::ZERO);
 
         Self {
@@ -576,8 +578,6 @@ impl Replay {
         }
         self.stats.maker_misses += self.resting.len() as u64;
         self.resting.clear();
-        // Mark the recording boundary as a max-age backstop so open delayed
-        // positions are valued and closed against the final recorded books.
         self.resolve_delayed_positions(i64::MAX, None);
     }
 
@@ -587,7 +587,7 @@ impl Replay {
     fn process(&mut self, event: &RecordedBook) {
         // Fill anything whose in-flight time elapsed strictly before this tick,
         // against the books as of prior events (i.e. before this event's update
-        // lands) — that's the drifted book the late order actually meets.
+        // lands) - that's the drifted book the late order actually meets.
         self.drain_due_fills(event.ts_ms);
 
         let exchange = ExchangeId::new(&event.exchange);
@@ -629,7 +629,7 @@ impl Replay {
             bid_size,
             ask_size,
             // Feed as "fresh now" so the strategy's wall-clock freshness gate
-            // always passes — we enforce real staleness on recorded time below.
+            // always passes - we enforce real staleness on recorded time below.
             observed_at: Instant::now(),
         };
 
@@ -700,7 +700,7 @@ impl Replay {
                     opp,
                 });
             }
-            // Taker pair: model the order's flight — fill once it would have
+            // Taker pair: model the order's flight - fill once it would have
             // reached the slower venue, against the by-then-drifted book. Zero
             // latency fills now (identical to the no-latency model).
             ExecutionPlan::Taker => {
@@ -742,8 +742,8 @@ impl Replay {
         if let Some(inv) = self.inventory.as_mut() {
             if let Some((_, quote)) = split_symbol(&opp.symbol) {
                 let fee = opp.buy_fee_bps / dec!(10_000);
-                let affordable = inv.balance(&opp.buy_exchange, &quote, false)
-                    / (limit * (Decimal::ONE + fee));
+                let affordable =
+                    inv.balance(&opp.buy_exchange, &quote, false) / (limit * (Decimal::ONE + fee));
                 requested = requested.min(affordable);
             }
         }
@@ -776,11 +776,7 @@ impl Replay {
         });
     }
 
-    fn resolve_delayed_positions(
-        &mut self,
-        now_ms: i64,
-        updated: Option<(&ExchangeId, &Symbol)>,
-    ) {
+    fn resolve_delayed_positions(&mut self, now_ms: i64, updated: Option<(&ExchangeId, &Symbol)>) {
         if self.delayed_positions.is_empty() {
             return;
         }
@@ -808,12 +804,11 @@ impl Replay {
             let target = position.buy_price
                 * (Decimal::ONE + buy_fee + self.delayed_safety_bps / dec!(10_000))
                 / (Decimal::ONE - sell_fee);
-            let stop = position.buy_price
-                * (Decimal::ONE - self.delayed_stop_loss_bps / dec!(10_000));
+            let stop =
+                position.buy_price * (Decimal::ONE - self.delayed_stop_loss_bps / dec!(10_000));
             let forced = now_ms == i64::MAX
                 || (self.delayed_max_hold_ms > 0
-                    && now_ms.saturating_sub(position.opened_at_ms)
-                        >= self.delayed_max_hold_ms)
+                    && now_ms.saturating_sub(position.opened_at_ms) >= self.delayed_max_hold_ms)
                 || (self.delayed_stop_loss_bps > Decimal::ZERO && best_bid <= stop);
             if !forced && best_bid < target {
                 self.delayed_positions.push(position);
@@ -904,7 +899,7 @@ impl Replay {
             Side::Sell => (&opp.buy_exchange, Side::Buy),
         };
         let Some(hedge_book) = self.books.get(&(hedge_venue.clone(), opp.symbol.clone())) else {
-            // No book to hedge against — treat as a miss rather than a fill.
+            // No book to hedge against - treat as a miss rather than a fill.
             self.stats.maker_misses += 1;
             return;
         };
@@ -937,7 +932,7 @@ impl Replay {
         let hedge_fill = simulate_taker_fill(hedge_book, hedge_side, qty, Decimal::ZERO);
         let matched = qty.min(hedge_fill.filled_quantity);
         if matched <= Decimal::ZERO {
-            // Maker filled but the hedge couldn't — a real risk, counted as a
+            // Maker filled but the hedge couldn't - a real risk, counted as a
             // sell/buy miss so it shows up rather than silently vanishing.
             self.stats.sell_misses += 1;
             return;
@@ -963,14 +958,6 @@ impl Replay {
             ),
         };
 
-        // The resting maker leg filled `qty`; the taker hedge only filled
-        // `matched`. Map each to the buy/sell leg so the unhedged remainder is
-        // carried as inventory rather than dropped (the leak the old single
-        // `matched` argument caused on a partial hedge).
-        let (buy_qty, sell_qty) = match order.maker_leg {
-            Side::Buy => (qty, matched),
-            Side::Sell => (matched, qty),
-        };
         self.stats.maker_fills += 1;
         record_fill(
             &mut self.stats,
@@ -982,8 +969,7 @@ impl Replay {
             sell_venue,
             sell_avg,
             sell_fee,
-            buy_qty,
-            sell_qty,
+            matched,
             FillClass::Maker,
         );
     }
@@ -1119,22 +1105,14 @@ fn simulate_trade(
         &opp.sell_exchange,
         sell_fill.avg_price,
         opp.sell_fee_bps,
-        // The buy leg acquired `bought`; the sell leg only moved
-        // `sell_fill.filled_quantity`. Settling each on its real size leaves
-        // the unsold `bought − sell` base as carried inventory on the buy venue.
-        bought,
-        sell_fill.filled_quantity,
+        matched,
         class,
     );
 }
 
-/// Settle a two-leg fill: optional inventory bookkeeping plus P&L and stat
-/// counters. `buy_qty` / `sell_qty` are the base quantities each leg actually
-/// filled — they can differ (a partial hedge or under-filled sell). Inventory
-/// is settled on each leg's real quantity so the unmatched remainder is carried
-/// as real inventory (at its cost basis) instead of silently vanishing;
-/// realized P&L is booked only on the matched round-trip. `*_avg` are the
-/// per-leg average prices and `*_fee_bps` the per-leg fees.
+/// Settle a completed two-leg fill: optional inventory bookkeeping plus P&L and
+/// stat counters. `matched` is the base quantity that traded on both legs;
+/// `*_avg` are the per-leg average prices and `*_fee_bps` the per-leg fees.
 #[allow(clippy::too_many_arguments)]
 fn record_fill(
     stats: &mut Stats,
@@ -1146,37 +1124,28 @@ fn record_fill(
     sell_venue: &ExchangeId,
     sell_avg: Decimal,
     sell_fee_bps: Decimal,
-    buy_qty: Decimal,
-    sell_qty: Decimal,
+    matched: Decimal,
     class: FillClass,
 ) {
     let buy_fee = buy_fee_bps / dec!(10000);
     let sell_fee = sell_fee_bps / dec!(10000);
-    // Full cash flow on each leg — the buy paid for everything it bought, the
-    // sell received proceeds for everything it sold, even when the two sizes
-    // differ.
-    let buy_cost = buy_qty * buy_avg * (Decimal::ONE + buy_fee);
-    let sell_proceeds = sell_qty * sell_avg * (Decimal::ONE - sell_fee);
-    // Realized P&L is the matched round-trip only; the unmatched base remains
-    // on its venue as inventory carried at cost (recovered when a later trade
-    // consumes it), not booked as an immediate gain/loss.
-    let matched = buy_qty.min(sell_qty);
-    let pnl = matched * (sell_avg * (Decimal::ONE - sell_fee) - buy_avg * (Decimal::ONE + buy_fee));
+    let cost = matched * buy_avg * (Decimal::ONE + buy_fee);
+    let proceeds = matched * sell_avg * (Decimal::ONE - sell_fee);
+    let pnl = proceeds - cost;
     let gross_edge_bps = if buy_avg > Decimal::ZERO {
         (sell_avg - buy_avg) / buy_avg * dec!(10000)
     } else {
         Decimal::ZERO
     };
 
-    // Move inventory on each leg's real quantity: buy venue spends quote and
-    // gains base; sell venue the reverse. When the quantities differ, the
-    // difference correctly persists as base inventory on the over-filled side.
+    // Move inventory: buy venue spends quote and gains base; sell venue the
+    // reverse. Over many trades this is what drains a side and forces a rebalance.
     if let Some(inv) = inventory {
         if let Some((base, quote)) = split_symbol(symbol) {
-            inv.adjust(buy_venue, &quote, false, -buy_cost);
-            inv.adjust(buy_venue, &base, true, buy_qty);
-            inv.adjust(sell_venue, &base, true, -sell_qty);
-            inv.adjust(sell_venue, &quote, false, sell_proceeds);
+            inv.adjust(buy_venue, &quote, false, -cost);
+            inv.adjust(buy_venue, &base, true, matched);
+            inv.adjust(sell_venue, &base, true, -matched);
+            inv.adjust(sell_venue, &quote, false, proceeds);
         }
     }
 
@@ -1404,10 +1373,13 @@ mod tests {
             stablecoin_wall_multiple: dec!(3),
             stablecoin_min_wall_notional: dec!(10000),
             stablecoin_grid_order_ttl_secs: 300,
+            stablecoin_range_window_secs: 21_600,
+            stablecoin_require_observed_range: true,
             min_entry_discount_bps: dec!(30),
             max_entry_discount_bps: dec!(100),
             persistence_ticks: 3,
             max_local_spread_bps: dec!(20),
+            stablecoin_max_local_spread_bps: dec!(20),
         };
         config.execution.breakeven_safety_bps = dec!(3);
         config.execution.max_hold_secs = 3600;
@@ -1417,8 +1389,15 @@ mod tests {
         config.mock_exchanges[0].taker_fee_bps = dec!(25);
         config.mock_exchanges[1].id = ExchangeId::new("fair-b");
         config.mock_exchanges[1].taker_fee_bps = dec!(25);
-        config.mock_exchanges[2].id = ExchangeId::new("cheap");
-        config.mock_exchanges[2].taker_fee_bps = dec!(1);
+        if config.mock_exchanges.len() < 3 {
+            let mut cheap = config.mock_exchanges[1].clone();
+            cheap.id = ExchangeId::new("cheap");
+            cheap.taker_fee_bps = dec!(1);
+            config.mock_exchanges.push(cheap);
+        } else {
+            config.mock_exchanges[2].id = ExchangeId::new("cheap");
+            config.mock_exchanges[2].taker_fee_bps = dec!(1);
+        }
 
         let mut replay = Replay::new(&config);
         replay.process(&book("fair-a", "BTC/USDT", 0, (9999, 10), (10001, 10)));
@@ -1504,7 +1483,7 @@ mod tests {
     }
 
     /// Latency modeling: an edge that's real at detection but gone by the time
-    /// the order lands fills against the drifted book — here a profitable spread
+    /// the order lands fills against the drifted book - here a profitable spread
     /// becomes a hedged loss. The sibling test
     /// `detects_and_fills_a_profitable_spread` is the zero-delay baseline where
     /// the same initial edge is a win.
@@ -1518,7 +1497,7 @@ mod tests {
         config.mock_exchanges.truncate(2);
 
         let mut replay = Replay::new(&config);
-        // Mocks aren't in the latency map, so they use the (non-zero) default —
+        // Mocks aren't in the latency map, so they use the (non-zero) default -
         // meaning fills defer rather than settling at detection time.
         assert!(replay.latency_for(&ExchangeId::new("a")) > 0);
 
@@ -1565,6 +1544,7 @@ mod tests {
             quantity: Decimal::from(qty),
             gross_spread_bps: Decimal::ZERO,
             net_edge_bps: Decimal::ZERO,
+            gas_cost_bps: Decimal::ZERO,
             slippage_tolerance_bps: Decimal::ZERO,
             buy_fee_bps: Decimal::ZERO,
             sell_fee_bps: Decimal::ZERO,
@@ -1596,7 +1576,7 @@ mod tests {
     }
 
     /// Inventory caps the trade to what the venues can fund: only quote for 5
-    /// units on the buy venue → 5 fill (not the requested 10), and balances move.
+    /// units on the buy venue -> 5 fill (not the requested 10), and balances move.
     #[test]
     fn inventory_caps_trade_size_to_available_funds() {
         let opp = mk_opp("a", "b", 100, 110, 10);
@@ -1646,13 +1626,13 @@ mod tests {
     }
 
     /// A resting maker buy fills once the venue's ask trades through its limit,
-    /// then hedges as a taker sell — a profitable maker round trip.
+    /// then hedges as a taker sell - a profitable maker round trip.
     #[test]
     fn maker_fills_on_trade_through_then_hedges() {
         let config = min_config();
         let mut replay = Replay::new(&config);
         let sym = Symbol::new("BTC/USDT");
-        // a's ask is at 100 (== our resting bid) → trade-through; b bids 110.
+        // a's ask is at 100 (== our resting bid) -> trade-through; b bids 110.
         replay.books.insert(
             (ExchangeId::new("a"), sym.clone()),
             snap("a", (99, 100), (100, 100)),
@@ -1683,7 +1663,7 @@ mod tests {
         let config = min_config();
         let mut replay = Replay::new(&config);
         let sym = Symbol::new("BTC/USDT");
-        // a's ask stays at 200, well above the 100 resting bid → never fills.
+        // a's ask stays at 200, well above the 100 resting bid -> never fills.
         replay.books.insert(
             (ExchangeId::new("a"), sym.clone()),
             snap("a", (99, 100), (200, 100)),
@@ -1700,11 +1680,11 @@ mod tests {
             opp: mk_opp("a", "b", 100, 110, 1),
         });
 
-        replay.resolve_resting(10); // before TTL, no trade-through → still resting
+        replay.resolve_resting(10); // before TTL, no trade-through -> still resting
         assert_eq!(replay.resting.len(), 1);
         assert_eq!(replay.stats.maker_misses, 0);
 
-        replay.resolve_resting(100); // past TTL → expires
+        replay.resolve_resting(100); // past TTL -> expires
         assert!(replay.resting.is_empty());
         assert_eq!(replay.stats.maker_misses, 1);
         assert_eq!(replay.stats.filled, 0);

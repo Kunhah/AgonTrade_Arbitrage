@@ -2,19 +2,19 @@
 //!
 //! These realize a binary prediction-arb *immediately* instead of waiting for
 //! resolution:
-//!   * **merge** — after buying a full YES+NO set on the CLOB, `mergePositions`
+//!   * **merge** - after buying a full YES+NO set on the CLOB, `mergePositions`
 //!     burns the set and returns exactly \$1 of collateral per set. Locks the
-//!     `\$1 − cost` edge on the spot.
-//!   * **split** — `splitPosition` mints a full set from \$1 collateral; used by
+//!     `\$1 - cost` edge on the spot.
+//!   * **split** - `splitPosition` mints a full set from \$1 collateral; used by
 //!     the overpriced (bid-sum > \$1) path so both legs can then be sold.
 //!
-//! Pure ABI-encoding — no signing or I/O. The connector wraps the returned
+//! Pure ABI-encoding - no signing or I/O. The connector wraps the returned
 //! calldata in a signed Polygon tx via the existing on-chain signer.
 //!
-//! ⚠️ Addresses default to the well-known Polygon deployments but are
-//! overridable by env; VERIFY them (and the collateral token — legacy USDC.e
+//! Addresses default to the well-known Polygon deployments but are
+//! overridable by env; VERIFY them (and the collateral token - legacy USDC.e
 //! vs. the V2 collateral) before any live use. Neg-risk markets settle through
-//! the NegRiskAdapter, NOT this contract — see [`NEG_RISK_ADAPTER`].
+//! the NegRiskAdapter, NOT this contract - see [`NEG_RISK_ADAPTER`].
 
 use crate::exchanges::onchain::selector;
 use crate::exchanges::traits::ExchangeResult;
@@ -23,17 +23,18 @@ use crate::exchanges::traits::ExchangeResult;
 pub const CONDITIONAL_TOKENS: &str = "0x4D97DCd97eC945f40cF65F87097ACe5EA0476045";
 /// Legacy USDC.e collateral on Polygon. VERIFY vs. the V2 collateral token.
 pub const USDC_COLLATERAL: &str = "0x2791Bca1f2de4661ED88A30C99A7a9449Aa84174";
-/// NegRiskAdapter — neg-risk markets convert/merge through this, not the CTF
+/// NegRiskAdapter - neg-risk markets convert/merge through this, not the CTF
 /// directly. Not yet wired for on-chain merge; neg-risk baskets execute on the
 /// CLOB legs only. VERIFY address before wiring.
 pub const NEG_RISK_ADAPTER: &str = "0xd91E80cF2E7be2e162c6513ceD06f1dD0dA35296";
-/// CTF Exchange — the CLOB settlement contract. Must hold an ERC-20 allowance
+
+/// CTF Exchange - the CLOB settlement contract. Must hold an ERC-20 allowance
 /// (collateral) and ERC-1155 operator approval (outcome tokens) or every order
 /// silently fails to settle.
 pub const CTF_EXCHANGE: &str = "0x4bFb41d5B3570DeFd03C39a9A4D8dE6Bd8B8982E";
-/// Neg-risk CTF Exchange — same role for neg-risk markets.
+/// Neg-risk CTF Exchange - same role for neg-risk markets.
 pub const NEG_RISK_CTF_EXCHANGE: &str = "0xC5d563A36AE78145C45a50134d48A1215220f80a";
-/// Native (circle-issued) USDC on Polygon — distinct from the USDC.e
+/// Native (circle-issued) USDC on Polygon - distinct from the USDC.e
 /// collateral Polymarket settles in. Held for balance display / swaps only.
 pub const NATIVE_USDC: &str = "0x3c499c542cEF5E3811e1192ce70d8cC03d5c3359";
 
@@ -48,7 +49,7 @@ pub const ERC20_SPENDERS: [&str; 4] = [
 /// Every contract that needs ERC-1155 operator approval over outcome tokens.
 pub const ERC1155_OPERATORS: [&str; 3] = [CTF_EXCHANGE, NEG_RISK_CTF_EXCHANGE, NEG_RISK_ADAPTER];
 
-/// `type(uint256).max` — the standard "infinite" ERC-20 approval amount.
+/// `type(uint256).max` - the standard "infinite" ERC-20 approval amount.
 pub const MAX_UINT256: [u8; 32] = [0xff; 32];
 
 /// ERC-20 `approve(address,uint256)`.
@@ -80,7 +81,7 @@ pub fn split_position_calldata(
     )
 }
 
-/// `mergePositions(...)` — same ABI shape as split; burns a full set back to
+/// `mergePositions(...)` - same ABI shape as split; burns a full set back to
 /// collateral.
 pub fn merge_positions_calldata(
     collateral: &str,
@@ -113,7 +114,7 @@ pub fn erc20_approve_max_calldata(spender: &str) -> ExchangeResult<Vec<u8>> {
     Ok(data)
 }
 
-/// ERC-1155 `setApprovalForAll(address,bool)` — grants an operator the right to
+/// ERC-1155 `setApprovalForAll(address,bool)` - grants an operator the right to
 /// move *all* of our outcome tokens. Required by both exchanges and the
 /// NegRiskAdapter before any sell or merge can settle.
 pub fn erc1155_set_approval_calldata(operator: &str, approved: bool) -> ExchangeResult<Vec<u8>> {
@@ -125,7 +126,7 @@ pub fn erc1155_set_approval_calldata(operator: &str, approved: bool) -> Exchange
 }
 
 /// `redeemPositions(address collateralToken, bytes32 parentCollectionId,
-/// bytes32 conditionId, uint256[] indexSets)` — claims \$1 per winning share
+/// bytes32 conditionId, uint256[] indexSets)` - claims \$1 per winning share
 /// after a market resolves. Note the ABI differs from split/merge: there is no
 /// trailing `amount` (the contract redeems the caller's full balance).
 pub fn redeem_positions_calldata(
@@ -151,7 +152,7 @@ pub fn redeem_positions_calldata(
     Ok(data)
 }
 
-/// NegRiskAdapter `redeemPositions(bytes32 conditionId, uint256[] amounts)` —
+/// NegRiskAdapter `redeemPositions(bytes32 conditionId, uint256[] amounts)` -
 /// neg-risk markets redeem through the adapter with explicit per-outcome
 /// amounts rather than index sets.
 pub fn neg_risk_redeem_calldata(condition_id: &str, amounts: &[u128]) -> ExchangeResult<Vec<u8>> {
@@ -166,7 +167,7 @@ pub fn neg_risk_redeem_calldata(condition_id: &str, amounts: &[u128]) -> Exchang
     Ok(data)
 }
 
-/// ERC-20 `balanceOf(address)` — read-only calldata for `eth_call`.
+/// ERC-20 `balanceOf(address)` - read-only calldata for `eth_call`.
 pub fn erc20_balance_of_calldata(owner: &str) -> ExchangeResult<Vec<u8>> {
     let mut data = Vec::with_capacity(4 + 32);
     data.extend_from_slice(&selector("balanceOf(address)"));
@@ -174,7 +175,7 @@ pub fn erc20_balance_of_calldata(owner: &str) -> ExchangeResult<Vec<u8>> {
     Ok(data)
 }
 
-/// ERC-20 `allowance(address,address)` — read-only calldata for `eth_call`.
+/// ERC-20 `allowance(address,address)` - read-only calldata for `eth_call`.
 pub fn erc20_allowance_calldata(owner: &str, spender: &str) -> ExchangeResult<Vec<u8>> {
     let mut data = Vec::with_capacity(4 + 64);
     data.extend_from_slice(&selector("allowance(address,address)"));
@@ -183,7 +184,7 @@ pub fn erc20_allowance_calldata(owner: &str, spender: &str) -> ExchangeResult<Ve
     Ok(data)
 }
 
-/// ERC-1155 `balanceOf(address,uint256)` — outcome-token balance for one
+/// ERC-1155 `balanceOf(address,uint256)` - outcome-token balance for one
 /// CLOB token id. Token ids exceed u128, so they're passed as a decimal string
 /// and encoded as a full 32-byte word.
 pub fn erc1155_balance_of_calldata(owner: &str, token_id: &str) -> ExchangeResult<Vec<u8>> {
@@ -194,7 +195,7 @@ pub fn erc1155_balance_of_calldata(owner: &str, token_id: &str) -> ExchangeResul
     Ok(data)
 }
 
-/// ERC-1155 `isApprovedForAll(address,address)` — read-only calldata.
+/// ERC-1155 `isApprovedForAll(address,address)` - read-only calldata.
 pub fn erc1155_is_approved_calldata(owner: &str, operator: &str) -> ExchangeResult<Vec<u8>> {
     let mut data = Vec::with_capacity(4 + 64);
     data.extend_from_slice(&selector("isApprovedForAll(address,address)"));
@@ -203,7 +204,7 @@ pub fn erc1155_is_approved_calldata(owner: &str, operator: &str) -> ExchangeResu
     Ok(data)
 }
 
-/// Encode a base-10 integer string (a CLOB token id — up to 2^256) as one
+/// Encode a base-10 integer string (a CLOB token id - up to 2^256) as one
 /// right-aligned ABI word. Token ids overflow u128, so we do the base-256
 /// conversion by hand rather than parsing into a primitive.
 pub fn uint256_word_from_decimal(value: &str) -> ExchangeResult<[u8; 32]> {
@@ -373,7 +374,7 @@ mod tests {
 
     #[test]
     fn token_id_decodes_beyond_u128() {
-        // 2^128 — one past what a u128 can hold; must still encode exactly.
+        // 2^128 - one past what a u128 can hold; must still encode exactly.
         let word = uint256_word_from_decimal("340282366920938463463374607431768211456").unwrap();
         let mut expected = [0u8; 32];
         expected[15] = 1;

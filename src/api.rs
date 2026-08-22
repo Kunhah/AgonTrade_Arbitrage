@@ -19,6 +19,7 @@ use crate::database::{
     RedisStateClient, TradeFilter, TradeRow, now_ms,
 };
 use crate::latency::LatencyMonitor;
+use crate::perp_spread_screener::PerpSpreadScreener;
 use crate::runtime::UserBotManager;
 use crate::security::{
     AuthService, AuthenticatedUser, RateLimit, RateLimiter, UserEntitlement, UserTier,
@@ -41,6 +42,7 @@ pub struct ApiState {
     pub latency: LatencyMonitor,
     pub stablecoin_screener: StablecoinScreener,
     pub volatile_screener: VolatileScreener,
+    pub perp_spread_screener: PerpSpreadScreener,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -73,6 +75,9 @@ pub async fn serve(state: ApiState, bind_addr: &str) -> Result<()> {
         .route("/latency", get(get_latency))
         .route("/stablecoin-screen", get(get_stablecoin_screen))
         .route("/volatile-screen", get(get_volatile_screen))
+        .route("/perp-spread-screen", get(get_perp_spread_screen))
+        .route("/dex/verify", post(verify_dex_venue))
+        .route("/dex/plan", post(plan_dex_venues))
         .route("/entitlement", get(get_entitlement))
         .route("/metrics", get(get_metrics))
         .route("/trades", get(list_trades))
@@ -112,6 +117,7 @@ pub async fn serve(state: ApiState, bind_addr: &str) -> Result<()> {
     let mut app = Router::new()
         .route("/health", get(health))
         .route("/api/v1/exchanges", get(list_exchanges))
+        .route("/api/v1/dex/catalog", get(dex_catalog))
         .nest("/api/v1", protected)
         .with_state(state);
 
@@ -145,6 +151,92 @@ async fn get_volatile_screen(
 ) -> ApiResponse<crate::stablecoin_screener::VolatileScreenSnapshot> {
     enforce_limit(&state, &user, "volatile_screen", 120).await?;
     Ok(Json(state.volatile_screener.latest().await))
+}
+
+async fn get_perp_spread_screen(
+    State(state): State<ApiState>,
+    Extension(user): Extension<AuthenticatedUser>,
+) -> ApiResponse<crate::perp_spread_screener::PerpSpreadSnapshot> {
+    enforce_limit(&state, &user, "perp_spread_screen", 120).await?;
+    Ok(Json(state.perp_spread_screener.latest().await))
+}
+
+/// The built-in DEX catalog: which chains, tokens and on-chain venues the
+/// frontend can offer as presets.
+///
+/// Public, like the exchange list - it is static reference data with no user
+/// content in it. Served from the bot rather than duplicated in the frontend so
+/// that the addresses used to *price* a pool and the addresses shown in the
+/// picker cannot drift apart; a catalog that disagrees with the adapter is a
+/// venue that silently never quotes.
+async fn dex_catalog() -> Json<serde_json::Value> {
+    use crate::dex_catalog::{CHAINS, TOKENS, VENUES};
+    Json(json!({
+        "chains": CHAINS,
+        "tokens": TOKENS,
+        "venues": VENUES,
+    }))
+}
+
+#[derive(Debug, Deserialize)]
+pub struct DexVerifyRequest {
+    #[serde(flatten)]
+    pub selection: crate::dex_catalog::DexVenueSelection,
+    /// Intended trade size in USD. Only affects the advisory gas-in-bps
+    /// figure, never the pass/fail verdict.
+    #[serde(default)]
+    pub trade_notional_usd: Option<rust_decimal::Decimal>,
+}
+
+/// Quote a prospective DEX venue against a live RPC before it is saved.
+///
+/// Authenticated (unlike the catalog) because it performs outbound RPC calls on
+/// the caller's behalf, so it is rate-limited work rather than a static read.
+///
+/// This is the endpoint that makes preset-driven DEX setup trustworthy. A
+/// misconfigured on-chain venue does not error at run time - it just never
+/// quotes - so the check has to happen at setup, while the operator is still
+/// looking at the form. See [`crate::dex_verify`].
+async fn verify_dex_venue(
+    State(state): State<ApiState>,
+    Extension(user): Extension<AuthenticatedUser>,
+    Json(request): Json<DexVerifyRequest>,
+) -> ApiResponse<serde_json::Value> {
+    enforce_limit(&state, &user, "dex_verify", 120).await?;
+    // Price gas in USD through the chain's gas token so the report shows a real
+    // cost rather than the static per-chain estimate.
+    let native_price = match crate::dex_catalog::native_price_symbol(request.selection.chain_id) {
+        Some(symbol) => crate::gas_oracle::native_price_usd_verifying(symbol).await,
+        None => None,
+    };
+    let report = crate::dex_verify::verify_selection(
+        &request.selection,
+        request.trade_notional_usd,
+        native_price,
+    )
+    .await;
+    Ok(Json(
+        serde_json::to_value(report).unwrap_or_else(|_| json!({ "ok": false })),
+    ))
+}
+
+/// Resolve a chain + venue + pair selection into verified, ready-to-save
+/// on-chain venues.
+///
+/// The bulk endpoint behind the bot form's DEX picker. Same guarantee as
+/// `/dex/verify` - nothing comes back with a config unless it quoted against a
+/// live RPC - but shaped around what a bot already knows (its pairs, its trade
+/// size) instead of one pool at a time. See [`crate::dex_plan`].
+///
+/// Rate-limited more tightly than the single-venue check because one call can
+/// fan out to a dozen live quotes.
+async fn plan_dex_venues(
+    State(state): State<ApiState>,
+    Extension(user): Extension<AuthenticatedUser>,
+    Json(request): Json<crate::dex_plan::DexPlanRequest>,
+) -> ApiResponse<crate::dex_plan::DexPlan> {
+    enforce_limit(&state, &user, "dex_plan", 60).await?;
+    Ok(Json(crate::dex_plan::plan(&request).await))
 }
 
 fn build_cors_layer() -> Result<Option<CorsLayer>> {
@@ -1073,14 +1165,28 @@ async fn get_metrics(
     })))
 }
 
+/// Optional scoping for `GET /state`. The dashboard renders one bot at a time,
+/// so it names that bot and gets only its near-miss and activity history back
+/// instead of every bot's.
+#[derive(Debug, Default, Deserialize)]
+struct StateQuery {
+    profile_id: Option<String>,
+}
+
 async fn get_state(
     State(state): State<ApiState>,
     Extension(user): Extension<AuthenticatedUser>,
+    Query(query): Query<StateQuery>,
 ) -> ApiResponse<Value> {
     enforce_limit(&state, &user, "get_state", 240).await?;
+    let profile_filter = query
+        .profile_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty());
     let snapshot = state
         .redis
-        .read_snapshot(&user.user_id)
+        .read_snapshot(&user.user_id, profile_filter)
         .await
         .map_err(internal_error)?;
     match snapshot {

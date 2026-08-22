@@ -132,15 +132,13 @@ impl Exchange for CoinbaseExchange {
     ) -> ExchangeResult<crate::venue_filters::SymbolFilters> {
         use crate::venue_filters::{SymbolFilters, step_to_scale};
 
-        // `symbol` is already the Coinbase product id (dash form, e.g.
-        // "BTC-USD") — the same value `get_market_data`/`get_symbols` use
-        // directly in the path. The Coinbase Exchange API
-        // (api.exchange.coinbase.com) returns a single product object here,
-        // or `{"message": "NotFound"}` for an unknown product.
+        // symbol is already the Coinbase product id (dash form), the same value
+        // get_market_data/get_symbols use in the path. Returns a single product object,
+        // or {"message": "NotFound"} for an unknown one.
         let url = format!("{}/products/{}", self.base_url, symbol);
         let response: Value = self.client.get(&url).send().await?.json().await?;
 
-        // A product-not-found (or any error) comes back as `{"message": …}`
+        // A product-not-found (or any error) comes back as `{"message": ...}`
         // with no increment fields. Surface the venue's reason instead of a
         // confusing "missing field" wrapper.
         if let Some(error_message) = response.get("message").and_then(Value::as_str) {
@@ -154,10 +152,8 @@ impl Exchange for CoinbaseExchange {
                 .and_then(|s| s.parse().ok())
         };
 
-        // `quote_increment` is the price tick; `base_increment` is the
-        // quantity step. Both are required by the schema, so a missing/
-        // garbled value is a hard error (no sane family default to recover
-        // the right tick from).
+        // quote_increment is the price tick, base_increment the quantity step. Both are
+        // required by the schema, so a garbled value is a hard error.
         let price_scale = decimal_field("quote_increment")
             .and_then(step_to_scale)
             .ok_or_else(|| {
@@ -209,10 +205,8 @@ impl Exchange for CoinbaseExchange {
         let timestamp = chrono::Utc::now().timestamp().to_string();
         let request_path = "/orders";
 
-        // Coinbase Pro models post-only as a separate `post_only: true` flag
-        // and uses a `time_in_force` field for the others. GTT (good-til-time)
-        // requires an additional `cancel_after` parameter we don't carry, so
-        // we omit it from the mapping.
+        // Coinbase Pro models post-only as its own flag and uses time_in_force for the
+        // rest. GTT needs a cancel_after we don't carry, so it's omitted.
         let (tif, post_only) = match order.time_in_force.clone() {
             Some(TimeInForce::IOC) => (Some("IOC"), false),
             Some(TimeInForce::FOK) => (Some("FOK"), false),
@@ -260,7 +254,7 @@ impl Exchange for CoinbaseExchange {
 
         let json: Value = response.json().await?;
 
-        // Coinbase returns rejections as HTTP 200 with `{"message":"…"}` and
+        // Coinbase returns rejections as HTTP 200 with `{"message":"..."}` and
         // no `id`. Check for the error field first so the operator sees the
         // venue's actual reason instead of a generic "missing id" wrapper.
         if let Some(error_message) = json.get("message").and_then(Value::as_str) {
@@ -279,10 +273,8 @@ impl Exchange for CoinbaseExchange {
             quantity: order.quantity,
             filled_quantity: json["filled_size"].as_str().unwrap_or("0").parse()?,
             price: json["price"].as_str().unwrap_or("0").parse()?,
-            // Coinbase returns `status` (+ `done_reason` for terminal states)
-            // on the POST /orders response. Hardcoding `New` here previously
-            // forced the executor to poll a completed order and treated
-            // rejected orders as still-pending.
+            // Coinbase returns status (+ done_reason for terminal states) on POST /orders.
+            // Hardcoding New forced the executor to poll completed orders.
             status: parse_coinbase_order_status(
                 json["status"].as_str().unwrap_or(""),
                 json["done_reason"].as_str(),
@@ -347,10 +339,8 @@ impl Exchange for CoinbaseExchange {
             quantity: json["size"].as_str().unwrap_or("0").parse()?,
             filled_quantity: json["filled_size"].as_str().unwrap_or("0").parse()?,
             price: json["price"].as_str().unwrap_or("0").parse()?,
-            // Map Coinbase Pro's status string. "done" with `done_reason`
-            // distinguishes filled vs canceled. exchange_adapter's polling
-            // loop relies on this returning anything other than `New` as
-            // definitive.
+            // "done" with done_reason distinguishes filled vs canceled. The polling loop in
+            // exchange_adapter treats anything other than New as definitive.
             status: parse_coinbase_order_status(
                 json["status"].as_str().unwrap_or(""),
                 json["done_reason"].as_str(),
@@ -480,7 +470,7 @@ impl Exchange for CoinbaseExchange {
                 }
                 match connect_with_retry(ws_url).await {
                     Ok((ws_stream, _)) => {
-                        println!("✅ Connected to Coinbase WebSocket");
+                        println!("Connected to Coinbase WebSocket");
                         let (mut write, mut read) = ws_stream.split();
 
                         let subscribe_msg = json!({
@@ -496,7 +486,7 @@ impl Exchange for CoinbaseExchange {
                             .send(Message::Text(subscribe_msg.to_string().into()))
                             .await
                         {
-                            println!("⚠️ Failed to subscribe: {}", e);
+                            println!("Failed to subscribe: {}", e);
                             continue;
                         }
 
@@ -519,7 +509,7 @@ impl Exchange for CoinbaseExchange {
                                                 };
 
                                                 if signal_sender.send(signal).is_err() {
-                                                    println!("❌ Signal sender closed for bot {}", bot_id);
+                                                    println!("Signal sender closed for bot {}", bot_id);
                                                     return;
                                                 }
                                                 }
@@ -530,7 +520,7 @@ impl Exchange for CoinbaseExchange {
                                             break;
                                         }
                                         Some(Err(e)) => {
-                                            println!("⚠️ Coinbase WebSocket error: {}", e);
+                                            println!("Coinbase WebSocket error: {}", e);
                                             break;
                                         }
                                         None => break,
@@ -541,7 +531,7 @@ impl Exchange for CoinbaseExchange {
                                 _ = heartbeat_interval.tick() => {
                                     let heartbeat = json!({"type": "heartbeat"});
                                     if let Err(e) = write.send(Message::Text(heartbeat.to_string().into())).await {
-                                        println!("⚠️ Failed to send heartbeat: {}", e);
+                                        println!("Failed to send heartbeat: {}", e);
                                         break;
                                     }
                                 }
@@ -551,7 +541,7 @@ impl Exchange for CoinbaseExchange {
                         println!("🔄 Reconnecting Coinbase WebSocket...");
                     }
                     Err(e) => {
-                        println!("❌ Failed to connect to Coinbase WebSocket: {}", e);
+                        println!("Failed to connect to Coinbase WebSocket: {}", e);
                         tokio::time::sleep(tokio::time::Duration::from_secs(5)).await;
                     }
                 }
@@ -559,6 +549,51 @@ impl Exchange for CoinbaseExchange {
         });
 
         Ok(())
+    }
+
+    async fn start_quote_websocket_batch(
+        &self,
+        symbols: &[String],
+        signal_sender: broadcast::Sender<QuoteSignal>,
+    ) -> ExchangeResult<bool> {
+        if symbols.is_empty() {
+            return Ok(false);
+        }
+        // Coinbase ticker messages carry `product_id`, so one connection
+        // subscribed to all products routes cleanly.
+        fn parse(value: &Value) -> Option<ParsedQuote> {
+            if value.get("type").and_then(|v| v.as_str()) != Some("ticker") {
+                return None;
+            }
+            let size = value
+                .get("last_size")
+                .and_then(|v| v.as_str())
+                .and_then(|s| s.parse().ok())
+                .unwrap_or(Decimal::ONE);
+            Some(ParsedQuote {
+                symbol: value.get("product_id")?.as_str()?.to_string(),
+                bid_price: value.get("best_bid")?.as_str()?.parse().ok()?,
+                ask_price: value.get("best_ask")?.as_str()?.parse().ok()?,
+                bid_size: size,
+                ask_size: size,
+            })
+        }
+        let subscribe = vec![json!({
+            "type": "subscribe",
+            "product_ids": symbols,
+            "channels": ["ticker"]
+        })];
+        start_combined_json_quotes(
+            "wss://ws-feed.exchange.coinbase.com".to_string(),
+            subscribe,
+            WsKeepAlive::Frame {
+                interval: std::time::Duration::from_secs(20),
+            },
+            ExchangeType::Coinbase,
+            parse,
+            signal_sender,
+        );
+        Ok(true)
     }
 
     async fn start_quote_websocket(
@@ -640,78 +675,6 @@ impl Exchange for CoinbaseExchange {
         });
 
         Ok(())
-    }
-
-    /// Collapse the whole symbol universe onto ONE combined Coinbase socket
-    /// instead of a connection per symbol. The Coinbase `ticker` channel
-    /// accepts every product id in a single subscribe message and tags each
-    /// update with its `product_id` (the venue-native symbol passed in), so we
-    /// route purely on that field — no translation. Returns `true` (handled)
-    /// so the orchestrator skips the per-symbol path.
-    async fn start_quote_websocket_batch(
-        &self,
-        exchange_symbols: &[String],
-        signal_sender: broadcast::Sender<QuoteSignal>,
-    ) -> ExchangeResult<bool> {
-        if exchange_symbols.is_empty() {
-            return Ok(false);
-        }
-
-        // One subscribe message carrying the entire universe on the `ticker`
-        // channel — identical shape to the single-symbol path, just a wider
-        // `product_ids` array.
-        let subscribe_msg = json!({
-            "type": "subscribe",
-            "product_ids": exchange_symbols,
-            "channels": ["ticker"],
-        })
-        .to_string();
-
-        // Parse each text frame: keep only `ticker` events, route by
-        // `product_id`, and emit best bid/ask. Coinbase's `ticker` feed does
-        // not carry per-side top-of-book sizes, only `last_size` (the trade
-        // size). Report ZERO sizes so the downstream depth-cap treats them as
-        // "unknown" rather than trusting a misleading last-trade quantity.
-        let parse = std::sync::Arc::new(|text: &str| -> Vec<ParsedQuote> {
-            let json: Value = match serde_json::from_str(text) {
-                Ok(value) => value,
-                Err(_) => return Vec::new(),
-            };
-            if json["type"].as_str() != Some("ticker") {
-                return Vec::new();
-            }
-            let symbol = match json["product_id"].as_str() {
-                Some(value) => value.to_string(),
-                None => return Vec::new(),
-            };
-            let bid_price = json["best_bid"]
-                .as_str()
-                .and_then(|value| value.parse().ok());
-            let ask_price = json["best_ask"]
-                .as_str()
-                .and_then(|value| value.parse().ok());
-            match (bid_price, ask_price) {
-                (Some(bid_price), Some(ask_price)) => vec![ParsedQuote {
-                    symbol,
-                    bid_price,
-                    ask_price,
-                    bid_size: Decimal::ZERO,
-                    ask_size: Decimal::ZERO,
-                }],
-                _ => Vec::new(),
-            }
-        });
-
-        start_combined_json_quotes(
-            "wss://ws-feed.exchange.coinbase.com".to_string(),
-            vec![subscribe_msg],
-            WsKeepAlive::Frame,
-            std::time::Duration::from_secs(30),
-            parse,
-            signal_sender,
-            ExchangeType::Coinbase,
-        );
-        Ok(true)
     }
 
     async fn stop_kline_websocket(

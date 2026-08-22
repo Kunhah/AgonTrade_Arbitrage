@@ -9,9 +9,10 @@ use tokio::net::TcpStream;
 use tokio::sync::broadcast;
 use tokio::time::{Instant as TokioInstant, sleep, sleep_until};
 use tokio_tungstenite::{MaybeTlsStream, WebSocketStream, connect_async, tungstenite::Message};
-use tracing::{error, info, warn};
+use tracing::{info, warn};
 
 use crate::exchanges::traits::{ExchangeType, Kline, QuoteSignal, WebSocketSignal};
+use rand::Rng;
 use rust_decimal::Decimal;
 use serde::Deserialize;
 use uuid::Uuid;
@@ -30,71 +31,79 @@ const BINANCE_CONNECTION_WINDOW: Duration = Duration::from_secs(300);
 static BINANCE_CONNECTION_ATTEMPTS: Lazy<Mutex<VecDeque<TokioInstant>>> =
     Lazy::new(|| Mutex::new(VecDeque::new()));
 
-/// How often the aggregated WS connection-failure summary may log. When the
-/// host briefly loses network, every persistent quote socket drops at once;
-/// without aggregation the connect-retry code logged one WARN per socket per
-/// attempt — hundreds of identical lines for a single event.
-const WS_FAILURE_LOG_EVERY: Duration = Duration::from_secs(2);
+/// At most one aggregated WS-failure summary per this interval, no matter how
+/// many sockets fail at once.
+const WS_FAILURE_LOG_INTERVAL: Duration = Duration::from_secs(2);
 
-/// Rolling counter behind [`record_ws_connection_failure`].
-struct WsFailureAgg {
-    window_start: TokioInstant,
-    count: u64,
+#[derive(Default)]
+struct WsFailureLog {
+    /// Failures recorded since the last summary line was emitted.
+    pending: u64,
+    /// When the last summary was emitted (None until the first failure).
+    last_emit: Option<TokioInstant>,
+    /// A representative error from the current window.
     sample: String,
 }
 
-static WS_FAILURE_AGG: Lazy<Mutex<Option<WsFailureAgg>>> = Lazy::new(|| Mutex::new(None));
+static WS_FAILURE_LOG: Lazy<Mutex<WsFailureLog>> =
+    Lazy::new(|| Mutex::new(WsFailureLog::default()));
 
-/// Funnel a WS connection failure through one throttled counter that emits at
-/// most a single summary WARN per [`WS_FAILURE_LOG_EVERY`], reporting how many
-/// attempts failed in the window plus a sample error — instead of one line per
-/// connection per attempt. Mirrors what the REST polling loop already does for a
-/// full-venue outage. The previous distinct "failed after N attempts" ERROR is
-/// folded into this same aggregated WARN.
-pub fn record_ws_connection_failure(error: &str) {
-    let now = TokioInstant::now();
-    let mut guard = WS_FAILURE_AGG.lock();
-    match guard.as_mut() {
-        Some(agg) => {
-            agg.count += 1;
-            agg.sample = error.to_string();
-            if now.duration_since(agg.window_start) >= WS_FAILURE_LOG_EVERY {
-                warn!(
-                    failed_attempts = agg.count,
-                    sample_error = %agg.sample,
-                    "websocket connection failures (throttled summary)"
-                );
-                agg.window_start = now;
-                agg.count = 0;
-            }
+/// Throttle the per-connection WebSocket failure logging. With one socket per
+/// symbol across ~10 venues, a single host network blip otherwise makes every
+/// socket log its own identical WARN in the same millisecond - hundreds of
+/// lines for one event. We count failures and emit at most one aggregated
+/// summary per `WS_FAILURE_LOG_INTERVAL`, mirroring how the REST polling loop
+/// already collapses a full-venue outage into a single line. The leading-edge
+/// failure logs immediately; the pile-up behind it is summarised on the next
+/// due tick.
+fn record_ws_connection_failure(error: &str) {
+    // Build the (count, sample) to log *inside* the lock, but emit *outside*
+    // it - `warn!` shouldn't run while holding the mutex.
+    let summary = {
+        let mut log = WS_FAILURE_LOG.lock();
+        log.pending += 1;
+        if log.sample.is_empty() {
+            log.sample = error.to_string();
         }
-        None => {
-            // First failure of a fresh storm: surface it immediately, then count.
-            warn!(
-                sample_error = %error,
-                "websocket connection failure (throttled summary)"
-            );
-            *guard = Some(WsFailureAgg {
-                window_start: now,
-                count: 0,
-                sample: error.to_string(),
-            });
+        let now = TokioInstant::now();
+        let due = log
+            .last_emit
+            .map(|last| now.duration_since(last) >= WS_FAILURE_LOG_INTERVAL)
+            .unwrap_or(true);
+        if due {
+            let count = log.pending;
+            let sample = std::mem::take(&mut log.sample);
+            log.pending = 0;
+            log.last_emit = Some(now);
+            Some((count, sample))
+        } else {
+            None
         }
+    };
+    if let Some((failed_attempts, latest_error)) = summary {
+        warn!(
+            failed_attempts,
+            latest_error = %latest_error,
+            "WebSocket connection attempts failing; retrying with jittered backoff"
+        );
     }
 }
 
-/// Capped-exponential reconnect delay with *equal jitter*: half the computed
-/// exponential delay plus a uniform random point in the other half (so each
-/// attempt waits in [50%, 100%] of the computed delay). Sockets that died
-/// together therefore retry out of lockstep instead of re-storming on every
-/// cycle. Base 1s, doubling, capped at 60s.
-pub fn jittered_backoff(attempt: u32) -> Duration {
-    use rand::Rng;
-    let capped_ms = 1000u64
-        .saturating_mul(2u64.saturating_pow(attempt))
+/// Capped exponential backoff with equal jitter. Without the jitter, every
+/// socket that dropped on the same network blip retries in lockstep on the
+/// same 1s/2s/4s... schedule - a synchronized thundering herd on every cycle.
+/// Equal jitter spreads each connection's next attempt across [50%, 100%] of
+/// the computed delay so they desynchronise.
+fn jittered_backoff(base_delay_ms: u64, retry_count: u32) -> Duration {
+    let capped = base_delay_ms
+        .saturating_mul(2_u64.saturating_pow(retry_count))
         .min(60_000);
-    let half = capped_ms / 2;
-    let jitter = rand::thread_rng().gen_range(0..=half);
+    let half = capped / 2;
+    let jitter = if half > 0 {
+        rand::thread_rng().gen_range(0..=half)
+    } else {
+        0
+    };
     Duration::from_millis(half + jitter)
 }
 
@@ -115,30 +124,18 @@ impl WebSocketManager {
         loop {
             match connect_async(&self.url).await {
                 Ok((ws_stream, _)) => {
-                    info!("✅ WebSocket connected to {}", self.url);
+                    info!("WebSocket connected to {}", self.url);
                     self.retry_count = 0; // Reset on successful connection
                     return Ok(ws_stream);
                 }
                 Err(e) if self.retry_count < self.max_retries => {
-                    let delay = Duration::from_millis(std::cmp::min(
-                        self.base_delay_ms * 2_u64.pow(self.retry_count),
-                        60000,
-                    ));
-                    warn!(
-                        "WebSocket connection failed (attempt {}/{}): {}. Retrying in {:?}",
-                        self.retry_count + 1,
-                        self.max_retries,
-                        e,
-                        delay
-                    );
+                    record_ws_connection_failure(&e.to_string());
+                    let delay = jittered_backoff(self.base_delay_ms, self.retry_count);
                     tokio::time::sleep(delay).await;
                     self.retry_count += 1;
                 }
                 Err(e) => {
-                    error!(
-                        "WebSocket connection failed after {} attempts: {}",
-                        self.max_retries, e
-                    );
+                    record_ws_connection_failure(&e.to_string());
                     return Err(e.into());
                 }
             }
@@ -213,19 +210,18 @@ pub async fn connect_with_retry(
 )> {
     let mut retry_count = 0;
     let max_retries = 5;
+    let base_delay_ms = 1000u64;
 
     loop {
         match connect_async(url).await {
             Ok(result) => {
-                info!("✅ WebSocket connected to {}", url);
+                info!("WebSocket connected to {}", url);
                 return Ok(result);
             }
             Err(e) if retry_count < max_retries => {
-                // Throttled, aggregated logging (one summary per interval) plus
-                // jittered backoff so a herd of sockets that dropped together
-                // doesn't re-storm in lockstep.
                 record_ws_connection_failure(&e.to_string());
-                tokio::time::sleep(jittered_backoff(retry_count)).await;
+                let delay = jittered_backoff(base_delay_ms, retry_count);
+                tokio::time::sleep(delay).await;
                 retry_count += 1;
             }
             Err(e) => {
@@ -244,17 +240,19 @@ pub async fn connect_with_retry_binance(
 )> {
     let mut retry_count = 0;
     let max_retries = 5;
+    let base_delay_ms = 1000u64;
 
     loop {
         binance_wait_for_connection_slot().await;
         match connect_async(url).await {
             Ok(result) => {
-                info!("✅ WebSocket connected to {}", url);
+                info!("WebSocket connected to {}", url);
                 return Ok(result);
             }
             Err(e) if retry_count < max_retries => {
                 record_ws_connection_failure(&e.to_string());
-                sleep(jittered_backoff(retry_count)).await;
+                let delay = jittered_backoff(base_delay_ms, retry_count);
+                sleep(delay).await;
                 retry_count += 1;
             }
             Err(e) => {
@@ -265,52 +263,72 @@ pub async fn connect_with_retry_binance(
     }
 }
 
-/// Standalone function to send ping
-pub async fn send_ping(
-    ws: &mut SplitSink<WebSocketStream<MaybeTlsStream<TcpStream>>, Message>,
-) -> Result<()> {
-    ws.send(Message::Ping(vec![].into()))
-        .await
-        .context("Failed to send ping")?;
-    Ok(())
+/// Zero-copy view over a bookTicker payload as it arrives inside a Binance
+/// *combined* stream frame. Field names (`s`/`b`/`a`/`B`/`A`) are identical
+/// between Spot and USDⓈ-M Futures. We borrow the symbol too (combined streams
+/// don't tell you which symbol a frame is for via the URL, only via the data).
+#[derive(Deserialize)]
+struct CombinedBookTicker<'a> {
+    #[serde(rename = "s", borrow)]
+    symbol: &'a str,
+    #[serde(rename = "b", borrow)]
+    bid_price: &'a str,
+    #[serde(rename = "a", borrow)]
+    ask_price: &'a str,
+    #[serde(rename = "B", borrow)]
+    bid_size: &'a str,
+    #[serde(rename = "A", borrow)]
+    ask_size: &'a str,
 }
 
-/// Combined Binance bookTicker stream: ONE WebSocket carrying many symbols
-/// instead of one connection per symbol. The universe is chunked at 100 streams
-/// per socket so a very wide universe spreads across a few connections rather
-/// than a single giant one, keeping Binance's connection-rate footprint flat as
-/// symbols grow (and avoiding the N-way reconnect handshake storm that re-trips
-/// the `-1003` ban). Spawns one self-reconnecting task per chunk; each frame
-/// arrives wrapped as `{stream, data}` with the symbol in `data.s` (uppercase,
-/// already in our venue-native form, so no extra mapping is needed).
+/// Combined-stream envelope: `{"stream":"btcusdt@bookTicker","data":{...}}`.
+/// We only need `data`; the `stream` name is redundant with `data.s`.
+#[derive(Deserialize)]
+struct CombinedStreamFrame<'a> {
+    #[serde(borrow)]
+    data: CombinedBookTicker<'a>,
+}
+
+/// Binance permits up to 1024 streams on a single connection; we cap a bit
+/// lower so a very wide universe spreads across a handful of connections
+/// (and one slow connection can't stall the whole book) while still
+/// collapsing the common tens-of-symbols case into a single socket.
+const BINANCE_STREAMS_PER_CONNECTION: usize = 100;
+
+/// Open Binance bookTicker quote streams over **combined** connections - one
+/// socket carrying many symbols (`/stream?streams=a@bookTicker/b@bookTicker/...`)
+/// instead of one socket per symbol. This replaces the per-symbol fan-out that
+/// multiplied Binance's connection-rate-limit pressure (and turned every
+/// reconnect into an N-way handshake storm). Symbols are chunked at
+/// `BINANCE_STREAMS_PER_CONNECTION`; each chunk gets one self-reconnecting
+/// task. `base_ws_url` is the scheme+host (e.g. `wss://fstream.binance.com`).
 ///
-/// `base_ws` is the venue root (`wss://stream.binance.com:9443` for spot,
-/// `wss://fstream.binance.com` for USD-M futures); `exchange_symbols` are
-/// venue-native (e.g. `BTCUSDT`). Connection establishment goes through
-/// `connect_with_retry_binance`, which already serializes against the shared
-/// Binance connection-rate limiter.
+/// `exchange_symbols` must be the venue-native symbols (e.g. `BTCUSDT`); the
+/// `symbol` we put on each `QuoteSignal` is taken from the frame's `s` field,
+/// which Binance echoes in that same uppercase form - so it routes straight
+/// through the adapter's reverse symbol map without extra bookkeeping.
 pub fn start_binance_combined_book_ticker(
-    base_ws: &str,
+    base_ws_url: &str,
     exchange_symbols: &[String],
     exchange_type: ExchangeType,
     signal_sender: broadcast::Sender<QuoteSignal>,
 ) {
-    const STREAMS_PER_SOCKET: usize = 100;
-    for chunk in exchange_symbols.chunks(STREAMS_PER_SOCKET) {
+    for chunk in exchange_symbols.chunks(BINANCE_STREAMS_PER_CONNECTION) {
         let streams = chunk
             .iter()
-            .map(|s| format!("{}@bookTicker", s.to_lowercase()))
+            .map(|symbol| format!("{}@bookTicker", symbol.to_lowercase()))
             .collect::<Vec<_>>()
             .join("/");
-        let ws_url = format!("{base_ws}/stream?streams={streams}");
+        let url = format!("{base_ws_url}/stream?streams={streams}");
         let sender = signal_sender.clone();
         let exchange_type = exchange_type.clone();
+
         tokio::spawn(async move {
             loop {
                 if sender.receiver_count() == 0 {
                     return;
                 }
-                match connect_with_retry_binance(&ws_url).await {
+                match connect_with_retry_binance(&url).await {
                     Ok((ws_stream, _)) => {
                         let (mut write, mut read) = ws_stream.split();
                         let mut last_ping = TokioInstant::now();
@@ -322,16 +340,19 @@ pub fn start_binance_combined_book_ticker(
                                 msg = read.next() => {
                                     match msg {
                                         Some(Ok(Message::Text(text))) => {
-                                            if let Ok(frame) = serde_json::from_str::<CombinedBookTicker>(&text) {
+                                            // Zero-copy: borrow the price/size strings straight
+                                            // out of the frame buffer. Same hot-path discipline
+                                            // as the per-symbol parse this replaces.
+                                            if let Ok(frame) = serde_json::from_str::<CombinedStreamFrame>(&text) {
                                                 let d = frame.data;
                                                 if let (Ok(bid_price), Ok(ask_price), Ok(bid_size), Ok(ask_size)) = (
-                                                    d.b.parse(),
-                                                    d.a.parse(),
+                                                    d.bid_price.parse(),
+                                                    d.ask_price.parse(),
                                                     d.bid_size.parse(),
                                                     d.ask_size.parse(),
                                                 ) {
                                                     let signal = QuoteSignal {
-                                                        symbol: d.s,
+                                                        symbol: d.symbol.to_string(),
                                                         bid_price,
                                                         ask_price,
                                                         bid_size,
@@ -372,29 +393,9 @@ pub fn start_binance_combined_book_ticker(
     }
 }
 
-/// One frame of a Binance *combined* stream: `{stream, data}`. We only need the
-/// inner bookTicker payload, which carries the symbol in `s` (uppercase).
-#[derive(Deserialize)]
-struct CombinedBookTicker {
-    data: CombinedBookTickerData,
-}
-
-#[derive(Deserialize)]
-struct CombinedBookTickerData {
-    s: String,
-    b: String,
-    a: String,
-    #[serde(rename = "B")]
-    bid_size: String,
-    #[serde(rename = "A")]
-    ask_size: String,
-}
-
-/// One top-of-book update parsed out of a combined-stream frame. `symbol` is the
-/// venue-native symbol (e.g. `BTC-USDT`, `XBT/USD`, `PI_XBTUSD`) — already in the
-/// form the adapter's reverse symbol map expects, so it routes straight through
-/// with no extra translation.
-#[derive(Debug, Clone)]
+/// One top-of-book quote extracted from a venue's combined-stream message,
+/// already normalised to the venue-native symbol form (so it routes straight
+/// through the adapter's reverse symbol map).
 pub struct ParsedQuote {
     pub symbol: String,
     pub bid_price: Decimal,
@@ -403,79 +404,106 @@ pub struct ParsedQuote {
     pub ask_size: Decimal,
 }
 
-/// Per-venue keep-alive policy for [`start_combined_json_quotes`].
+/// How to keep a combined JSON quote stream alive. Venues differ: some want a
+/// WS-level ping frame, OKX wants the literal text `ping`, Bybit wants a JSON
+/// `{"op":"ping"}`.
 pub enum WsKeepAlive {
-    /// WS-protocol ping frame (Kraken, Coinbase, Kraken Futures).
-    Frame,
-    /// A text payload sent verbatim on the interval (OKX: `ping`; Bybit:
-    /// `{"op":"ping"}`; KuCoin: a JSON ping at the server-advised interval).
-    Text(String),
+    Frame { interval: Duration },
+    Text { payload: String, interval: Duration },
+    Json { payload: Value, interval: Duration },
 }
 
-/// Generic combined-stream driver for venues whose quote feed is plain JSON and
-/// that multiplex many symbols on ONE connection — the non-Binance analogue of
-/// [`start_binance_combined_book_ticker`]. Opens a single self-reconnecting
-/// socket, sends `subscribe_msgs` on connect, parses each incoming text frame
-/// with `parse` (which routes by the symbol embedded in the message) and
-/// republishes every [`ParsedQuote`] as a [`QuoteSignal`]. Reuses the shared
-/// throttled-failure logging + jittered backoff. Venues opt in from their
-/// `start_quote_websocket_batch` override; anything that doesn't keeps the
-/// per-symbol fallback.
-///
-/// `subscribe_msgs` is a list so a venue can subscribe either with one message
-/// carrying the whole universe (OKX/Bybit args array, Kraken/Coinbase symbol
-/// array) or one message per symbol (KuCoin one ticker topic each).
+impl WsKeepAlive {
+    fn interval(&self) -> Duration {
+        match self {
+            WsKeepAlive::Frame { interval }
+            | WsKeepAlive::Text { interval, .. }
+            | WsKeepAlive::Json { interval, .. } => *interval,
+        }
+    }
+
+    async fn send(
+        &self,
+        write: &mut SplitSink<WebSocketStream<MaybeTlsStream<TcpStream>>, Message>,
+    ) -> Result<()> {
+        match self {
+            WsKeepAlive::Frame { .. } => write.send(Message::Ping(vec![].into())).await?,
+            WsKeepAlive::Text { payload, .. } => {
+                write.send(Message::Text(payload.clone().into())).await?
+            }
+            WsKeepAlive::Json { payload, .. } => {
+                write
+                    .send(Message::Text(payload.to_string().into()))
+                    .await?
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Generic combined-stream driver for text/JSON venues (OKX, Bybit, Kraken v2,
+/// Coinbase): ONE self-reconnecting connection that subscribes to many symbols
+/// and routes each incoming message by the symbol embedded in it. This is the
+/// non-Binance analogue of `start_binance_combined_book_ticker` - it replaces
+/// the previous one-socket-per-symbol fan-out so a wide universe (and the
+/// reconnect storm when the host network blips) stays flat. `subscribe` is the
+/// set of messages to send right after connecting; `parse` turns one incoming
+/// JSON value into a `ParsedQuote` (returning `None` to skip acks, heartbeats,
+/// and anything that isn't a quote).
 pub fn start_combined_json_quotes(
-    ws_url: String,
-    subscribe_msgs: Vec<String>,
+    url: String,
+    subscribe: Vec<Value>,
     keep_alive: WsKeepAlive,
-    ping_interval: Duration,
-    parse: std::sync::Arc<dyn Fn(&str) -> Vec<ParsedQuote> + Send + Sync>,
-    signal_sender: broadcast::Sender<QuoteSignal>,
     exchange_type: ExchangeType,
+    parse: fn(&Value) -> Option<ParsedQuote>,
+    signal_sender: broadcast::Sender<QuoteSignal>,
 ) {
     tokio::spawn(async move {
-        let mut retry = 0u32;
+        let interval = keep_alive.interval();
         loop {
             if signal_sender.receiver_count() == 0 {
                 return;
             }
-            match connect_with_retry(&ws_url).await {
+            match connect_with_retry(&url).await {
                 Ok((ws_stream, _)) => {
-                    retry = 0;
                     let (mut write, mut read) = ws_stream.split();
-                    // Subscribe (all messages in order). A send failure here
-                    // means the socket is already gone — reconnect.
-                    let mut subscribed = true;
-                    for msg in &subscribe_msgs {
-                        if write.send(Message::Text(msg.clone().into())).await.is_err() {
-                            subscribed = false;
+
+                    let mut subscribe_failed = false;
+                    for msg in &subscribe {
+                        if write
+                            .send(Message::Text(msg.to_string().into()))
+                            .await
+                            .is_err()
+                        {
+                            subscribe_failed = true;
                             break;
                         }
                     }
-                    if !subscribed {
-                        sleep(jittered_backoff(retry)).await;
-                        retry = retry.saturating_add(1);
+                    if subscribe_failed {
+                        sleep(Duration::from_secs(2)).await;
                         continue;
                     }
+
                     let mut last_ping = TokioInstant::now();
                     loop {
                         tokio::select! {
                             msg = read.next() => {
                                 match msg {
                                     Some(Ok(Message::Text(text))) => {
-                                        for q in parse(&text) {
-                                            let signal = QuoteSignal {
-                                                symbol: q.symbol,
-                                                bid_price: q.bid_price,
-                                                ask_price: q.ask_price,
-                                                bid_size: q.bid_size,
-                                                ask_size: q.ask_size,
-                                                timestamp: chrono::Utc::now(),
-                                                exchange_type: exchange_type.clone(),
-                                            };
-                                            if signal_sender.send(signal).is_err() {
-                                                return;
+                                        if let Ok(value) = serde_json::from_str::<Value>(&text) {
+                                            if let Some(q) = parse(&value) {
+                                                let signal = QuoteSignal {
+                                                    symbol: q.symbol,
+                                                    bid_price: q.bid_price,
+                                                    ask_price: q.ask_price,
+                                                    bid_size: q.bid_size,
+                                                    ask_size: q.ask_size,
+                                                    timestamp: chrono::Utc::now(),
+                                                    exchange_type: exchange_type.clone(),
+                                                };
+                                                if signal_sender.send(signal).is_err() {
+                                                    return;
+                                                }
                                             }
                                         }
                                     }
@@ -488,16 +516,8 @@ pub fn start_combined_json_quotes(
                                     _ => {}
                                 }
                             }
-                            _ = sleep_until(last_ping + ping_interval) => {
-                                let sent = match &keep_alive {
-                                    WsKeepAlive::Frame => {
-                                        write.send(Message::Ping(vec![].into())).await
-                                    }
-                                    WsKeepAlive::Text(payload) => {
-                                        write.send(Message::Text(payload.clone().into())).await
-                                    }
-                                };
-                                if sent.is_err() {
+                            _ = sleep_until(last_ping + interval) => {
+                                if keep_alive.send(&mut write).await.is_err() {
                                     break;
                                 }
                                 last_ping = TokioInstant::now();
@@ -505,13 +525,20 @@ pub fn start_combined_json_quotes(
                         }
                     }
                 }
-                Err(_) => {
-                    sleep(jittered_backoff(retry)).await;
-                    retry = retry.saturating_add(1);
-                }
+                Err(_) => sleep(Duration::from_secs(2)).await,
             }
         }
     });
+}
+
+/// Standalone function to send ping
+pub async fn send_ping(
+    ws: &mut SplitSink<WebSocketStream<MaybeTlsStream<TcpStream>>, Message>,
+) -> Result<()> {
+    ws.send(Message::Ping(vec![].into()))
+        .await
+        .context("Failed to send ping")?;
+    Ok(())
 }
 
 /// Parse Binance kline WebSocket message

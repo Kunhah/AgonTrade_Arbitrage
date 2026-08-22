@@ -1,4 +1,4 @@
-//! Polymarket LIVE execution — operator-signed CLOB orders + on-chain CTF
+//! Polymarket LIVE execution - operator-signed CLOB orders + on-chain CTF
 //! split/merge to realize a binary prediction-arb immediately.
 //!
 //! This is the real-money path behind [`crate::prediction`]'s paper detection.
@@ -10,12 +10,12 @@
 //! Flow for a `BinaryUnderpriced` opportunity (buy set below \$1):
 //!   1. FOK-buy YES and FOK-buy NO on the CLOB (operator-signed EIP-712 orders).
 //!   2. `mergePositions` the resulting full set on the ConditionalTokens
-//!      contract → exactly \$1 collateral per set, locking `\$1 − cost`.
-//! For `BinaryOverpriced` (bid sum > \$1): `splitPosition` \$1 → set, then
+//!      contract -> exactly \$1 collateral per set, locking `\$1 - cost`.
+//! For `BinaryOverpriced` (bid sum > \$1): `splitPosition` \$1 -> set, then
 //! FOK-sell both legs. Neg-risk baskets execute the CLOB legs only (their
 //! on-chain merge goes through the NegRiskAdapter, which is not wired yet).
 //!
-//! ⚠️ NOT END-TO-END VERIFIED — see the warnings in [`crate::exchanges::polymarket_sign`]
+//! NOT END-TO-END VERIFIED - see the warnings in [`crate::exchanges::polymarket_sign`]
 //! and [`crate::exchanges::polymarket_ctf`]. Validate against py-clob-client and a
 //! tiny live order before trusting real funds. The Polygon tx builder below is
 //! standard EIP-155 legacy signing, unit-tested for encoding but never broadcast
@@ -39,7 +39,7 @@ use crate::prediction::{PredictionOpportunity, PredictionSide, PredictionStrateg
 /// can never accidentally place an order.
 #[derive(Clone)]
 pub struct PolymarketLiveConfig {
-    /// Operator Polygon key — signs both EIP-712 orders and CTF txs.
+    /// Operator Polygon key - signs both EIP-712 orders and CTF txs.
     pub operator_key: SecretKey,
     pub operator_address: [u8; 20],
     /// CLOB L2 API credentials (derive once via `POST /auth/api-key`).
@@ -48,11 +48,11 @@ pub struct PolymarketLiveConfig {
     pub api_passphrase: String,
     /// Polygon JSON-RPC endpoint for CTF split/merge + approvals.
     pub rpc_url: String,
-    /// Collateral token (USDC) address — overridable for the V2 collateral.
+    /// Collateral token (USDC) address - overridable for the V2 collateral.
     pub collateral: String,
     /// Hard master switch. Must be true or nothing executes.
     pub live_enabled: bool,
-    /// The order **maker/funder** — the wallet whose balance settles the order.
+    /// The order **maker/funder** - the wallet whose balance settles the order.
     /// For the house EOA path this equals `operator_address`; for a D3 deposit
     /// wallet it is the user's deposit wallet (funds never leave it), while
     /// `operator_address` remains the session *signer*.
@@ -139,7 +139,7 @@ pub struct StepReport {
 }
 
 /// Outcome of one CLOB order submission. A 2xx HTTP response does NOT mean a
-/// FOK order filled — Polymarket returns 200 with `success:false` /
+/// FOK order filled - Polymarket returns 200 with `success:false` /
 /// `status:"unmatched"` for a killed FOK. `matched` is therefore the ONLY
 /// signal callers may use to decide a leg is really filled; it is computed
 /// fail-closed (see [`fok_matched`]).
@@ -189,8 +189,8 @@ pub async fn submit_clob_order(
 ) -> ExchangeResult<ClobFill> {
     let (maker_amount, taker_amount) = sign::amounts_for(side, price, size)?;
     // The order's `signer` field:
-    //   * EOA        — the operator EOA (which equals the funder).
-    //   * POLY_1271  — the DEPOSIT WALLET itself. The CLOB validates the wrapped
+    //   * EOA        - the operator EOA (which equals the funder).
+    //   * POLY_1271  - the DEPOSIT WALLET itself. The CLOB validates the wrapped
     //                  signature via isValidSignature on the maker/signer, and
     //                  rejects "signer address has to be the address of the API
     //                  KEY" when it isn't the funder (py-clob-client-v2 #77). The
@@ -239,7 +239,7 @@ pub async fn submit_clob_order(
     let body = sign::order_post_body(&order, &signature, &cfg.api_key, order_type);
     let body_str = serde_json::to_string(&body).map_err(|e| format!("serialize order: {e}"))?;
 
-    // The API-key/L2 identity is the maker/funder — for a deposit wallet that is
+    // The API-key/L2 identity is the maker/funder - for a deposit wallet that is
     // the wallet, not the session signer (the SDK-bug fix, see POLYMARKET_CUSTODY.md).
     let timestamp = chrono::Utc::now().timestamp();
     let headers = L2Headers::build(
@@ -333,7 +333,7 @@ pub async fn send_ctf_tx(
 }
 
 /// Minimal big-endian encoding of an integer (no leading zero bytes; empty for
-/// zero) — the canonical RLP scalar form.
+/// zero) - the canonical RLP scalar form.
 fn minimal_be(value: u128) -> Vec<u8> {
     if value == 0 {
         return Vec::new();
@@ -449,7 +449,7 @@ async fn rpc_u128(
 /// Execute a detected opportunity for real. Errors unless `cfg.live_enabled`.
 ///
 /// SAFETY CONTRACT (this is real money on an explicitly UNVERIFIED signing path
-/// — see the module header). Two classes of bug used to live here and are now
+/// - see the module header). Two classes of bug used to live here and are now
 /// closed:
 ///   * *Phantom-fill settlement.* Legs were placed FOK and a 2xx response was
 ///     treated as a fill, but a killed FOK also returns 2xx. The on-chain
@@ -457,7 +457,7 @@ async fn rpc_u128(
 ///     now confirmed via [`ClobFill::matched`] (fail-closed), and the
 ///     irreversible on-chain step runs ONLY after all legs are confirmed filled.
 ///   * *Sell-before-mint.* The overpriced path placed sell orders and only then
-///     surfaced the split — but you must `splitPosition` $1→set to MINT the
+///     surfaced the split - but you must `splitPosition` $1->set to MINT the
 ///     shares BEFORE you can sell them. The split now runs first.
 ///
 /// On a partial fill we do NOT attempt an automated unwind (the signing path is
@@ -503,14 +503,14 @@ pub async fn execute(
                 if !fill.matched {
                     return Err(format!(
                         "polymarket binary-buy ABORTED: leg '{}' FOK not filled after {} leg(s) filled. \
-                         The {} filled leg(s) are a NAKED position — merge NOT attempted (it would settle \
+                         The {} filled leg(s) are a NAKED position - merge NOT attempted (it would settle \
                          a set we don't fully hold). Operator must unwind the filled leg(s) manually.",
                         leg.label, i, i
                     )
                     .into());
                 }
             }
-            // All legs filled → merge the full set back to $1.
+            // All legs filled -> merge the full set back to $1.
             let amount_micro = usdc_micro(opp.sets);
             let partition = ctf::binary_partition();
             let calldata = ctf::merge_positions_calldata(
@@ -521,13 +521,13 @@ pub async fn execute(
             )?;
             let hash = send_ctf_tx(cfg, ctf::CONDITIONAL_TOKENS, &calldata).await?;
             steps.push(StepReport {
-                label: "ctf merge → $1".into(),
+                label: "ctf merge -> $1".into(),
                 reference: hash,
             });
         }
 
         // Sell a set for more than $1. You must MINT the set on-chain BEFORE you
-        // can sell it: split $1 → {YES,NO} FIRST, then FOK-sell each leg.
+        // can sell it: split $1 -> {YES,NO} FIRST, then FOK-sell each leg.
         PredictionStrategy::BinaryOverpriced => {
             let amount_micro = usdc_micro(opp.sets);
             let partition = ctf::binary_partition();
@@ -539,12 +539,12 @@ pub async fn execute(
             )?;
             let split_hash = send_ctf_tx(cfg, ctf::CONDITIONAL_TOKENS, &split).await?;
             steps.push(StepReport {
-                label: "ctf split $1 → set (mint BEFORE sells)".into(),
+                label: "ctf split $1 -> set (mint BEFORE sells)".into(),
                 reference: split_hash,
             });
             // Now sell each minted leg. A killed sell leaves us holding that leg,
-            // which still redeems for its share of $1 at resolution — capital
-            // locked, not a naked directional loss — so we report it rather than
+            // which still redeems for its share of $1 at resolution - capital
+            // locked, not a naked directional loss - so we report it rather than
             // abort after the (already-executed) mint.
             for leg in &opp.legs {
                 let fill = submit_clob_order(
@@ -561,7 +561,7 @@ pub async fn execute(
                 let note = if fill.matched {
                     "filled"
                 } else {
-                    "UNFILLED — leg held to resolution"
+                    "UNFILLED - leg held to resolution"
                 };
                 steps.push(StepReport {
                     label: format!("clob Sell {} [{note}]", leg.label),
@@ -572,7 +572,7 @@ pub async fn execute(
 
         // Neg-risk basket: buy every outcome's YES below a combined $1. The
         // NegRiskAdapter on-chain merge is NOT wired, so we cannot realize $1
-        // immediately — the basket is held to resolution. A partial basket no
+        // immediately - the basket is held to resolution. A partial basket no
         // longer covers $1, so abort loudly on the first unfilled leg.
         PredictionStrategy::NegRiskBasket => {
             for (i, leg) in opp.legs.iter().enumerate() {
@@ -594,7 +594,7 @@ pub async fn execute(
                 if !fill.matched {
                     return Err(format!(
                         "polymarket neg-risk ABORTED: leg '{}' FOK not filled after {} leg(s) filled. \
-                         A partial basket does NOT cover $1 — the {} filled leg(s) are a NAKED position, \
+                         A partial basket does NOT cover $1 - the {} filled leg(s) are a NAKED position, \
                          and the NegRiskAdapter merge is not wired so there is no auto-recovery. \
                          Operator must unwind manually.",
                         leg.label, i, i
@@ -641,7 +641,7 @@ mod tests {
         let data = ctf::erc20_approve_calldata(ctf::USDC_COLLATERAL, 1_000_000).unwrap();
         let raw1 = sign_legacy_tx(&key, 3, 30_000_000_000, 400_000, &to, 0, &data, 137).unwrap();
         let raw2 = sign_legacy_tx(&key, 3, 30_000_000_000, 400_000, &to, 0, &data, 137).unwrap();
-        assert_eq!(raw1, raw2, "same inputs → same signed tx (RFC6979)");
+        assert_eq!(raw1, raw2, "same inputs -> same signed tx (RFC6979)");
         // Decodes as a 9-item RLP list.
         let rlp = rlp::Rlp::new(&raw1);
         assert!(rlp.is_list());
@@ -659,10 +659,10 @@ mod tests {
     #[test]
     fn fok_matched_is_fail_closed() {
         use serde_json::json;
-        // Explicit match → filled.
+        // Explicit match -> filled.
         assert!(fok_matched(&json!({"status": "matched"})));
         assert!(fok_matched(&json!({"status": "MATCHED", "success": true})));
-        // A killed FOK returns 2xx with unmatched/success:false → NOT filled.
+        // A killed FOK returns 2xx with unmatched/success:false -> NOT filled.
         assert!(!fok_matched(&json!({"status": "unmatched"})));
         assert!(!fok_matched(
             &json!({"success": false, "status": "matched"})

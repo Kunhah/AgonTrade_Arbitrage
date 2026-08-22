@@ -26,7 +26,7 @@ use crate::exchanges::factory::{ExchangeConfig, ExchangeFactory};
 use crate::exchanges::traits::{Exchange, ExchangeType};
 use crate::user_profiles::DecryptedExchangeAccount;
 
-/// Treated as "already stable enough" — never swept and never the source
+/// Treated as "already stable enough" - never swept and never the source
 /// asset of a sweep. Fiat tickers are included because exchanges may
 /// surface them as quote balances and they're not what the user is trying
 /// to lock in.
@@ -36,7 +36,7 @@ const STABLE_ASSETS: &[&str] = &[
 
 /// Scheduling granularity: the worker wakes this often and sweeps each
 /// enabled account whose own `sweep_interval_secs` has elapsed since it was
-/// last swept. Also the floor for a per-account interval — sweeping faster
+/// last swept. Also the floor for a per-account interval - sweeping faster
 /// than this risks tripping exchange REST rate limits.
 const BASE_TICK: Duration = Duration::from_secs(30);
 
@@ -53,7 +53,7 @@ pub fn is_stable(asset: &str) -> bool {
 
 /// Spawn the background sweep worker. The caller owns the JoinHandle and
 /// is expected to abort it on shutdown (mirroring `spawn_balance_reconciler`).
-/// Runs on the trading-leader replica only — the caller must gate this.
+/// Runs on the trading-leader replica only - the caller must gate this.
 pub fn spawn_worker(
     pg: PgClient,
     mut shutdown_rx: watch::Receiver<bool>,
@@ -215,7 +215,7 @@ async fn sweep_one_account(
 
         // Min-hold-age gate: leave freshly-acquired positions alone so the
         // sweep doesn't race the execution engine's deferred resell. Not a
-        // failed attempt — skip quietly and revisit on a later tick.
+        // failed attempt - skip quietly and revisit on a later tick.
         if settings.min_hold_age_secs > 0 {
             if let Some(ref held) = held {
                 if held.newest_age_secs < settings.min_hold_age_secs {
@@ -249,7 +249,7 @@ async fn sweep_one_account(
                 safety_bps: settings.breakeven_safety_bps,
                 convert_style: ConvertStyle::from_settings(&settings.convert_style),
                 maker_ttl_secs: settings.maker_ttl_secs.max(1) as u64,
-                // The worker never forces — losing converts are deferred to a
+                // The worker never forces - losing converts are deferred to a
                 // later tick. Only an explicit manual request may override.
                 force: false,
             },
@@ -325,8 +325,8 @@ pub struct ConversionInput {
     pub min_notional_usd: Decimal,
     /// Break-even reference price (cost basis of held lots, or the operator's
     /// per-asset floor). When `Some`, the convert only fires if the current
-    /// bid clears `reference × (1 + fee + safety) / (1 − fee)`. When `None`
-    /// and not `force`d, the convert is skipped — we won't blind-sell an
+    /// bid clears `reference x (1 + fee + safety) / (1 - fee)`. When `None`
+    /// and not `force`d, the convert is skipped - we won't blind-sell an
     /// asset whose cost we can't establish.
     pub reference_price: Option<Decimal>,
     /// Venue taker fee in bps, used in the break-even math.
@@ -347,9 +347,9 @@ pub struct ConversionInput {
 /// How a conversion crosses the book.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ConvertStyle {
-    /// Market sell — immediate, pays the taker fee, crosses the spread.
+    /// Market sell - immediate, pays the taker fee, crosses the spread.
     Market,
-    /// Post-only limit at break-even — earns the maker rate and never sells
+    /// Post-only limit at break-even - earns the maker rate and never sells
     /// below break-even, but only fills if the book reaches the price.
     Maker,
 }
@@ -366,7 +366,7 @@ impl ConvertStyle {
 
 /// Per-unit sell price the bid must reach before a conversion is non-losing.
 /// Mirrors `ExecutionEngine::breakeven_sell_price`: we need
-/// `bid × (1 − fee) ≥ reference × (1 + fee + safety)`, i.e. recoup the buy-
+/// `bid x (1 - fee) >= reference x (1 + fee + safety)`, i.e. recoup the buy-
 /// side fee, the sell-side fee, and the safety margin.
 fn breakeven_sell_price(
     reference: Decimal,
@@ -378,7 +378,7 @@ fn breakeven_sell_price(
     let safety = safety_bps / scale;
     let denominator = Decimal::ONE - fee;
     if denominator <= Decimal::ZERO {
-        // Fees ≥ 100% is nonsensical; guard against div-by-zero.
+        // Fees >= 100% is nonsensical; guard against div-by-zero.
         return reference * Decimal::new(2, 0);
     }
     reference * (Decimal::ONE + fee + safety) / denominator
@@ -393,9 +393,15 @@ pub fn default_taker_fee_bps(exchange_type: &ExchangeType) -> Decimal {
     let bps = match exchange_type {
         ExchangeType::BinanceSpot | ExchangeType::BinanceFutures => Decimal::new(75, 1),
         ExchangeType::OKX | ExchangeType::KuCoin | ExchangeType::GmxV2 => Decimal::new(8, 0),
+        ExchangeType::Bybit => Decimal::new(10, 0),
+        // Perp taker schedules are their own thing and materially cheaper than
+        // the same venue's spot rate: Bybit linear charges 0.055%, MEXC
+        // contracts 0.02%. The perp-spread scorer pays this four times per
+        // round trip, so borrowing the spot number would misprice every route.
         // BloFin USDT-M perp taker: 6 bps.
         ExchangeType::BloFin => Decimal::new(6, 0),
-        ExchangeType::Bybit => Decimal::new(10, 0),
+        ExchangeType::BybitFutures => Decimal::new(55, 1),
+        ExchangeType::MEXCFutures => Decimal::new(2, 0),
         ExchangeType::Coinbase => Decimal::new(25, 0),
         ExchangeType::MEXC => Decimal::new(5, 0),
         ExchangeType::CoinEx | ExchangeType::CoinW => Decimal::new(20, 0),
@@ -498,10 +504,9 @@ pub async fn execute_conversion(
         _ => None,
     };
 
-    // Break-even guard: don't realize a loss. Unless the caller forces it,
-    // only convert when the current bid clears break-even. A skip here is
-    // deliberately retryable — the next worker tick re-checks and fires once
-    // the price has recovered ("trade back when not losing").
+    // Break-even guard: unless the caller forces it, only convert when the current
+    // bid clears break-even. A skip is deliberately retryable, so the next worker
+    // tick fires once the price recovers.
     if !input.force {
         match (input.reference_price, breakeven) {
             (Some(reference), Some(breakeven)) if reference > Decimal::ZERO => {
@@ -528,7 +533,7 @@ pub async fn execute_conversion(
     }
 
     // Maker style rests a post-only limit at/above break-even (earns the
-    // maker rate, never sells at a loss). Forced converts always go market —
+    // maker rate, never sells at a loss). Forced converts always go market -
     // the user asked to convert now, accepting the taker cost.
     let use_maker = matches!(input.convert_style, ConvertStyle::Maker) && !input.force;
     let result = if use_maker {
@@ -563,7 +568,7 @@ pub async fn execute_conversion(
 }
 
 /// Rest a post-only limit SELL at `limit_price` and poll for a fill until the
-/// TTL. Returns `Some(result)` if any quantity filled (always at ≥ break-even,
+/// TTL. Returns `Some(result)` if any quantity filled (always at >= break-even,
 /// so non-losing), or `None` if nothing filled within the TTL (the order is
 /// cancelled and the caller defers to a later tick).
 async fn convert_maker(
@@ -621,7 +626,7 @@ async fn convert_maker(
         // A post-only order can only fill passively AT its resting limit, so
         // the realized price is `limit_price`. `latest.price` echoes the
         // exchange's order-price field, which after the cancel/refetch race can
-        // be stale or zero — using it would mis-record the conversion economics.
+        // be stale or zero - using it would mis-record the conversion economics.
         let fill_price = if latest.price > Decimal::ZERO {
             latest.price
         } else {
@@ -640,7 +645,7 @@ async fn convert_maker(
 }
 
 /// Build a exchange from a decrypted account row. Mirrors `to_bot_config`
-/// but for a single account — the manual convert path doesn't need a
+/// but for a single account - the manual convert path doesn't need a
 /// full BotConfig.
 pub fn build_exchange(account: &DecryptedExchangeAccount) -> Result<Arc<dyn Exchange>> {
     let exchange = ExchangeFactory::create_exchange(ExchangeConfig {
@@ -661,10 +666,12 @@ fn exchange_type_label(exchange_type: &ExchangeType) -> &'static str {
         ExchangeType::BinanceSpot => "binance_spot",
         ExchangeType::BinanceFutures => "binance_futures",
         ExchangeType::Bybit => "bybit",
+        ExchangeType::BloFin => "blofin",
+        ExchangeType::BybitFutures => "bybit_futures",
         ExchangeType::Coinbase => "coinbase",
         ExchangeType::MEXC => "mexc",
+        ExchangeType::MEXCFutures => "mexc_futures",
         ExchangeType::OKX => "okx",
-        ExchangeType::BloFin => "blofin",
         ExchangeType::Kraken => "kraken",
         ExchangeType::KrakenFutures => "kraken_futures",
         ExchangeType::KuCoin => "kucoin",
@@ -715,7 +722,7 @@ pub struct ManualConvertResult {
     pub failure_reason: Option<String>,
 }
 
-/// Convenience wrapper for the manual /convert API handler — looks up the
+/// Convenience wrapper for the manual /convert API handler - looks up the
 /// account, instantiates a exchange, runs `execute_conversion`, and writes
 /// the ledger row. `force` bypasses the break-even guard (the user explicitly
 /// asked to convert anyway, accepting a possible loss).
@@ -764,7 +771,7 @@ pub async fn manual_convert(
     let target_upper = target_stable.to_uppercase();
 
     // Same reference resolution as the worker: cost basis, else operator floor.
-    // (Manual convert ignores the min-hold-age gate — the user asked explicitly.)
+    // (Manual convert ignores the min-hold-age gate - the user asked explicitly.)
     let reference_price = match pg.held_basis_summary(user_id, &from_upper).await {
         Ok(Some(held)) => Some(held.cost_basis),
         Ok(None) => settings
@@ -785,7 +792,7 @@ pub async fn manual_convert(
             from_asset: from_upper.clone(),
             amount,
             target_stable: target_upper.clone(),
-            // Manual convert bypasses the dollar threshold — operator has
+            // Manual convert bypasses the dollar threshold - operator has
             // explicitly asked to lock in this amount.
             threshold_usd: None,
             min_notional_usd: min_notional,

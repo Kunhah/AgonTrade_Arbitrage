@@ -17,16 +17,28 @@ pub trait Venue: Send + Sync {
     async fn place_order(&self, order: OrderRequest) -> Result<OrderAck>;
     async fn balances(&self) -> Result<Vec<Balance>>;
 
-    /// True when this venue trades a **derivative** market (perpetual/dated
-    /// futures) rather than spot. An instant cross-venue arb against a
+    /// True when this venue trades a **derivative** market (perpetual futures,
+    /// dated futures) rather than spot. An instant cross-venue arb against a
     /// derivative leg is not an arb at all: the price gap vs spot is the
     /// *basis* (compensated by funding), a "buy" opens a position instead of
-    /// acquiring the asset, and the gap is only realized at convergence —
+    /// acquiring the asset, and the gap is only realized at convergence -
     /// booking it as completed round-trip profit repeatedly mints fake P&L.
     /// The aggregator therefore excludes derivative venues from instant
     /// taker/maker pairing (basis capture is the carry strategy's job).
     /// Defaults to spot.
     fn is_derivative(&self) -> bool {
+        false
+    }
+
+    /// True when this venue is an **AMM** - a liquidity pool priced by a curve
+    /// rather than an order book.
+    ///
+    /// Two things follow, and both are load-bearing: a pool can never be the
+    /// resting leg of a maker-then-hedge trade, and a pool's unchanged price is
+    /// not evidence of a stale feed. See
+    /// [`crate::exchanges::traits::ExchangeType::is_amm`] for why each matters.
+    /// Defaults to false, so only the pool adapters have to say otherwise.
+    fn is_amm(&self) -> bool {
         false
     }
 
@@ -44,15 +56,25 @@ pub trait Venue: Send + Sync {
     /// `symbol`. Returns `None` when the underlying adapter doesn't support
     /// depth or the venue rejected the request. Consumed by the shadow /
     /// backtest fill simulator to walk the book for realistic slippage and
-    /// partial fills — the real trading path doesn't need it.
+    /// partial fills - the real trading path doesn't need it.
     async fn order_book(&self, _symbol: &Symbol, _depth: u32) -> Option<OrderBookSnapshot> {
         None
+    }
+
+    /// Whether this venue can serve [`Self::order_book`] at all, as opposed
+    /// to being able to serve it *right now*. `order_book` answers `None`
+    /// for both, which is fine for the fill simulator (it just falls back to
+    /// top-of-book) but not for a strategy that cannot function without
+    /// depth: there, "this adapter has no depth endpoint" is a wiring fault
+    /// the operator must see, while "the request failed" is a retry.
+    fn supports_order_book(&self) -> bool {
+        false
     }
 
     /// Fetch live trading filters (`stepSize`, `tickSize`, `minNotional`,
     /// `minQty`) for `symbol` from the underlying venue. Returns `None`
     /// when the adapter doesn't support filter fetching or the venue
-    /// rejected the request — callers must then fall back to the
+    /// rejected the request - callers must then fall back to the
     /// family-based defaults in [`crate::config`].
     async fn get_symbol_filters(&self, _symbol: &Symbol) -> Option<SymbolFilters> {
         None
@@ -75,7 +97,7 @@ pub trait Venue: Send + Sync {
     }
 
     /// Post a resting **post-only (maker)** limit order and return as soon
-    /// as the venue accepts it — without waiting for a fill. Used by the
+    /// as the venue accepts it - without waiting for a fill. Used by the
     /// maker-then-hedge path; the caller then polls [`Self::poll_order`]
     /// until the order fills, the book moves away, or a TTL expires, and
     /// cancels via [`Self::cancel_resting_order`]. The default
@@ -99,7 +121,7 @@ pub trait Venue: Send + Sync {
     }
 
     /// Cancel a resting order by id. Idempotent from the caller's point of
-    /// view — a "not found / already gone" response should resolve to
+    /// view - a "not found / already gone" response should resolve to
     /// `Ok(())`. Defaults to an error for adapters without maker support.
     async fn cancel_resting_order(&self, _symbol: &Symbol, _order_id: &str) -> Result<()> {
         Err(anyhow!(

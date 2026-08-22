@@ -4,13 +4,13 @@
 //! ([`PolymarketLiveConfig::from_env`]). That is fine for the platform's own
 //! trading, but a *per-user* bot must never trade from the house wallet or from
 //! another user's authority. This module answers, for one `user_id`, "what live
-//! authority — if any — may this bot use?", and resolves it into a
+//! authority - if any - may this bot use?", and resolves it into a
 //! [`PolymarketLiveConfig`] whose **funder is the user's own deposit wallet**
 //! while the **signer stays the platform session key** (non-custodial: the
 //! session key can trade the deposit wallet but cannot withdraw from it).
 //!
 //! The cardinal rule: **no silent fallback to the house wallet.** A user who
-//! hasn't completed the "approve once" delegation simply doesn't trade live —
+//! hasn't completed the "approve once" delegation simply doesn't trade live -
 //! their bot stays paper. Trading one user's funds under another's intent, or
 //! the house's funds under a user's, is the exact failure this prevents.
 //!
@@ -27,7 +27,7 @@ use crate::exchanges::polymarket_sign::{self as sign, SignatureType};
 pub enum AuthorityDecision {
     /// Trade live for this user against their own deposit wallet.
     Delegated { deposit_wallet: String },
-    /// No live authority — stay paper. Carries why, for telemetry.
+    /// No live authority - stay paper. Carries why, for telemetry.
     Paper(PaperReason),
 }
 
@@ -57,7 +57,7 @@ impl PaperReason {
 
 /// Pure decision: given whether a house config exists, whether live is enabled,
 /// and the user's active delegation (deposit wallet + signature type), decide
-/// the authority. No I/O — the whole policy is testable here.
+/// the authority. No I/O - the whole policy is testable here.
 pub fn decide(
     house_present: bool,
     live_enabled: bool,
@@ -87,7 +87,7 @@ pub fn decide(
 /// delegation from the DB; never falls back to the house wallet.
 ///
 /// A returned config still won't place a live order unless the bot is non-paper
-/// AND `delegation_verified` is set on the config (the ERC-7739 signing gate) —
+/// AND `delegation_verified` is set on the config (the ERC-7739 signing gate) -
 /// this only decides *whose* authority, not whether the signing path is proven.
 pub async fn live_config_for(user_id: &str, pg: &PgClient) -> Option<PolymarketLiveConfig> {
     let house = PolymarketLiveConfig::from_env();
@@ -109,7 +109,7 @@ pub async fn live_config_for(user_id: &str, pg: &PgClient) -> Option<PolymarketL
                     tracing::warn!(
                         user = user_id,
                         ?error,
-                        "polymarket: bad deposit wallet in delegation — staying paper"
+                        "polymarket: bad deposit wallet in delegation - staying paper"
                     );
                     None
                 }
@@ -119,7 +119,7 @@ pub async fn live_config_for(user_id: &str, pg: &PgClient) -> Option<PolymarketL
             tracing::debug!(
                 user = user_id,
                 reason = reason.as_str(),
-                "polymarket: no live authority — paper"
+                "polymarket: no live authority - paper"
             );
             None
         }
@@ -152,7 +152,7 @@ mod tests {
     #[test]
     fn no_delegation_never_falls_back_to_house() {
         // The cardinal rule: a user without a delegation does NOT trade the
-        // house wallet — they stay paper.
+        // house wallet - they stay paper.
         assert_eq!(
             decide(true, true, None),
             AuthorityDecision::Paper(PaperReason::NoDelegation)
@@ -171,7 +171,7 @@ mod tests {
 
     #[test]
     fn an_unsupported_signature_type_is_paper() {
-        // e.g. a legacy proxy (type 1) — this executor only signs POLY_1271.
+        // e.g. a legacy proxy (type 1) - this executor only signs POLY_1271.
         assert_eq!(
             decide(true, true, Some(("0xwallet".into(), 1))),
             AuthorityDecision::Paper(PaperReason::UnsupportedSignatureType(1))

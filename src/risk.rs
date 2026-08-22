@@ -10,7 +10,7 @@ use crate::domain::{ArbOpportunity, ExecutionFeedback, ExecutionStatus, Symbol};
 
 /// Pre-trade risk limits. A zero value means "no limit" for that field, so
 /// an unconfigured profile keeps today's behavior. Limits are denominated in
-/// the quote currency (typically USDT) — the controller treats `buy_price *
+/// the quote currency (typically USDT) - the controller treats `buy_price *
 /// quantity` as the trade's USD-equivalent notional.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RiskConfig {
@@ -172,7 +172,7 @@ fn trade_notional(opportunity: &ArbOpportunity) -> Decimal {
 
 fn realized_usd(feedback: &ExecutionFeedback, notional: Decimal) -> Decimal {
     let edge_bps = feedback.realized_edge_bps.unwrap_or_default();
-    // Prefer the actually-filled notional (executed buy price × filled qty) over
+    // Prefer the actually-filled notional (executed buy price x filled qty) over
     // the reserved notional: an IOC buy can partially fill, and applying the
     // per-unit edge to the full reserved size would overstate the P&L. Fall back
     // to the reservation when the executed price isn't known.
@@ -187,13 +187,10 @@ fn realized_usd(feedback: &ExecutionFeedback, notional: Decimal) -> Decimal {
         ExecutionStatus::Success
         | ExecutionStatus::BuyOnlyHedged
         | ExecutionStatus::SellOnlyHedged => pnl,
-        // For hard failures the realized edge was None; treat as zero, not
-        // as an unbounded loss. Operators get loss visibility through the
-        // hedged/buy_only/sell_only outcomes which carry a real number.
-        // `Skipped` (no fills at all) and `BuyOnlyHeld` (open inventory we
-        // haven't closed yet) are also zero-PnL events at this point —
-        // the held inventory's PnL is realized when a future trade
-        // consumes it, not now.
+        // For hard failures the realized edge was None; treat it as zero rather than an
+        // unbounded loss, since the hedged/buy_only/sell_only outcomes carry the real
+        // number. Skipped and BuyOnlyHeld are zero-PnL here too: held inventory's PnL is
+        // realized when a future trade consumes it.
         ExecutionStatus::Failed | ExecutionStatus::Skipped | ExecutionStatus::BuyOnlyHeld => {
             Decimal::ZERO
         }
@@ -220,7 +217,7 @@ pub fn is_today(day: DateTime<Utc>) -> bool {
 
 /// Helper used by the runtime to decide whether any non-testnet exchange
 /// will see real orders. Live mode should be off whenever every leg is
-/// testnet — but operators can also force it off via env to disable real
+/// testnet - but operators can also force it off via env to disable real
 /// execution globally.
 #[derive(Debug, Clone, Copy)]
 pub enum LiveModeDecision {
@@ -276,6 +273,7 @@ mod tests {
             net_edge_bps: dec!(8),
             buy_fee_bps: dec!(1),
             sell_fee_bps: dec!(1),
+            gas_cost_bps: Decimal::ZERO,
             slippage_tolerance_bps: dec!(0),
             max_quote_age: std::time::Duration::from_secs(1),
             price_scale: 2,

@@ -1,6 +1,5 @@
 use crate::exchanges::http_client::{
-    build_low_latency_client, fmt_decimal_wire, parse_binance_filters, parse_book_ticker_array,
-    parse_level_pairs,
+    build_low_latency_client, fmt_decimal_wire, parse_binance_filters, parse_level_pairs,
 };
 use crate::exchanges::traits::*;
 use crate::exchanges::websocket_manager::*;
@@ -42,7 +41,7 @@ fn parse_binance_order_status(value: &str) -> OrderStatus {
 
 /// Cap on the WebSocket order attempt before falling back to REST. The WS
 /// path is faster on the happy path but we don't want a stalled connection
-/// to sink the whole order — REST is fine as a backstop within ~200 ms.
+/// to sink the whole order - REST is fine as a backstop within ~200 ms.
 const WS_ORDER_PLACE_TIMEOUT: Duration = Duration::from_millis(200);
 
 #[derive(Deserialize)]
@@ -72,10 +71,11 @@ impl BinanceSpotExchange {
             client: build_low_latency_client(),
             api_key,
             secret_key,
-            // Adopt the latency optimizer's fastest measured mirror when CEX
-            // endpoint auto-adoption is enabled; otherwise the canonical host.
-            base_url: crate::latency::resolve_cex_base_url(
-                "binance_spot",
+            // Adopt the fastest reachable Binance host raced at startup
+            // (api-gcp / api1..4 vary by deploy region); falls back to the
+            // canonical host when racing is disabled or hasn't run.
+            base_url: crate::exchanges::endpoints::resolve_base_url(
+                ExchangeType::BinanceSpot,
                 "https://api.binance.com",
             ),
             ws_api_url: "wss://ws-api.binance.com:443/ws-api/v3".to_string(),
@@ -126,7 +126,7 @@ impl BinanceSpotExchange {
 
         let signature = self.generate_signature(&query_string);
         // Binance always accepts the signed query in the URL regardless of
-        // method — keeping it there means the same code path works for GET,
+        // method - keeping it there means the same code path works for GET,
         // POST, and DELETE endpoints alike.
         let url = format!(
             "{}/api/v3/{}?{}&signature={}",
@@ -139,10 +139,9 @@ impl BinanceSpotExchange {
             .send()
             .await?;
 
-        // Binance error responses come back as JSON `{"code": -123, "msg": "..."}`
-        // with HTTP 4xx; the previous decode would silently surface "error
-        // decoding response body" when the body was HTML (e.g. a 405). Read
-        // the body as text first so we can produce a useful error.
+        // Binance error responses are JSON {"code", "msg"} with HTTP 4xx. Read the body
+        // as text first so an HTML body (e.g. a 405) doesn't collapse into a useless
+        // "error decoding response body".
         let status = response.status();
         let body = response.text().await?;
         let json: Value = serde_json::from_str(&body).map_err(|_| {
@@ -171,7 +170,7 @@ impl BinanceSpotExchange {
             OrderSide::Sell => "SELL",
         };
 
-        // Same `(order_type, time_in_force)` → Binance `(type, timeInForce)`
+        // Same `(order_type, time_in_force)` -> Binance `(type, timeInForce)`
         // resolution as the REST path; see place_order for the rationale.
         let is_post_only = matches!(order.order_type, OrderType::Limit)
             && matches!(order.time_in_force, Some(TimeInForce::PostOnly));
@@ -211,7 +210,7 @@ impl BinanceSpotExchange {
         params.sort_by(|left, right| left.0.cmp(&right.0));
 
         // Sign over the canonical query string, then build the JSON params
-        // map directly — the previous version round-tripped through a query
+        // map directly - the previous version round-tripped through a query
         // string and re-parsed it, which is wasted work on the order path.
         let query_string = params
             .iter()
@@ -273,10 +272,8 @@ impl BinanceSpotExchange {
             }
 
             let result = &response["result"];
-            // Same orderId-validation guard as the REST path. The WS API's
-            // `result.orderId` is a number when the order placed, missing
-            // when it didn't — a bare `.to_string()` would silently yield
-            // `"null"` and leak an invalid id to the executor.
+            // Same orderId guard as the REST path: result.orderId is missing when the order
+            // didn't place, and a bare .to_string() would yield "null".
             let order_id = result
                 .get("orderId")
                 .and_then(|value| {
@@ -336,7 +333,7 @@ impl Exchange for BinanceSpotExchange {
         &self,
         symbol: &str,
     ) -> ExchangeResult<crate::venue_filters::SymbolFilters> {
-        // Querying with `?symbol=…` returns a tightly-scoped response so we
+        // Querying with `?symbol=...` returns a tightly-scoped response so we
         // don't have to scan ~2000 symbol entries. Binance returns a `symbols`
         // array of length 1 either way.
         let url = format!("{}/api/v3/exchangeInfo?symbol={}", self.base_url, symbol);
@@ -348,6 +345,31 @@ impl Exchange for BinanceSpotExchange {
         parse_binance_filters(entry)
     }
 
+    fn supports_batch_quotes(&self) -> bool {
+        true
+    }
+
+    async fn get_market_data_batch(
+        &self,
+        _symbols: &[String],
+    ) -> ExchangeResult<HashMap<String, MarketData>> {
+        // No `symbol` param -> Binance returns the full book-ticker array in one
+        // request (weight 4) instead of one weighted call per symbol. The
+        // caller filters down to the symbols it cares about.
+        let url = format!("{}/api/v3/ticker/bookTicker", self.base_url);
+        let response: Value = self.client.get(&url).send().await?.json().await?;
+        let map = crate::exchanges::http_client::parse_book_ticker_array(&response);
+        if map.is_empty() {
+            // An error envelope (rate limit, maintenance) deserializes to a JSON
+            // object, not an array -> empty map. Surface it so the polling loop
+            // counts a failed tick and backs off.
+            return Err(
+                format!("binance bookTicker batch: empty/invalid response ({response})").into(),
+            );
+        }
+        Ok(map)
+    }
+
     async fn get_market_data(&self, symbol: &str) -> ExchangeResult<MarketData> {
         let url = format!(
             "{}/api/v3/ticker/bookTicker?symbol={}",
@@ -355,11 +377,9 @@ impl Exchange for BinanceSpotExchange {
         );
         let response: Value = self.client.get(&url).send().await?.json().await?;
 
-        // bookTicker returns bidPrice/askPrice/bidQty/askQty only — there is no
-        // `price` field. We synthesize one from the midpoint so downstream code
-        // (which only consumes bid_price/ask_price) keeps working, and we
-        // surface a real error instead of panicking when Binance returns an
-        // error envelope (rate limit, bad symbol, etc.) that lacks these keys.
+        // bookTicker has no price field, so synthesize one from the midpoint for
+        // downstream code. Surface a real error rather than panicking when Binance
+        // returns an error envelope lacking these keys.
         let bid_price: Decimal = response
             .get("bidPrice")
             .and_then(Value::as_str)
@@ -381,21 +401,8 @@ impl Exchange for BinanceSpotExchange {
         })
     }
 
-    fn supports_batch_quotes(&self) -> bool {
+    fn supports_order_book(&self) -> bool {
         true
-    }
-
-    async fn get_market_data_batch(
-        &self,
-        _symbols: &[String],
-    ) -> ExchangeResult<HashMap<String, MarketData>> {
-        // Called with no `symbol` param, bookTicker returns the *entire* book
-        // for every spot symbol in one request — one REST call replaces N
-        // per-symbol calls. We ignore `_symbols` and let the caller pick out
-        // the ones it tracks from the returned map.
-        let url = format!("{}/api/v3/ticker/bookTicker", self.base_url);
-        let response: Value = self.client.get(&url).send().await?.json().await?;
-        Ok(parse_book_ticker_array(&response))
     }
 
     async fn get_order_book(&self, symbol: &str, depth: u32) -> ExchangeResult<OrderBookData> {
@@ -429,11 +436,9 @@ impl Exchange for BinanceSpotExchange {
                 OrderSide::Sell => "SELL".to_string(),
             },
         );
-        // Binance models post-only as a separate order type (`LIMIT_MAKER`),
-        // not as a `timeInForce` value, and rejects `timeInForce` on
-        // post-only / market orders. We resolve `(order_type, time_in_force)`
-        // into Binance's `(type, timeInForce)` pair here so callers don't
-        // have to know that wire detail.
+        // Binance models post-only as a separate order type (LIMIT_MAKER) rather than a
+        // timeInForce value, and rejects timeInForce on post-only / market orders.
+        // Resolve the (type, timeInForce) pair here so callers don't carry that detail.
         let is_post_only = matches!(order.order_type, OrderType::Limit)
             && matches!(order.time_in_force, Some(TimeInForce::PostOnly));
         let binance_type = if is_post_only {
@@ -447,10 +452,8 @@ impl Exchange for BinanceSpotExchange {
         };
         params.insert("type".to_string(), binance_type.to_string());
         if matches!(order.order_type, OrderType::Limit) && !is_post_only {
-            // Binance requires `timeInForce` on plain LIMIT orders. Default
-            // to GTC if the caller didn't specify, matching Binance's own
-            // documented default and preserving prior behaviour for callers
-            // that omitted it.
+            // Binance requires timeInForce on plain LIMIT orders; default to GTC, matching
+            // Binance's own documented default.
             let tif = match order.time_in_force.clone().unwrap_or(TimeInForce::GTC) {
                 TimeInForce::GTC => "GTC",
                 TimeInForce::IOC => "IOC",
@@ -469,10 +472,8 @@ impl Exchange for BinanceSpotExchange {
             .signed_request(reqwest::Method::POST, "order", &mut params)
             .await?;
 
-        // `signed_request` only catches HTTP-level errors. A 200 with a
-        // venue-level rejection still has a missing or non-string orderId,
-        // and a bare `.to_string()` on the missing Value yields the literal
-        // `"null"` — surface that as Err instead of leaking an invalid id.
+        // signed_request only catches HTTP-level errors. A 200 with a venue-level
+        // rejection has no orderId, and .to_string() on the missing Value yields "null".
         let order_id = response
             .get("orderId")
             .and_then(|value| {
@@ -506,15 +507,13 @@ impl Exchange for BinanceSpotExchange {
     }
 
     async fn place_order_fast(&self, order: OrderRequest) -> ExchangeResult<OrderResponse> {
-        // The WS order channel is faster but only useful for limit orders
-        // that have a price; market orders fall through to REST. Both IOC
-        // (taker arb leg) and PostOnly (future maker leg) benefit from the
-        // lower latency, so we don't gate on a specific TIF here.
+        // The WS order channel is faster but needs a price, so market orders fall
+        // through to REST. Both IOC and PostOnly benefit, so don't gate on a TIF.
         let is_fast_limit = matches!(order.order_type, OrderType::Limit) && order.price.is_some();
 
         if is_fast_limit {
             // Bound the WebSocket attempt so a stalled connection can't sink
-            // the whole place_order — REST is the backstop and 200 ms is
+            // the whole place_order - REST is the backstop and 200 ms is
             // comfortably above p99 for a healthy ws-api session.
             if let Ok(Ok(response)) = timeout(
                 WS_ORDER_PLACE_TIMEOUT,
@@ -563,12 +562,9 @@ impl Exchange for BinanceSpotExchange {
             quantity: response["origQty"].as_str().unwrap_or("0").parse()?,
             filled_quantity: response["executedQty"].as_str().unwrap_or("0").parse()?,
             price: response["price"].as_str().unwrap_or("0").parse()?,
-            // Map Binance Spot's order status field — load-bearing for the
-            // exchange_adapter polling loop that distinguishes "still
-            // pending" (status=New, keep polling) from "definitive"
-            // (filled / canceled / rejected / expired). Without this
-            // mapping the polling loop spins for its full 200ms budget on
-            // every order and then redundantly calls cancel_order.
+            // Load-bearing for the exchange_adapter polling loop, which distinguishes still
+            // pending (New, keep polling) from definitive. Without it the loop spins for its
+            // full 200ms budget on every order and then redundantly cancels.
             status: parse_binance_order_status(response["status"].as_str().unwrap_or("")),
             created_at: chrono::Utc::now(),
         })
@@ -674,7 +670,7 @@ impl Exchange for BinanceSpotExchange {
                 }
                 match connect_with_retry_binance(&ws_url).await {
                     Ok((ws_stream, _)) => {
-                        println!("✅ Connected to Binance Spot WebSocket: {}", stream_name);
+                        println!("Connected to Binance Spot WebSocket: {}", stream_name);
                         let (mut write, mut read) = ws_stream.split();
 
                         let mut last_ping = tokio::time::Instant::now();
@@ -698,7 +694,7 @@ impl Exchange for BinanceSpotExchange {
                                                 };
 
                                                 if signal_sender.send(signal).is_err() {
-                                                    println!("❌ Signal sender closed for bot {}", bot_id);
+                                                    println!("Signal sender closed for bot {}", bot_id);
                                                     return;
                                                 }
                                                 }
@@ -707,7 +703,7 @@ impl Exchange for BinanceSpotExchange {
                                         Some(Ok(Message::Ping(payload))) => {
                                             binance_wait_for_send_slot(&mut last_send_at).await;
                                             if let Err(e) = write.send(Message::Pong(payload)).await {
-                                                println!("⚠️ Failed to send pong: {}", e);
+                                                println!("Failed to send pong: {}", e);
                                                 break;
                                             }
                                         }
@@ -716,11 +712,11 @@ impl Exchange for BinanceSpotExchange {
                                             break;
                                         }
                                         Some(Err(e)) => {
-                                            println!("⚠️ WebSocket error: {}", e);
+                                            println!("WebSocket error: {}", e);
                                             break;
                                         }
                                         None => {
-                                            println!("⚠️ WebSocket stream ended");
+                                            println!("WebSocket stream ended");
                                             break;
                                         }
                                         _ => {}
@@ -730,7 +726,7 @@ impl Exchange for BinanceSpotExchange {
                                 _ = tokio::time::sleep_until(last_ping + ping_interval) => {
                                     binance_wait_for_send_slot(&mut last_send_at).await;
                                     if let Err(e) = send_ping(&mut write).await {
-                                        println!("⚠️ Failed to send ping: {}", e);
+                                        println!("Failed to send ping: {}", e);
                                         break;
                                     }
                                     last_ping = tokio::time::Instant::now();
@@ -741,7 +737,7 @@ impl Exchange for BinanceSpotExchange {
                         println!("🔄 Reconnecting Binance Spot WebSocket...");
                     }
                     Err(e) => {
-                        println!("❌ Failed to connect to Binance Spot WebSocket: {}", e);
+                        println!("Failed to connect to Binance Spot WebSocket: {}", e);
                         tokio::time::sleep(tokio::time::Duration::from_secs(5)).await;
                     }
                 }
@@ -749,6 +745,25 @@ impl Exchange for BinanceSpotExchange {
         });
 
         Ok(())
+    }
+
+    async fn start_quote_websocket_batch(
+        &self,
+        symbols: &[String],
+        signal_sender: broadcast::Sender<QuoteSignal>,
+    ) -> ExchangeResult<bool> {
+        if symbols.is_empty() {
+            return Ok(false);
+        }
+        // One combined connection for the whole spot universe instead of a
+        // socket per symbol - see `start_binance_combined_book_ticker`.
+        start_binance_combined_book_ticker(
+            "wss://stream.binance.com:9443",
+            symbols,
+            ExchangeType::BinanceSpot,
+            signal_sender,
+        );
+        Ok(true)
     }
 
     async fn start_quote_websocket(
@@ -778,10 +793,8 @@ impl Exchange for BinanceSpotExchange {
                                 msg = read.next() => {
                                     match msg {
                                         Some(Ok(Message::Text(text))) => {
-                                            // Borrow the four price/size strings directly out of
-                                            // the message buffer instead of building a full Value
-                                            // tree per tick — this is the single hottest parse in
-                                            // the bot.
+                                            // Borrow the four price/size strings straight out of the message buffer rather
+                                            // than building a Value tree per tick; this is the hottest parse in the bot.
                                             if let Ok(parsed) = serde_json::from_str::<BookTickerMsg>(&text) {
                                                 if let (Ok(bid_price), Ok(ask_price), Ok(bid_size), Ok(ask_size)) = (
                                                     parsed.b.parse(),
@@ -831,26 +844,6 @@ impl Exchange for BinanceSpotExchange {
         });
 
         Ok(())
-    }
-
-    /// Collapse the whole symbol universe onto a few combined sockets instead of
-    /// one connection per symbol. Returns `true` (handled) so the orchestrator
-    /// skips the per-symbol path.
-    async fn start_quote_websocket_batch(
-        &self,
-        exchange_symbols: &[String],
-        signal_sender: broadcast::Sender<QuoteSignal>,
-    ) -> ExchangeResult<bool> {
-        if exchange_symbols.is_empty() {
-            return Ok(false);
-        }
-        start_binance_combined_book_ticker(
-            "wss://stream.binance.com:9443",
-            exchange_symbols,
-            ExchangeType::BinanceSpot,
-            signal_sender,
-        );
-        Ok(true)
     }
 
     async fn stop_kline_websocket(

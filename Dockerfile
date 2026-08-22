@@ -1,3 +1,4 @@
+# syntax=docker/dockerfile:1.7
 FROM rust:1-bookworm AS builder
 
 WORKDIR /app
@@ -10,7 +11,16 @@ COPY security ./security
 # include_str!() in database/postgres.rs reads this at compile time.
 COPY migrations ./migrations
 
-RUN cargo build --release --bin epochalquant_arbitrage
+# The crate registry and the build directory live in BuildKit cache mounts, so
+# a source-only change reuses every already-downloaded crate and every already
+# -compiled dependency instead of re-fetching and rebuilding the world. The
+# mounts are not part of the image layer, so the binary has to be copied out
+# of /app/target inside this same RUN - after the step ends the mount is gone.
+RUN --mount=type=cache,target=/usr/local/cargo/registry,sharing=locked \
+    --mount=type=cache,target=/usr/local/cargo/git,sharing=locked \
+    --mount=type=cache,target=/app/target,sharing=locked \
+    cargo build --release --bin epochalquant_arbitrage \
+    && cp /app/target/release/epochalquant_arbitrage /usr/local/bin/epochalquant_arbitrage
 
 FROM debian:bookworm-slim AS runner
 
@@ -26,7 +36,7 @@ ENV ARB_RUN_MODE=service
 ENV ARB_API_BIND=0.0.0.0:8090
 ENV RUST_LOG=epochalquant_arbitrage=info
 
-COPY --from=builder /app/target/release/epochalquant_arbitrage /usr/local/bin/epochalquant_arbitrage
+COPY --from=builder /usr/local/bin/epochalquant_arbitrage /usr/local/bin/epochalquant_arbitrage
 
 EXPOSE 8090
 

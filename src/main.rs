@@ -9,8 +9,7 @@ use tracing_subscriber::EnvFilter;
 async fn main() -> Result<()> {
     tracing_subscriber::fmt()
         .with_env_filter(
-            EnvFilter::try_from_default_env()
-                .unwrap_or_else(|_| EnvFilter::new("epochalquant_arbitrage=info")),
+            EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("epochalquant_arbitrage=info")),
         )
         .with_target(false)
         .compact()
@@ -52,7 +51,7 @@ async fn main() -> Result<()> {
             })?;
             backtest::run(config)
         }
-        // Pure file transform — needs no profile/venues, just the CSV paths.
+        // Pure file transform - needs no profile/venues, just the CSV paths.
         "import" => import::run(),
         // Phase-1 live-path verification: one tiny order through a throwaway
         // wallet to prove signing + settlement against the real venue. Hard-
@@ -65,20 +64,29 @@ async fn main() -> Result<()> {
         // Read-only standalone discovery. Useful for validating public venue
         // coverage before running the full service; needs no DB or API keys.
         "screen-stablecoins" => {
-            let snapshot =
-                epochalquant_arbitrage::stablecoin_screener::StablecoinScreener::from_env()
-                    .screen_once()
-                    .await;
+            let snapshot = epochalquant_arbitrage::stablecoin_screener::StablecoinScreener::from_env()
+                .screen_once()
+                .await;
             println!("{}", serde_json::to_string_pretty(&snapshot)?);
             Ok(())
         }
         // Read-only cross-exchange volatile spot discovery. Requires no DB,
         // API keys, balances, or trading profile and never places an order.
         "screen-volatile" => {
-            let snapshot =
-                epochalquant_arbitrage::stablecoin_screener::VolatileScreener::from_env()
-                    .screen_once()
-                    .await;
+            let snapshot = epochalquant_arbitrage::stablecoin_screener::VolatileScreener::from_env()
+                .screen_once()
+                .await;
+            println!("{}", serde_json::to_string_pretty(&snapshot)?);
+            Ok(())
+        }
+        // Read-only cross-venue perpetual discovery. Needs no DB, keys, or
+        // profile. One cycle can never *qualify* a route - every pair's
+        // baseline starts cold and warming it is the whole discipline - so use
+        // this to confirm venue reachability and see the raw spreads.
+        "screen-perp-spread" => {
+            let snapshot = epochalquant_arbitrage::perp_spread_screener::PerpSpreadScreener::from_env()
+                .screen_once()
+                .await;
             println!("{}", serde_json::to_string_pretty(&snapshot)?);
             Ok(())
         }

@@ -36,7 +36,7 @@ pub struct StoredArbitrageProfile {
     pub updated_at_ms: i64,
 }
 
-/// Opportunity detected by the strategy. Append-only — one row per detection.
+/// Opportunity detected by the strategy. Append-only - one row per detection.
 #[derive(Debug, Clone)]
 pub struct OpportunityRecord {
     pub user_id: String,
@@ -52,7 +52,7 @@ pub struct OpportunityRecord {
     pub detected_at: DateTime<Utc>,
 }
 
-/// Executed trade attempt. Append-only — one row per execution outcome
+/// Executed trade attempt. Append-only - one row per execution outcome
 /// (success, hedged failure, or hard failure).
 #[derive(Debug, Clone)]
 pub struct TradeRecord {
@@ -84,12 +84,12 @@ pub struct StoredAutoSweepSettings {
     pub target_stable: String,
     pub threshold_usd: Decimal,
     pub min_notional_usd: Decimal,
-    /// `{asset_upper: amount}` — amounts the operator wants left on the
+    /// `{asset_upper: amount}` - amounts the operator wants left on the
     /// exchange so active arbs aren't starved.
     pub min_reserves: Value,
     /// Array of asset tickers (uppercase) the sweep worker must skip.
     pub excluded_assets: Value,
-    /// `{asset_upper: price}` — per-asset minimum sell price used as the
+    /// `{asset_upper: price}` - per-asset minimum sell price used as the
     /// break-even reference when no recorded cost basis exists for that
     /// asset (e.g. a deposited balance the bot never bought).
     pub min_sell_prices: Value,
@@ -136,7 +136,7 @@ impl Default for StoredAutoSweepSettings {
     }
 }
 
-/// One conversion attempt — either a manual user request or a row produced by
+/// One conversion attempt - either a manual user request or a row produced by
 /// the auto-sweep worker. Append-only.
 #[derive(Debug, Clone)]
 pub struct ConversionRecord {

@@ -10,12 +10,12 @@
 //! ranking. So the screen ([`TraderScreen`]) refuses a wallet unless its
 //! history looks like skill rather than a lottery ticket:
 //!
-//!   * **Win rate ≥ 60%** over enough positions to mean anything.
-//!   * **Profit factor ≥ 1.5** — gross wins over gross losses. Catches the
+//!   * **Win rate >= 60%** over enough positions to mean anything.
+//!   * **Profit factor >= 1.5** - gross wins over gross losses. Catches the
 //!     wallet that wins often and loses catastrophically.
-//!   * **Consistency ≥ 70%** on recent positions — catches the wallet that was
+//!   * **Consistency >= 70%** on recent positions - catches the wallet that was
 //!     good last quarter and is bleeding now.
-//!   * **No whale trade** — refuses a wallet whose single biggest result is
+//!   * **No whale trade** - refuses a wallet whose single biggest result is
 //!     more than 30% of its total absolute PnL. This is the one-hit-wonder
 //!     filter, and it is the one that removes the most fake talent.
 //!
@@ -27,7 +27,7 @@
 //! Trades are scaled ([`CopyConfig::size_scale`]), capped per trade, floored at
 //! the venue minimum, and padded for slippage in the direction that actually
 //! costs us (pay up when buying, accept less when selling). A copy that would
-//! land below Polymarket's \$1 minimum is skipped rather than rounded up —
+//! land below Polymarket's \$1 minimum is skipped rather than rounded up -
 //! rounding up would silently take more risk than configured.
 //!
 //! Detection is always on; execution needs the operator credentials plus
@@ -57,9 +57,9 @@ pub struct TraderScreen {
     pub min_win_rate: Decimal,
     /// Minimum leaderboard PnL, in USD.
     pub min_pnl_usd: Decimal,
-    /// Minimum number of positions — below this, win rate is noise.
+    /// Minimum number of positions - below this, win rate is noise.
     pub min_positions: usize,
-    /// Gross wins ÷ gross losses.
+    /// Gross wins / gross losses.
     pub min_profit_factor: Decimal,
     /// Fraction of the most recent positions that are profitable.
     pub min_consistency: Decimal,
@@ -96,7 +96,7 @@ pub struct CopyConfig {
     pub size_scale: Decimal,
     /// Hard cap on one copied trade, in USD.
     pub max_size_per_trade_usd: Decimal,
-    /// Ignore source trades smaller than this — small trades from a big wallet
+    /// Ignore source trades smaller than this - small trades from a big wallet
     /// are usually noise or fee farming, not conviction.
     pub min_source_trade_usd: Decimal,
     /// Price padding, as a fraction.
@@ -180,8 +180,8 @@ impl CopyConfig {
 pub struct TraderStats {
     pub positions: usize,
     pub win_rate: Decimal,
-    /// Gross wins ÷ gross losses. `None` when the wallet has no losses at all
-    /// — an undefined ratio, not an infinitely good one.
+    /// Gross wins / gross losses. `None` when the wallet has no losses at all
+    /// - an undefined ratio, not an infinitely good one.
     pub profit_factor: Option<Decimal>,
     pub consistency: Decimal,
     /// Largest single |PnL| as a fraction of total |PnL|.
@@ -231,7 +231,7 @@ pub fn compute_stats(positions: &[DataPosition], consistency_window: usize) -> T
         } else if pnl < Decimal::ZERO {
             gross_losses += abs;
         }
-        // Exactly-zero PnL counts as neither a win nor a loss — it is usually
+        // Exactly-zero PnL counts as neither a win nor a loss - it is usually
         // an unfilled or dust position, and counting it either way skews a
         // small sample.
     }
@@ -285,7 +285,7 @@ pub struct Qualification {
 /// Apply the screen to one leaderboard entry and its position history.
 ///
 /// Every gate is evaluated (not short-circuited) so the rejection record shows
-/// *all* the reasons — a wallet failing one gate is a near miss, one failing
+/// *all* the reasons - a wallet failing one gate is a near miss, one failing
 /// four is not, and that difference is only visible if we check them all.
 pub fn qualify(
     entry: &LeaderboardEntry,
@@ -413,7 +413,7 @@ pub fn size_copy(
         }
         copy_value = copy_value.min(budget);
     }
-    // Skipping — rather than rounding up to — a sub-minimum copy matters:
+    // Skipping - rather than rounding up to - a sub-minimum copy matters:
     // rounding up would take more risk than the configuration allows.
     if copy_value < config.min_order_usd {
         return Err(CopySkip::BelowVenueMinimum);
@@ -483,7 +483,7 @@ pub async fn build_follow_list(
         }
         let positions = match data.positions(&entry.address, 200).await {
             Ok(positions) => positions,
-            // A wallet we can't read is one we can't screen — skip it rather
+            // A wallet we can't read is one we can't screen - skip it rather
             // than follow it unscreened.
             Err(error) => {
                 warn!(address = %entry.address, ?error, "copy: position fetch failed, skipping");
@@ -539,7 +539,7 @@ pub fn spawn_copy_trader(pg: PgClient, mut shutdown: watch::Receiver<bool>) {
             if live.is_some() {
                 " (LIVE)"
             } else {
-                " (paper — no orders placed)"
+                " (paper - no orders placed)"
             }
         );
 
@@ -755,7 +755,7 @@ mod tests {
 
     #[test]
     fn stats_compute_win_rate_and_profit_factor() {
-        // 30 winners of $10, 10 losers of $10 → 75% WR, PF 3.0.
+        // 30 winners of $10, 10 losers of $10 -> 75% WR, PF 3.0.
         let stats = compute_stats(&history(30, dec!(10), 10, dec!(10)), 10);
         assert_eq!(stats.win_rate, dec!(0.75));
         assert_eq!(stats.profit_factor, Some(dec!(3)));
@@ -764,7 +764,7 @@ mod tests {
 
     #[test]
     fn profit_factor_is_undefined_without_losses() {
-        // Not "infinitely good" — undefined, so the screen can reject it.
+        // Not "infinitely good" - undefined, so the screen can reject it.
         let stats = compute_stats(&history(40, dec!(10), 0, dec!(0)), 10);
         assert_eq!(stats.profit_factor, None);
         let verdict = qualify(
@@ -785,7 +785,7 @@ mod tests {
         let mut positions = history(3, dec!(10), 1, dec!(10));
         positions.push(position(Decimal::ZERO));
         let stats = compute_stats(&positions, 10);
-        // 3 wins out of 5 positions — the flat one dilutes the rate but does
+        // 3 wins out of 5 positions - the flat one dilutes the rate but does
         // not add to gross wins or losses.
         assert_eq!(stats.win_rate, dec!(0.6));
         assert_eq!(stats.profit_factor, Some(dec!(3)));
@@ -793,7 +793,7 @@ mod tests {
 
     #[test]
     fn quality_trader_passes_every_gate() {
-        // 32 winners of $10, 8 losers of $5 → WR 80%, PF 8.0, recent 10 all
+        // 32 winners of $10, 8 losers of $5 -> WR 80%, PF 8.0, recent 10 all
         // winners, no single trade dominating.
         let positions = history(32, dec!(10), 8, dec!(5));
         let verdict = qualify(&entry(dec!(5000)), &positions, &TraderScreen::default());
@@ -822,7 +822,7 @@ mod tests {
     #[test]
     fn recent_losing_form_is_rejected_even_with_good_lifetime_stats() {
         // Lifetime: 30 wins / 10 losses (75% WR, PF 3). But the *most recent*
-        // 10 positions are all losses — the wallet is currently bleeding.
+        // 10 positions are all losses - the wallet is currently bleeding.
         let mut positions: Vec<DataPosition> = (0..10).map(|_| position(dec!(-5))).collect();
         positions.extend((0..30).map(|_| position(dec!(10))));
         let verdict = qualify(&entry(dec!(5000)), &positions, &TraderScreen::default());
@@ -887,7 +887,7 @@ mod tests {
     #[test]
     fn copies_a_followed_trade_scaled_down() {
         let config = CopyConfig::default();
-        // $100 of source flow × 0.1 scale = $10 of ours.
+        // $100 of source flow x 0.1 scale = $10 of ours.
         let order = size_copy(
             &trade("0xwhale", "BUY", dec!(200), dec!(0.5)),
             &followed(),
@@ -958,7 +958,7 @@ mod tests {
 
     #[test]
     fn per_trade_cap_bounds_a_whale_sized_copy() {
-        // $10,000 source × 0.1 = $1,000, capped at $15.
+        // $10,000 source x 0.1 = $1,000, capped at $15.
         let order = size_copy(
             &trade("0xwhale", "BUY", dec!(20000), dec!(0.5)),
             &followed(),
@@ -1052,7 +1052,7 @@ mod tests {
 
     #[test]
     fn limit_price_stays_inside_the_zero_one_band() {
-        // A trade at $0.99 padded 3% would exceed $1 — impossible on a
+        // A trade at $0.99 padded 3% would exceed $1 - impossible on a
         // prediction market and an instant venue rejection.
         let order = size_copy(
             &trade("0xwhale", "BUY", dec!(200), dec!(0.99)),

@@ -4,22 +4,22 @@
 //! build a CLOB `Order`, EIP-712-sign it with the operator's Polygon key, and
 //! attach the L2 HMAC headers the CLOB requires on authenticated requests. The
 //! constants here are transcribed from Polymarket's own `python-order-utils` /
-//! `py-clob-client` — the source of truth those SDKs sign against:
+//! `py-clob-client` - the source of truth those SDKs sign against:
 //!
 //!   * EIP-712 domain: name `"Polymarket CTF Exchange"`, version `"1"`,
 //!     chainId 137; `verifyingContract` = the CTF Exchange (binary) or the
 //!     Neg-Risk CTF Exchange for neg-risk markets.
 //!   * `Order` struct = the 12-field layout below (salt, maker, signer, taker,
 //!     tokenId, makerAmount, takerAmount, expiration, nonce, feeRateBps, side,
-//!     signatureType) — NOT the "metadata/builder" shape some third-party
+//!     signatureType) - NOT the "metadata/builder" shape some third-party
 //!     cheatsheets show.
 //!   * L2 auth = `base64url( HMAC_SHA256( base64url_decode(secret),
 //!     timestamp + METHOD + path + body ) )`.
 //!
-//! ⚠️ NOT END-TO-END VERIFIED. This has no live-credential/on-chain test here.
+//! NOT END-TO-END VERIFIED. This has no live-credential/on-chain test here.
 //! Before trusting it with real funds: (1) diff a signed order byte-for-byte
 //! against `py-clob-client` for the same inputs; (2) confirm the neg-risk
-//! domain (name/verifyingContract — see [`ExchangeDomain::neg_risk`]); (3) place
+//! domain (name/verifyingContract - see [`ExchangeDomain::neg_risk`]); (3) place
 //! one tiny live order. Every spot that needs that check is marked `VERIFY`.
 
 use hmac::{Hmac, Mac};
@@ -36,18 +36,18 @@ use crate::exchanges::traits::ExchangeResult;
 /// Polygon mainnet chain id.
 pub const CHAIN_ID: u64 = 137;
 
-/// EIP-712 exchange domain name — shared by binary and neg-risk markets;
+/// EIP-712 exchange domain name - shared by binary and neg-risk markets;
 /// only the `verifyingContract` differs. (Source: py-order-utils base_builder.)
 pub const EXCHANGE_DOMAIN_NAME: &str = "Polymarket CTF Exchange";
 pub const EXCHANGE_DOMAIN_VERSION: &str = "1";
 
-/// CTF Exchange (binary markets) — `verifyingContract`.
+/// CTF Exchange (binary markets) - `verifyingContract`.
 pub const EXCHANGE_ADDRESS: &str = "0x4bFb41d5B3570DeFd03C39a9A4D8dE6Bd8B8982E";
-/// Neg-Risk CTF Exchange — `verifyingContract` for neg-risk markets.
+/// Neg-Risk CTF Exchange - `verifyingContract` for neg-risk markets.
 /// VERIFY: address + whether the neg-risk domain *name* differs on-chain.
 pub const NEG_RISK_EXCHANGE_ADDRESS: &str = "0xC5d563A36AE78145C45a50134d48A1215220f80a";
 
-/// ClobAuth (L1) domain — used once to derive API credentials. Stays version 1
+/// ClobAuth (L1) domain - used once to derive API credentials. Stays version 1
 /// and carries no verifyingContract.
 pub const CLOB_AUTH_DOMAIN_NAME: &str = "ClobAuthDomain";
 pub const CLOB_AUTH_DOMAIN_VERSION: &str = "1";
@@ -125,15 +125,15 @@ pub struct ClobOrder {
     pub nonce: u128,
     pub fee_rate_bps: u128,
     pub side: ClobSide,
-    /// 0 = EOA (the only mode we support — the operator key is an EOA).
+    /// 0 = EOA (the only mode we support - the operator key is an EOA).
     pub signature_type: u8,
 }
 
-/// Convert a human `price` (0–1) and `size` (shares) into the CLOB's 6-decimal
+/// Convert a human `price` (0-1) and `size` (shares) into the CLOB's 6-decimal
 /// maker/taker micro-amounts for the given side.
 ///
-/// * BUY  → spend USDC, receive shares: maker = price·size·1e6, taker = size·1e6.
-/// * SELL → give shares, receive USDC: maker = size·1e6, taker = price·size·1e6.
+/// * BUY  -> spend USDC, receive shares: maker = price*size*1e6, taker = size*1e6.
+/// * SELL -> give shares, receive USDC: maker = size*1e6, taker = price*size*1e6.
 ///
 /// Amounts are rounded to whole micro-units. Real Polymarket order acceptance
 /// also enforces per-market tick/rounding rules; VERIFY the rounding direction
@@ -197,7 +197,7 @@ fn uint256_dec_word(dec: &str) -> ExchangeResult<[u8; 32]> {
     Ok(acc)
 }
 
-/// Parse an `0x…`/bare 20-byte hex address into raw bytes.
+/// Parse an `0x...`/bare 20-byte hex address into raw bytes.
 pub fn parse_address(value: &str) -> ExchangeResult<[u8; 20]> {
     let stripped = value.strip_prefix("0x").unwrap_or(value);
     let bytes = hex::decode(stripped).map_err(|e| format!("bad address hex: {e}"))?;
@@ -253,7 +253,7 @@ pub fn order_signing_digest(
 }
 
 /// secp256k1-sign a 32-byte digest, returning a 65-byte `r||s||v` signature
-/// with `v ∈ {27, 28}` (Ethereum convention).
+/// with `v  in  {27, 28}` (Ethereum convention).
 fn sign_digest(digest: &[u8; 32], key: &SecretKey) -> ExchangeResult<[u8; 65]> {
     let secp = Secp256k1::new();
     let message = Message::from_digest(*digest);
@@ -266,7 +266,7 @@ fn sign_digest(digest: &[u8; 32], key: &SecretKey) -> ExchangeResult<[u8; 65]> {
     Ok(out)
 }
 
-/// Sign an order and return the `0x…` hex signature to attach to the CLOB body.
+/// Sign an order and return the `0x...` hex signature to attach to the CLOB body.
 pub fn sign_order(
     order: &ClobOrder,
     domain: &ExchangeDomain,
@@ -278,16 +278,16 @@ pub fn sign_order(
 }
 
 // ---------------------------------------------------------------------------
-// POLY_1271 (signature type 3) — deposit-wallet delegated signing (D3)
+// POLY_1271 (signature type 3) - deposit-wallet delegated signing (D3)
 //
 // This is the *non-custodial* path: the maker/funder is the user's deposit
 // wallet (a Safe with a custom EIP-1271 handler, domain name="DepositWallet"),
-// and the SIGNER is the platform's session-signer key — which the user
+// and the SIGNER is the platform's session-signer key - which the user
 // authorised once and which cannot move funds. The CLOB validates the order via
 // IERC1271(depositWallet).isValidSignature(hash, sig), so the signature must be
 // wrapped per ERC-7739 TypedDataSign rather than a bare 65-byte ECDSA sig.
 //
-// ⚠️ UNVERIFIED BYTE LAYOUT. ERC-7739 is spec-sensitive and this wrapping has
+// UNVERIFIED BYTE LAYOUT. ERC-7739 is spec-sensitive and this wrapping has
 // NOT been checked against a real deposit-wallet isValidSignature or a captured
 // reference. It is implemented to the spec's shape and HARD-GATED: the live
 // executor refuses signatureType 3 unless POLYMARKET_DELEGATION_VERIFIED=true,
@@ -400,10 +400,10 @@ fn typed_data_sign_digest(
 }
 
 /// Sign an order for a POLY_1271 deposit wallet and return the ERC-7739-wrapped
-/// signature bytes as `0x…` hex, ready for `isValidSignature`.
+/// signature bytes as `0x...` hex, ready for `isValidSignature`.
 ///
-/// Wrapped layout: `ecdsaSig(65) ‖ appDomainSeparator(32) ‖ contentsHash(32) ‖
-/// contentsType ‖ uint16(contentsType.len)`.
+/// Wrapped layout: `ecdsaSig(65)  ||  appDomainSeparator(32)  ||  contentsHash(32)  ||
+/// contentsType  ||  uint16(contentsType.len)`.
 pub fn sign_order_poly1271(
     order: &ClobOrder,
     exchange_domain: &ExchangeDomain,
@@ -545,11 +545,11 @@ impl L2Headers {
 }
 
 // ---------------------------------------------------------------------------
-// L1 ClobAuth — one-time API-key derivation
+// L1 ClobAuth - one-time API-key derivation
 // ---------------------------------------------------------------------------
 
 /// Sign the L1 `ClobAuth` EIP-712 message used to derive/create API creds via
-/// `POST /auth/api-key` (or `GET /auth/derive-api-key`). Returns the `0x…`
+/// `POST /auth/api-key` (or `GET /auth/derive-api-key`). Returns the `0x...`
 /// signature; the caller sends it with `POLY_ADDRESS`/`POLY_TIMESTAMP`/
 /// `POLY_NONCE` headers.
 pub fn sign_clob_auth(
@@ -598,7 +598,7 @@ mod tests {
 
     #[test]
     fn amounts_buy_and_sell_are_6_decimal_microunits() {
-        // BUY 100 shares @ $0.40: spend $40 → maker=40_000_000, taker=100_000_000.
+        // BUY 100 shares @ $0.40: spend $40 -> maker=40_000_000, taker=100_000_000.
         let (maker, taker) = amounts_for(ClobSide::Buy, dec!(0.40), dec!(100)).unwrap();
         assert_eq!(maker, 40_000_000);
         assert_eq!(taker, 100_000_000);
@@ -645,7 +645,7 @@ mod tests {
 
     #[test]
     fn signing_is_deterministic_and_65_bytes() {
-        // Fixed key (test vector only — never a real funded key).
+        // Fixed key (test vector only - never a real funded key).
         let key =
             parse_private_key("0x1111111111111111111111111111111111111111111111111111111111111111")
                 .unwrap();

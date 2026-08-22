@@ -1,5 +1,6 @@
 use crate::config::{
-    SymbolConfig, venue_max_price_scale, venue_max_quantity_scale, venue_min_notional_quote,
+    AllocationConfig, SymbolConfig, venue_max_price_scale, venue_max_quantity_scale,
+    venue_min_notional_quote,
 };
 use crate::domain::{ArbOpportunity, ExchangeId, MarketEvent, PathKey, Quote, Symbol};
 use crate::scoring::{PathStats, ScoringConfig};
@@ -15,9 +16,9 @@ pub struct StrategyEngine {
     books: HashMap<Symbol, SymbolBook>,
     cooldowns: HashMap<(Symbol, ExchangeId, ExchangeId), Instant>,
     cooldown: Duration,
-    /// Edge-proportional sizing cap, kept in lockstep with the live engine
-    /// (see [`crate::config::edge_size_multiplier`]). `1` = flat sizing.
-    edge_sizing_max_multiplier: Decimal,
+    /// Adaptive sizing knobs, kept in lockstep with the live engine (see
+    /// [`crate::config::AllocationConfig`]). Disabled = flat base sizing.
+    allocation: AllocationConfig,
 }
 
 #[derive(Debug, Default)]
@@ -70,15 +71,14 @@ impl StrategyEngine {
             books: HashMap::new(),
             cooldowns: HashMap::new(),
             cooldown: Duration::from_millis(500),
-            edge_sizing_max_multiplier: Decimal::ONE,
+            allocation: AllocationConfig::flat(),
         }
     }
 
-    /// Opt into edge-proportional sizing (mirrors
-    /// `Aggregator::with_edge_sizing_max_multiplier` so backtests size the
-    /// same way the live engine does). `≤ 1` keeps flat sizing.
-    pub fn set_edge_sizing_max_multiplier(&mut self, max_multiplier: Decimal) {
-        self.edge_sizing_max_multiplier = max_multiplier;
+    /// Opt into adaptive sizing (mirrors `Aggregator::with_allocation` so
+    /// backtests size the same way the live engine does).
+    pub fn set_allocation(&mut self, allocation: AllocationConfig) {
+        self.allocation = allocation;
     }
 
     /// Override the per-path cooldown. The live engine uses a 500 ms
@@ -129,7 +129,7 @@ impl StrategyEngine {
                             now,
                             path_stats,
                             scoring,
-                            self.edge_sizing_max_multiplier,
+                            self.allocation,
                         )
                     }),
                 book.best_ask_excluding(&exchange, config.max_quote_age)
@@ -142,7 +142,7 @@ impl StrategyEngine {
                             now,
                             path_stats,
                             scoring,
-                            self.edge_sizing_max_multiplier,
+                            self.allocation,
                         )
                     }),
             ]
@@ -174,18 +174,16 @@ fn build_opportunity(
     now: Instant,
     path_stats: &HashMap<PathKey, PathStats>,
     scoring: &ScoringConfig,
-    edge_sizing_max_multiplier: Decimal,
+    allocation: AllocationConfig,
 ) -> Option<ArbOpportunity> {
     if buy_quote.ask_ticks <= 0 || sell_quote.bid_ticks <= 0 {
         return None;
     }
 
-    // Gross spread from the real Decimal touches, NOT the quantized `*_ticks`.
-    // Tick counts lose resolution for low-priced / coarse-scale assets — a
-    // ~$0.10 symbol at price_scale 2 is only ~10 ticks, so a 1-tick gap
-    // misreports as ~1000 bps, which would both misgate the trade and show a
-    // garbage edge on the dashboard. Mirrors the live aggregator. The `*_ticks`
-    // checked above still guard quote validity and drive book order.
+    // Gross spread from the real Decimal touches, NOT the quantized *_ticks. Tick
+    // counts lose resolution on low-priced assets (a ~$0.10 symbol at price_scale 2
+    // is ~10 ticks, so a 1-tick gap misreports as ~1000 bps). Keeps the backtest
+    // detector in lockstep with aggregator::build_opportunity.
     let buy_price = buy_quote.quote.best_ask;
     let sell_price = sell_quote.quote.best_bid;
     if buy_price <= Decimal::ZERO || sell_price <= buy_price {
@@ -213,21 +211,17 @@ fn build_opportunity(
         return None;
     }
 
-    // Effective hedge cushion: profile tolerance floored by the symbol's
-    // liquidity family (`config::min_slippage_cushion_bps`). Kept in lockstep
-    // with `aggregator::build_opportunity` so the backtest gates and prices
-    // the cushion identically to the live engine.
+    // Effective hedge cushion: profile tolerance floored by the symbol's liquidity
+    // family, kept in lockstep with aggregator::build_opportunity.
     let effective_slippage_bps = crate::config::effective_slippage_cushion_bps(
         &config.symbol.0,
         config.slippage_tolerance_bps,
     );
 
-    // Hard breakeven gate: the bot's IOC limits are priced into the book
-    // by `slippage_tolerance_bps` on each leg, so the *actual* edge after
-    // fills is at best `net_edge - 2 * slippage`. If that's negative, the
-    // trade is mathematically a loss even at perfect fills — refuse to
-    // place it. Operator-toggleable via `ScoringConfig::require_breakeven_edge`
-    // (default true; off is a footgun and not recommended).
+    // Hard breakeven gate: IOC limits are priced into the book by
+    // slippage_tolerance_bps on each leg, so the actual edge after fills is at best
+    // net_edge - 2 * slippage. Negative means a loss even at perfect fills.
+    // Toggleable via ScoringConfig::require_breakeven_edge; off is a footgun.
     let slippage_bps_i64 = effective_slippage_bps.round_dp(0).to_i64().unwrap_or(0);
     if scoring.require_breakeven_edge && net_edge_bps_i64 < 2 * slippage_bps_i64 {
         return None;
@@ -241,21 +235,17 @@ fn build_opportunity(
 
     // Shared scoring / EV gate (success-rate floor + shortfall-discounted
     // expected edge), kept in lockstep with `aggregator::build_opportunity`
-    // by construction — see `scoring::passes_path_gate`.
+    // by construction - see `scoring::passes_path_gate`.
     if let Some(stats) = path_stats.get(&path_key) {
         if !crate::scoring::passes_path_gate(stats, scoring, Decimal::from(net_edge_bps_i64)) {
             return None;
         }
     }
 
-    // Sizing: prefer notional-mode (USD / quote-currency cap) when set so a
-    // single number sensibly bounds 1 BTC ($80k), 1 ETH ($2.5k), 1 SOL ($100)
-    // etc. without per-symbol tweaks. Fall back to the legacy base-asset
-    // `trade_size` when notional is None for backwards compatibility.
-    //
-    // Edge-proportional sizing, in lockstep with the live engine: an edge N×
-    // the entry bar asks for up to `min(N, cap)` × the base size before the
-    // depth clamp below.
+    // Sizing: prefer notional mode when set so one number bounds 1 BTC, 1 ETH and
+    // 1 SOL without per-symbol tweaks, falling back to base-asset trade_size.
+    // Edge-proportional sizing matches the live engine: an edge N times the entry
+    // bar asks for up to min(N, cap) times the base size before the depth clamp.
     let taker_entry_floor_bps = config
         .min_edge_bps_i64
         .max(if scoring.require_breakeven_edge {
@@ -264,10 +254,11 @@ fn build_opportunity(
             0
         })
         .max(1);
-    let size_multiplier = crate::config::edge_size_multiplier(
+    let size_multiplier = allocation.size_multiplier(
         net_edge_bps_i64,
         taker_entry_floor_bps,
-        edge_sizing_max_multiplier,
+        path_stats.get(&path_key),
+        scoring,
     );
     let desired_qty = match config.trade_notional_usd {
         Some(notional) if buy_quote.quote.best_ask > dec!(0) => {
@@ -280,16 +271,12 @@ fn build_opportunity(
         buy_quote.quote.ask_size,
         sell_quote.quote.bid_size,
     );
-    // Round DOWN to the venue's LOT_SIZE precision. Critical for two reasons:
-    //   1. `Decimal` division retains scale 28, so an unrounded quantity
-    //      stringifies with 28 trailing decimals and Binance rejects with
-    //      `-1100: Illegal characters in 'quantity'` (regex allows 20 max).
-    //   2. Venues enforce LOT_SIZE `stepSize` (Binance `-1013: LOT_SIZE`);
-    //      rounding down here keeps us inside both qty<=depth and qty<=balance.
-    // The defensive `venue_max_quantity_scale` cap protects against
-    // stale profile data: if a profile stores `quantity_scale: 4` for
-    // SOL/USDT but Binance's stepSize is 0.01 (=2 decimals), we still
-    // round to 2 dp here regardless of what the profile says.
+    // Round DOWN to the venue's LOT_SIZE precision, for two reasons:
+    //   1. Decimal division retains scale 28, so an unrounded quantity stringifies
+    //      with 28 trailing decimals and Binance rejects with -1100 (20 max);
+    //   2. Venues enforce LOT_SIZE stepSize, and rounding down keeps us inside both
+    //      qty<=depth and qty<=balance.
+    // The venue_max_quantity_scale cap guards against stale profile data.
     let effective_quantity_scale = config
         .quantity_scale
         .min(venue_max_quantity_scale(&config.symbol.0));
@@ -300,12 +287,9 @@ fn build_opportunity(
     if quantity <= dec!(0) {
         return None;
     }
-    // MIN_NOTIONAL pre-flight: if `quantity * buy_price` is below the
-    // venue's minimum order value (Binance: $5 for most pairs), the
-    // order is a guaranteed `-1013: Filter failure: NOTIONAL` rejection.
-    // Reject the opportunity here instead of burning an API call. This
-    // mostly bites when the depth clamp shrinks an intended $50 trade
-    // down to whatever the top-of-book liquidity actually was.
+    // MIN_NOTIONAL pre-flight: below the venue's minimum order value the order is a
+    // guaranteed -1013 NOTIONAL rejection, so reject here instead of burning an API
+    // call. This mostly bites when the depth clamp shrinks an intended $50 trade.
     let notional = quantity * buy_quote.quote.best_ask;
     if notional < venue_min_notional_quote(&config.symbol.0) {
         return None;
@@ -322,15 +306,18 @@ fn build_opportunity(
         net_edge_bps: Decimal::from(net_edge_bps_i64),
         buy_fee_bps: Decimal::from(buy_fee_bps),
         sell_fee_bps: Decimal::from(sell_fee_bps),
+        // KNOWN GAP: `StrategyEngine` backs the replay backtester only (the
+        // live path uses `Aggregator`), and it carries no gas map, so a
+        // backtest of an on-chain profile prices every swap as free. Stated
+        // as an explicit zero rather than left implicit, because the number
+        // flows into backtest P&L exactly as the live one does - a DEX
+        // backtest is optimistic by the gas it never paid.
+        gas_cost_bps: Decimal::ZERO,
         slippage_tolerance_bps: effective_slippage_bps,
         max_quote_age: config.max_quote_age,
-        // Raise the price_scale toward what this symbol's price magnitude needs
-        // (so tick rounding doesn't dominate the edge on sub-dollar alts), then
-        // clamp by the venue's known max tickSize. A stale or hand-edited
-        // profile with e.g. `price_scale: 8` for ETH/USDT would otherwise emit
-        // 8-decimal limit prices that Binance rejects with `-1111: too much
-        // precision`; too-coarse profiles (scale 2 on a $0.49 alt) round limit
-        // prices to whole cents. The max clamp keeps live PRICE_FILTERs holding.
+        // Resolve limit-price precision: raise a too-coarse profile value toward the
+        // price-magnitude floor, then clamp by the venue's tickSize max so we never trip
+        // -1111. Mirrors the live engine's min_price_scale_for correction.
         price_scale: config
             .price_scale
             .max(crate::config::min_price_scale_for(buy_quote.quote.best_ask))
@@ -358,7 +345,7 @@ impl SymbolBook {
     fn upsert(&mut self, exchange: ExchangeId, level: QuoteLevel) {
         // Pull out the ticks before moving `level` into the quotes map so we
         // don't have to clone the QuoteLevel just to keep the BTreeSet
-        // indexes in sync — this runs on every quote tick.
+        // indexes in sync - this runs on every quote tick.
         let bid_ticks = level.bid_ticks;
         let ask_ticks = level.ask_ticks;
         if let Some(previous) = self.quotes.insert(exchange.clone(), level) {

@@ -46,7 +46,7 @@ pub struct Quote {
 
 /// One price level of an order book: the resting `quantity` (in base asset)
 /// available at `price` (in quote currency). Used by the L2 fill simulator
-/// to model realistic slippage — an order eats successively worse levels as
+/// to model realistic slippage - an order eats successively worse levels as
 /// it consumes depth, instead of pretending the whole size fills at the
 /// top-of-book price (which is the lie testnets tell).
 #[derive(Debug, Clone)]
@@ -84,7 +84,7 @@ impl OrderBookSnapshot {
 pub struct TradingFees {
     pub taker_bps: Decimal,
     /// Maker fee in bps charged when an order rests on the book and is
-    /// filled passively (post-only). Often far below `taker_bps` — and
+    /// filled passively (post-only). Often far below `taker_bps` - and
     /// negative on venues that pay a maker rebate. The maker-then-hedge
     /// stablecoin path earns this rate on its resting leg instead of
     /// paying the taker rate, which is the whole reason stablecoin arb
@@ -108,7 +108,7 @@ pub struct FundingRate {
     pub exchange: ExchangeId,
     pub symbol: Symbol,
     /// Current (last realized / predicted) funding rate as a *fraction* per
-    /// interval — e.g. `0.0001` = 1 bp paid each `interval_hours`. Positive:
+    /// interval - e.g. `0.0001` = 1 bp paid each `interval_hours`. Positive:
     /// longs pay shorts. Negative: shorts pay longs.
     pub rate: Decimal,
     /// Funding interval in hours (Binance USDⓈ-M defaults to 8; some venues
@@ -125,7 +125,7 @@ pub struct FundingRate {
 }
 
 impl FundingRate {
-    /// Annualized funding as a fraction: `rate × intervals_per_day × 365`.
+    /// Annualized funding as a fraction: `rate x intervals_per_day x 365`.
     /// Returns zero if `interval_hours` is zero (malformed venue data).
     pub fn apr(&self) -> Decimal {
         if self.interval_hours == 0 {
@@ -140,8 +140,8 @@ impl FundingRate {
         self.apr() * Decimal::from(100u32)
     }
 
-    /// Basis in bps: how far the perp mark sits above (+) or below (−) the
-    /// spot index. `(mark − index) / index × 10_000`. Zero if index is zero.
+    /// Basis in bps: how far the perp mark sits above (+) or below (-) the
+    /// spot index. `(mark - index) / index x 10_000`. Zero if index is zero.
     pub fn basis_bps(&self) -> Decimal {
         if self.index_price <= Decimal::ZERO {
             return Decimal::ZERO;
@@ -175,7 +175,7 @@ pub struct OrderAck {
 }
 
 /// Acknowledgement that a post-only (maker) order was accepted and is now
-/// resting on the venue's book. Unlike [`OrderAck`] this carries no fill —
+/// resting on the venue's book. Unlike [`OrderAck`] this carries no fill -
 /// the maker path posts the order, returns immediately, and polls
 /// [`Venue::poll_order`] until it fills, the book moves, or a TTL expires.
 #[derive(Debug, Clone)]
@@ -187,7 +187,7 @@ pub struct RestingOrderAck {
 /// Terminal-ness of a resting order, as observed by a poll. `Open` means it
 /// may still fill (possibly partially already); `Filled` means fully done;
 /// `Closed` means the venue removed it (canceled/expired/rejected) and no
-/// further fills are possible — `filled_quantity` then carries whatever
+/// further fills are possible - `filled_quantity` then carries whatever
 /// partial amount executed before it closed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum OrderLifecycle {
@@ -213,26 +213,43 @@ pub enum ExecutionPlan {
     /// both crossing the spread. The only style available before maker
     /// support and still the default for non-stablecoin profiles.
     Taker,
-    /// Intentional single-leg volatile entry. Buy now on the discounted spot
-    /// venue, record the filled inventory, and let the bounded held-position
-    /// manager sell it later at the configured profit target, stop, or age
-    /// limit. This is directional and is never inferred from a failed arb leg.
+    /// Intentional single-leg volatile entry. The bounded held-position
+    /// manager sells the acquired inventory later.
     BuyAndHold,
-    /// Intentional stablecoin discount/repeg entry.
+    /// Intentional stablecoin range entry: rest a post-only bid at a support
+    /// wall and exit into the resistance above it. The bounded held-position
+    /// manager owns the inventory until the target is reached (or a risk
+    /// backstop fires).
     StablecoinRepeg {
         grid_levels: usize,
         wall_multiple: Decimal,
         min_wall_notional: Decimal,
         resting_ttl_secs: u64,
+        /// How far under the entry reference a support may sit and still count
+        /// as a grid level rather than a crash bid. There is no lower bound by
+        /// design - see `select_live_grid_prices`.
+        max_entry_discount_bps: Decimal,
+        min_net_edge_bps: Decimal,
+        /// How far this pair has actually travelled on this venue inside the
+        /// aggregator's observation window, in bps.
+        ///
+        /// Carried so the executor can compare the move its exit *requires*
+        /// against the move the market has been *making*. Those are different
+        /// questions, and only the first is answered by the wall selector: a
+        /// book can hold a support and a resistance 26 bps apart while the price
+        /// moves 5 bps a day, and an entry against those walls is bought and
+        /// never sold. Reported, never gated - the operator decides whether to
+        /// trade a quiet pair.
+        observed_range_bps: Decimal,
     },
     /// Stablecoin-style maker-then-hedge: rest a post-only order on one
     /// venue (earning the maker fee/rebate), and once it fills, hedge the
     /// filled quantity as a taker IOC on the opposite venue.
     MakerThenHedge {
         /// Which leg rests as the post-only maker:
-        /// - `Buy`  → rest a bid on `buy_exchange` at `maker_price`; on fill,
+        /// - `Buy`  -> rest a bid on `buy_exchange` at `maker_price`; on fill,
         ///   taker-sell-hedge on `sell_exchange`.
-        /// - `Sell` → rest an ask on `sell_exchange` at `maker_price`; on fill,
+        /// - `Sell` -> rest an ask on `sell_exchange` at `maker_price`; on fill,
         ///   taker-buy-hedge on `buy_exchange`.
         maker_leg: Side,
         /// Resting limit price for the maker order.
@@ -245,7 +262,7 @@ pub enum ExecutionPlan {
     Triangular {
         /// The single venue all three legs trade on.
         venue: ExchangeId,
-        /// The three legs in execution order (leg0 → leg1 → leg2), closing the
+        /// The three legs in execution order (leg0 -> leg1 -> leg2), closing the
         /// cycle back to the base asset.
         legs: [TriangularLeg; 3],
     },
@@ -284,11 +301,25 @@ pub struct ArbOpportunity {
     pub slippage_tolerance_bps: Decimal,
     /// Per-leg taker fee in bps for the venues involved. Captured at
     /// opportunity-detection time from the fees map so the executor can
-    /// stamp them onto the trade row without needing a second lookup —
+    /// stamp them onto the trade row without needing a second lookup -
     /// the dashboard uses these to compute "realized edge after fees"
     /// (the bps figure that actually tells you if the trade made money).
     pub buy_fee_bps: Decimal,
     pub sell_fee_bps: Decimal,
+    /// Combined gas cost of both legs, in bps against this trade's notional.
+    /// Zero for a pure-CEX pair; non-zero whenever either leg is an on-chain
+    /// swap.
+    ///
+    /// Carried for the same reason as the fee fields, and for one more: gas is
+    /// a **realized cost**, not just a gate input. The aggregator has always
+    /// subtracted it when deciding whether to trade, but the executor computed
+    /// `realized_edge_bps` from fees alone - so every completed DEX trade
+    /// booked a profit that quietly ignored what the swap actually cost to
+    /// land. On an L2 that overstates P&L by a fraction of a bp per fill; on
+    /// mainnet it can invert the sign of the trade. The dashboard, the risk
+    /// controller's daily-loss budget and the route scorer all read that
+    /// number, so all three were being told the same flattering lie.
+    pub gas_cost_bps: Decimal,
     /// Per-symbol freshness ceiling (carried from `SymbolConfig::max_quote_age`).
     /// The executor re-checks `detected_at.elapsed() <= max_quote_age` before
     /// placing the first leg, so opportunities that sat in the queue too
@@ -344,12 +375,31 @@ pub enum ExecutionStatus {
     /// inventory the next opportunity (in the opposite direction) can
     /// naturally consume.
     BuyOnlyHeld,
-    /// IOC order was placed and accepted but didn't fill — typically
-    /// because the book moved away in the 50–200ms between detection and
+    /// IOC order was placed and accepted but didn't fill - typically
+    /// because the book moved away in the 50-200ms between detection and
     /// arrival. Distinct from `Failed` because the bot did its job: no
     /// position was opened, no money was risked, the market just moved.
     Skipped,
     Failed,
+}
+
+/// Prefix marking a skip the market had no part in: the bot is wired such
+/// that this trade is impossible, and every future attempt on this route
+/// ends the same way no matter what prices do.
+///
+/// An ordinary skip is honest evidence about a route - "we asked, the market
+/// didn't come to us". A misconfiguration is evidence about *us*, and
+/// letting it flow into route scoring produces the worst kind of wrong
+/// answer: the dashboard reports the route as losing, which reads as a
+/// market verdict and hides the actual fault. Match with
+/// [`is_blocking_misconfiguration`] rather than on the literal; the
+/// dashboard branches on the same marker to show an error instead of the
+/// routine no-fill explanation.
+pub const MISCONFIGURED_SKIP_PREFIX: &str = "configuration error:";
+
+/// True when `reason` describes a wiring fault rather than a market outcome.
+pub fn is_blocking_misconfiguration(reason: &str) -> bool {
+    reason.starts_with(MISCONFIGURED_SKIP_PREFIX)
 }
 
 #[derive(Debug, Clone)]
@@ -373,7 +423,7 @@ pub struct TradeDetails {
     pub expected_edge_bps: Decimal,
     /// Per-leg taker fee in bps, captured at execution time from each
     /// venue's `taker_fee_bps`. Used by the dashboard to show "realized
-    /// edge after fees" — the bps figure that actually tells the operator
+    /// edge after fees" - the bps figure that actually tells the operator
     /// whether a trade made money (positive net) or lost money (negative).
     pub buy_fee_bps: Decimal,
     pub sell_fee_bps: Decimal,

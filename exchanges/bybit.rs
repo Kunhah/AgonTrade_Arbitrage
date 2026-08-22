@@ -2,9 +2,7 @@ use crate::exchanges::http_client::{
     build_low_latency_client, fmt_decimal_wire, parse_level_pairs,
 };
 use crate::exchanges::traits::*;
-use crate::exchanges::websocket_manager::{
-    ParsedQuote, WsKeepAlive, connect_with_retry, start_combined_json_quotes,
-};
+use crate::exchanges::websocket_manager::*;
 use async_trait::async_trait;
 use futures_util::{SinkExt, StreamExt};
 use reqwest::Client;
@@ -31,15 +29,18 @@ impl BybitExchange {
             client: build_low_latency_client(),
             api_key,
             secret_key,
-            // Adopt the latency optimizer's fastest measured mirror when CEX
-            // endpoint auto-adoption is enabled; otherwise the canonical host.
-            base_url: crate::latency::resolve_cex_base_url("bybit", "https://api.bybit.com"),
+            // api.bytick.com is Bybit's alternate domain; raced against the
+            // canonical api.bybit.com and adopted only if clearly faster.
+            base_url: crate::exchanges::endpoints::resolve_base_url(
+                ExchangeType::Bybit,
+                "https://api.bybit.com",
+            ),
         }
     }
 
     /// Bybit's REST and WS endpoints accept the same interval string for
     /// minute/hour candles ("1", "3", "60") and a different one ("D")
-    /// for daily — this normalises ours into theirs.
+    /// for daily - this normalises ours into theirs.
     fn map_interval(timeframe: &str) -> &'static str {
         match timeframe {
             "1m" => "1",
@@ -198,10 +199,8 @@ impl Exchange for BybitExchange {
     ) -> ExchangeResult<crate::venue_filters::SymbolFilters> {
         use crate::venue_filters::{SymbolFilters, step_to_scale};
 
-        // Scope the query to one symbol so we get a single-entry `list`
-        // instead of scanning Bybit's full spot universe. `symbol` is
-        // already in Bybit's wire form ("BTCUSDT") — the same value
-        // get_symbols/get_market_data pass straight through.
+        // Scope the query to one symbol for a single-entry list instead of scanning
+        // Bybit's full spot universe. symbol is already in Bybit's wire form.
         let url = format!(
             "{}/v5/market/instruments-info?category=spot&symbol={}",
             self.base_url, symbol
@@ -253,6 +252,10 @@ impl Exchange for BybitExchange {
             volume: ticker["volume24h"].as_str().unwrap_or("0").parse()?,
             timestamp: chrono::Utc::now(),
         })
+    }
+
+    fn supports_order_book(&self) -> bool {
+        true
     }
 
     async fn get_order_book(&self, symbol: &str, depth: u32) -> ExchangeResult<OrderBookData> {
@@ -440,7 +443,7 @@ impl Exchange for BybitExchange {
 
         tokio::spawn(async move {
             loop {
-                // Exit if the parent dropped its receiver — keeps orphaned
+                // Exit if the parent dropped its receiver - keeps orphaned
                 // retry loops from hammering the API forever after the
                 // adapter's watchdog fell back to REST polling.
                 if signal_sender.receiver_count() == 0 {
@@ -448,7 +451,7 @@ impl Exchange for BybitExchange {
                 }
                 match connect_with_retry(ws_url).await {
                     Ok((stream, _)) => {
-                        println!("✅ Connected to Bybit WebSocket: {}", topic);
+                        println!("Connected to Bybit WebSocket: {}", topic);
                         let (mut write, mut read) = stream.split();
                         let payload = json!({"op":"subscribe","args":[topic]});
                         if write
@@ -530,6 +533,60 @@ impl Exchange for BybitExchange {
         Ok(())
     }
 
+    async fn start_quote_websocket_batch(
+        &self,
+        symbols: &[String],
+        signal_sender: broadcast::Sender<QuoteSignal>,
+    ) -> ExchangeResult<bool> {
+        if symbols.is_empty() {
+            return Ok(false);
+        }
+        // Bybit's spot ticker push carries `symbol` in `data`, so one
+        // connection subscribed to every `tickers.<symbol>` routes cleanly.
+        fn parse(value: &Value) -> Option<ParsedQuote> {
+            let data = value.get("data")?;
+            Some(ParsedQuote {
+                symbol: data.get("symbol")?.as_str()?.to_string(),
+                bid_price: data.get("bid1Price")?.as_str()?.parse().ok()?,
+                ask_price: data.get("ask1Price")?.as_str()?.parse().ok()?,
+                bid_size: data
+                    .get("bid1Size")
+                    .and_then(|v| v.as_str())
+                    .and_then(|s| s.parse().ok())
+                    .unwrap_or(Decimal::ONE),
+                ask_size: data
+                    .get("ask1Size")
+                    .and_then(|v| v.as_str())
+                    .and_then(|s| s.parse().ok())
+                    .unwrap_or(Decimal::ONE),
+            })
+        }
+        // Bybit caps the number of args per subscribe request, so chunk the
+        // topics across several subscribe messages on the one connection.
+        let subscribe: Vec<Value> = symbols
+            .chunks(10)
+            .map(|chunk| {
+                let args: Vec<Value> = chunk
+                    .iter()
+                    .map(|s| json!(format!("tickers.{s}")))
+                    .collect();
+                json!({"op": "subscribe", "args": args})
+            })
+            .collect();
+        start_combined_json_quotes(
+            "wss://stream.bybit.com/v5/public/spot".to_string(),
+            subscribe,
+            WsKeepAlive::Json {
+                payload: json!({"op": "ping"}),
+                interval: Duration::from_secs(20),
+            },
+            ExchangeType::Bybit,
+            parse,
+            signal_sender,
+        );
+        Ok(true)
+    }
+
     async fn start_quote_websocket(
         &self,
         symbol: &str,
@@ -576,15 +633,9 @@ impl Exchange for BybitExchange {
                                             .and_then(|v| v.parse().ok())
                                             .unwrap_or(Decimal::ONE);
                                         if let (Some(bid_price), Some(ask_price)) = (bid, ask) {
-                                            // `send` returns Err iff there
-                                            // are no live receivers — i.e.
-                                            // the parent dropped quote_rx
-                                            // and this task should exit.
-                                            // Without this check the WS
-                                            // stays open forever and every
-                                            // parent restart leaks the old
-                                            // socket until the FD table is
-                                            // exhausted.
+                                            // send returns Err only when there are no live receivers, i.e. the parent
+                                            // dropped quote_rx and this task should exit. Without the check every parent
+                                            // restart leaks the old socket until the FD table is exhausted.
                                             if signal_sender
                                                 .send(QuoteSignal {
                                                     symbol: symbol.clone(),
@@ -613,75 +664,6 @@ impl Exchange for BybitExchange {
         });
 
         Ok(())
-    }
-
-    /// Collapse the whole symbol universe onto ONE combined socket instead of
-    /// one connection per symbol. Returns `true` (handled) so the orchestrator
-    /// skips the per-symbol path.
-    async fn start_quote_websocket_batch(
-        &self,
-        exchange_symbols: &[String],
-        signal_sender: broadcast::Sender<QuoteSignal>,
-    ) -> ExchangeResult<bool> {
-        if exchange_symbols.is_empty() {
-            return Ok(false);
-        }
-
-        // One subscribe message carrying the whole universe: the `tickers.<SYM>`
-        // topic per symbol in a single args array.
-        let args: Vec<String> = exchange_symbols
-            .iter()
-            .map(|sym| format!("tickers.{}", sym))
-            .collect();
-        let subscribe_msg = json!({"op": "subscribe", "args": args}).to_string();
-
-        // Bybit pushes {"topic":"tickers.<SYM>","type":"snapshot"|"delta","data":{...}}
-        // with `symbol` and bid1Price/ask1Price/bid1Size/ask1Size inside `data`.
-        // The frame symbol equals the venue-native symbol, so no translation.
-        // NOTE: spot `delta` frames omit unchanged fields — if any of the four
-        // price/size fields is missing we skip emitting (return empty) rather
-        // than defaulting to 0, to avoid publishing a bogus zero quote.
-        let parse = std::sync::Arc::new(|text: &str| -> Vec<ParsedQuote> {
-            let Ok(json_msg) = serde_json::from_str::<Value>(text) else {
-                return Vec::new();
-            };
-            // Ignore subscribe acks ({"op":"subscribe",...}/pong) and any frame
-            // without a `data` object (no ticker payload).
-            let Some(data) = json_msg.get("data") else {
-                return Vec::new();
-            };
-            let Some(symbol) = data["symbol"].as_str() else {
-                return Vec::new();
-            };
-            let bid_price = data["bid1Price"].as_str().and_then(|v| v.parse().ok());
-            let ask_price = data["ask1Price"].as_str().and_then(|v| v.parse().ok());
-            let bid_size = data["bid1Size"].as_str().and_then(|v| v.parse().ok());
-            let ask_size = data["ask1Size"].as_str().and_then(|v| v.parse().ok());
-            match (bid_price, ask_price, bid_size, ask_size) {
-                (Some(bid_price), Some(ask_price), Some(bid_size), Some(ask_size)) => {
-                    vec![ParsedQuote {
-                        symbol: symbol.to_string(),
-                        bid_price,
-                        ask_price,
-                        bid_size,
-                        ask_size,
-                    }]
-                }
-                _ => Vec::new(),
-            }
-        });
-
-        start_combined_json_quotes(
-            "wss://stream.bybit.com/v5/public/spot".to_string(),
-            vec![subscribe_msg],
-            WsKeepAlive::Text(r#"{"op":"ping"}"#.to_string()),
-            Duration::from_secs(20),
-            parse,
-            signal_sender,
-            ExchangeType::Bybit,
-        );
-
-        Ok(true)
     }
 
     async fn stop_kline_websocket(&self, _bot_id: Uuid) -> ExchangeResult<()> {

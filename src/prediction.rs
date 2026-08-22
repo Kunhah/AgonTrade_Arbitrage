@@ -1,23 +1,23 @@
-//! Polymarket prediction-market arbitrage — detection (paper-first).
+//! Polymarket prediction-market arbitrage - detection (paper-first).
 //!
 //! Two settlement-guaranteed arbitrages, both keyed off the fact that a full
 //! set of a market's outcome shares is *always* redeemable for exactly \$1:
 //!
-//! 1. **Binary "YES + NO < \$1"** — a market has a YES token and a NO token;
+//! 1. **Binary "YES + NO < \$1"** - a market has a YES token and a NO token;
 //!    exactly one settles to \$1. If `ask(YES) + ask(NO) < \$1` (net of fees)
 //!    you buy both and lock in the difference at resolution. The mirror case,
 //!    `bid(YES) + bid(NO) > \$1`, lets you sell/merge a set for more than \$1.
 //!
-//! 2. **Neg-risk basket** — a multi-candidate event ("who wins?") is modelled
+//! 2. **Neg-risk basket** - a multi-candidate event ("who wins?") is modelled
 //!    on Polymarket as a *group* of binary markets sharing a neg-risk id, with
-//!    exactly one YES resolving to \$1. If `Σ ask(YESᵢ) < \$1` across the group
+//!    exactly one YES resolving to \$1. If `sum of  ask(YESi) < \$1` across the group
 //!    you buy every outcome's YES. This is the "one side is falling drags the
-//!    basket sum under \$1" case — it re-triggers whenever any leg cheapens.
+//!    basket sum under \$1" case - it re-triggers whenever any leg cheapens.
 //!
 //! The engine here is **pure and synchronous** (no I/O) so the math is fully
 //! unit-tested; [`PolymarketExchange`] supplies the live books, and
 //! [`spawn_scanner`] wires the two together as a background paper scanner. No
-//! orders are ever placed — live execution (EIP-712 CLOB signing + CTF
+//! orders are ever placed - live execution (EIP-712 CLOB signing + CTF
 //! split/merge) is a deliberate phase-2 follow-up.
 
 use std::collections::HashMap;
@@ -38,11 +38,11 @@ use crate::exchanges::traits::OrderBookData;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum PredictionStrategy {
-    /// Binary market: `ask(YES) + ask(NO) < $1` — buy the set.
+    /// Binary market: `ask(YES) + ask(NO) < $1` - buy the set.
     BinaryUnderpriced,
-    /// Binary market: `bid(YES) + bid(NO) > $1` — sell/merge the set.
+    /// Binary market: `bid(YES) + bid(NO) > $1` - sell/merge the set.
     BinaryOverpriced,
-    /// Neg-risk group: `Σ ask(YESᵢ) < $1` — buy every outcome's YES.
+    /// Neg-risk group: `sum of  ask(YESi) < $1` - buy every outcome's YES.
     NegRiskBasket,
 }
 
@@ -62,11 +62,11 @@ impl PredictionStrategy {
 pub enum PredictionSide {
     /// Acquire a full set of shares (pay `cost`, redeem for \$1 at resolution).
     Buy,
-    /// Dispose of a full set (sell each leg, or split \$1 → set and sell).
+    /// Dispose of a full set (sell each leg, or split \$1 -> set and sell).
     Sell,
 }
 
-/// One leg of a set trade — a single CLOB token to buy or sell.
+/// One leg of a set trade - a single CLOB token to buy or sell.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PredictionLeg {
     pub token_id: String,
@@ -75,7 +75,7 @@ pub struct PredictionLeg {
     /// The touch price this leg would execute at (best ask for a buy leg,
     /// best bid for a sell leg).
     pub price: Decimal,
-    /// Size available at that touch — the binding constraint on how many sets
+    /// Size available at that touch - the binding constraint on how many sets
     /// we can fill at the detected edge.
     pub size: Decimal,
 }
@@ -98,7 +98,7 @@ pub struct PredictionOpportunity {
     pub net_edge_bps: Decimal,
     /// Sets executable at the detected touch (min leg size, capped by notional).
     pub sets: Decimal,
-    /// USD notional deployed (`cost_per_set × sets` for a buy).
+    /// USD notional deployed (`cost_per_set x sets` for a buy).
     pub notional_usd: Decimal,
     /// Estimated profit after fees and the gas cushion.
     pub est_profit_usd: Decimal,
@@ -106,8 +106,8 @@ pub struct PredictionOpportunity {
     /// *whole* book, not just the touch. This is the size you could really put
     /// on; `sets` above is the optimistic touch figure kept for comparison.
     pub depth_sets: Decimal,
-    /// Average price per set across that depth fill (≥ `cost_per_set` on a
-    /// buy — deeper levels are worse).
+    /// Average price per set across that depth fill (>= `cost_per_set` on a
+    /// buy - deeper levels are worse).
     pub depth_avg_price: Decimal,
     /// Net edge after fees on the *average* depth price. The honest edge to
     /// judge the strategy on: `net_edge_bps` is the first-share number, this is
@@ -116,7 +116,7 @@ pub struct PredictionOpportunity {
 }
 
 /// Tunable thresholds for the detector. Defaults are conservative because the
-/// Polymarket ~2% winner fee eats most naive "sum < \$1" edges — `min_edge_bps`
+/// Polymarket ~2% winner fee eats most naive "sum < \$1" edges - `min_edge_bps`
 /// is the edge required *after* the fee, so it must be comfortably positive.
 ///
 /// Also the persisted per-bot config: it round-trips as the `config` jsonb of a
@@ -199,7 +199,7 @@ impl PredictionArbConfig {
 /// A user-owned Polymarket prediction-arb bot. Config is the detector's
 /// thresholds; `paper` gates whether the runner may execute (paper = detect
 /// only). Even a live bot still requires the server-side operator creds +
-/// `POLYMARKET_LIVE_ENABLED` before any order is placed — the form can't put a
+/// `POLYMARKET_LIVE_ENABLED` before any order is placed - the form can't put a
 /// bot into live trading on its own.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PredictionBot {
@@ -247,7 +247,7 @@ pub struct OppPersistence {
 
 /// Tracks opportunity episodes across scan cycles so each recorded row knows
 /// how long its arb has stood. An opportunity that disappears for a cycle and
-/// returns starts a fresh episode — a re-opened arb is a new fill chance, not a
+/// returns starts a fresh episode - a re-opened arb is a new fill chance, not a
 /// continuation of the old one.
 #[derive(Debug, Default)]
 pub struct PersistenceTracker {
@@ -297,7 +297,7 @@ fn best_ask(book: &OrderBookData) -> Option<(Decimal, Decimal)> {
     book.asks.first().copied()
 }
 
-/// One dollar — the guaranteed redemption value of a full outcome set.
+/// One dollar - the guaranteed redemption value of a full outcome set.
 const ONE: Decimal = Decimal::ONE;
 
 /// Basis-point scale (10 000). A local fn rather than a `const` so it doesn't
@@ -391,7 +391,7 @@ impl PredictionArbEngine {
         }
 
         // Sell side: sell each leg for more than $1 total (or split $1 and
-        // sell). Proceeds = bid(YES)+bid(NO); edge = proceeds − $1.
+        // sell). Proceeds = bid(YES)+bid(NO); edge = proceeds - $1.
         if self.config.include_sell_side {
             if let (Some((yb, ys)), Some((nb, ns))) = (best_bid(yes_book), best_bid(no_book)) {
                 let proceeds = yb + nb;
@@ -579,7 +579,7 @@ fn leg(
 }
 
 /// Run one scan cycle: discover the market universe, fetch every YES/NO book,
-/// and return the opportunities the engine finds. Read-only — no orders.
+/// and return the opportunities the engine finds. Read-only - no orders.
 pub async fn run_scan_cycle(
     exchange: &PolymarketExchange,
     engine: &PredictionArbEngine,
@@ -614,7 +614,7 @@ pub async fn run_scan_cycle(
 ///
 /// Paper by default. Live auto-execution turns on ONLY when the full operator
 /// credential set is present AND `POLYMARKET_LIVE_ENABLED=true` AND
-/// `POLYMARKET_AUTO_EXECUTE=true` — see [`maybe_execute`].
+/// `POLYMARKET_AUTO_EXECUTE=true` - see [`maybe_execute`].
 pub fn spawn_scanner(pg: PgClient, mut shutdown: watch::Receiver<bool>) {
     if !std::env::var("POLYMARKET_SCANNER_ENABLED")
         .map(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"))
@@ -659,7 +659,7 @@ pub fn spawn_scanner(pg: PgClient, mut shutdown: watch::Receiver<bool>) {
             min_edge_bps = %engine.config.min_edge_bps,
             auto_execute = live.is_some(),
             "polymarket prediction scanner started{}",
-            if live.is_some() { " (LIVE auto-execute ON)" } else { " (paper — no orders placed)" }
+            if live.is_some() { " (LIVE auto-execute ON)" } else { " (paper - no orders placed)" }
         );
         let mut interval = tokio::time::interval(Duration::from_secs(poll_secs));
         interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -740,7 +740,7 @@ async fn maybe_execute(
 /// fetches the market universe + books **once**, then runs each bot's own
 /// engine over that snapshot and records opportunities scoped to the bot.
 ///
-/// Paper bots record only. A non-paper bot additionally executes — but ONLY if
+/// Paper bots record only. A non-paper bot additionally executes - but ONLY if
 /// the server-side operator creds + `POLYMARKET_LIVE_ENABLED` are present; if
 /// they aren't, a live bot silently degrades to paper (logged once per cycle).
 /// Runs on the leader; opt-in via `POLYMARKET_BOTS_ENABLED=true`.
@@ -822,7 +822,7 @@ pub fn spawn_bot_manager(pg: PgClient, mut shutdown: watch::Receiver<bool>) {
                 let engine = PredictionArbEngine::new(bot.config.clone());
                 let opps = engine.scan(&markets, &books);
                 for opp in &opps {
-                    // Per-bot rows don't carry persistence — the market-wide
+                    // Per-bot rows don't carry persistence - the market-wide
                     // scanner feed (bot_id NULL) is the one the edge summary
                     // measures, and tracking episodes per bot as well would
                     // duplicate that for no added signal.
@@ -839,7 +839,7 @@ pub fn spawn_bot_manager(pg: PgClient, mut shutdown: watch::Receiver<bool>) {
                     }
                 }
                 if !bot.paper {
-                    // Resolve THIS user's own authority — never the house wallet
+                    // Resolve THIS user's own authority - never the house wallet
                     // and never another user's. A user who hasn't completed the
                     // non-custodial delegation stays paper (logged inside).
                     match crate::polymarket_authority::live_config_for(&bot.user_id, &pg).await {
@@ -859,7 +859,7 @@ pub fn spawn_bot_manager(pg: PgClient, mut shutdown: watch::Receiver<bool>) {
                         }
                         None => warn!(
                             bot = %bot.bot_id,
-                            "bot is live but no per-user delegation / live authority — staying paper"
+                            "bot is live but no per-user delegation / live authority - staying paper"
                         ),
                     }
                 }
@@ -956,7 +956,7 @@ mod tests {
 
     #[test]
     fn binary_underpriced_fires_when_sum_clears_fee_and_edge() {
-        // ask sum 0.94 → gross 600 bps − 200 fee = 400 net ≥ 50 min.
+        // ask sum 0.94 -> gross 600 bps - 200 fee = 400 net >= 50 min.
         let m = binary_market("c1", "yes1", "no1", 5000.0);
         let mut books = HashMap::new();
         books.insert("yes1".into(), book(&[(0.44, 100.0)], &[(0.46, 100.0)]));
@@ -977,7 +977,7 @@ mod tests {
 
     #[test]
     fn fee_eats_a_marginal_edge_no_false_positive() {
-        // ask sum 0.985 → gross 150 bps − 200 fee = −50 net < 50 min → skip.
+        // ask sum 0.985 -> gross 150 bps - 200 fee = -50 net < 50 min -> skip.
         let m = binary_market("c1", "yes1", "no1", 5000.0);
         let mut books = HashMap::new();
         books.insert("yes1".into(), book(&[(0.49, 100.0)], &[(0.49, 100.0)]));
@@ -1007,7 +1007,7 @@ mod tests {
 
     #[test]
     fn binary_overpriced_sell_side_fires_when_bids_exceed_one() {
-        // bid sum 1.06 → gross 600 bps − 200 fee = 400 net.
+        // bid sum 1.06 -> gross 600 bps - 200 fee = 400 net.
         let m = binary_market("c1", "yes1", "no1", 5000.0);
         let mut books = HashMap::new();
         books.insert("yes1".into(), book(&[(0.53, 50.0)], &[(0.55, 100.0)]));
@@ -1033,7 +1033,7 @@ mod tests {
 
     #[test]
     fn neg_risk_basket_fires_when_group_sum_below_one() {
-        // Three candidates, YES asks 0.30 + 0.30 + 0.34 = 0.94 → gross 600 bps.
+        // Three candidates, YES asks 0.30 + 0.30 + 0.34 = 0.94 -> gross 600 bps.
         let mk = |id: &str, yes: &str| {
             let mut m = binary_market(id, yes, &format!("{yes}_no"), 5000.0);
             m.neg_risk = true;
@@ -1061,7 +1061,7 @@ mod tests {
 
     #[test]
     fn neg_risk_one_leg_falling_opens_the_arb() {
-        // Sum starts at 1.02 (no arb); one leg falls to 0.28 → sum 0.98 → arb.
+        // Sum starts at 1.02 (no arb); one leg falls to 0.28 -> sum 0.98 -> arb.
         let mk = |id: &str, yes: &str| {
             let mut m = binary_market(id, yes, &format!("{yes}_no"), 5000.0);
             m.neg_risk = true;
@@ -1069,7 +1069,7 @@ mod tests {
             m
         };
         let markets = vec![mk("a", "ya"), mk("b", "yb")];
-        // Before: 0.52 + 0.50 = 1.02 → no basket arb.
+        // Before: 0.52 + 0.50 = 1.02 -> no basket arb.
         let mut before = HashMap::new();
         before.insert("ya".into(), book(&[(0.51, 100.0)], &[(0.52, 100.0)]));
         before.insert("yb".into(), book(&[(0.49, 100.0)], &[(0.50, 100.0)]));
@@ -1079,18 +1079,18 @@ mod tests {
                 .iter()
                 .any(|o| o.strategy == PredictionStrategy::NegRiskBasket)
         );
-        // After: leg A falls to 0.48 → 0.48 + 0.50 = 0.98 → gross 200 bps.
+        // After: leg A falls to 0.48 -> 0.48 + 0.50 = 0.98 -> gross 200 bps.
         let mut after = HashMap::new();
         after.insert("ya".into(), book(&[(0.47, 100.0)], &[(0.48, 100.0)]));
         after.insert("yb".into(), book(&[(0.49, 100.0)], &[(0.50, 100.0)]));
-        // gross 200 − 200 fee = 0 net < 50 min → still no arb (fee-honest).
+        // gross 200 - 200 fee = 0 net < 50 min -> still no arb (fee-honest).
         assert!(
             !engine()
                 .scan(&markets, &after)
                 .iter()
                 .any(|o| o.strategy == PredictionStrategy::NegRiskBasket)
         );
-        // Fall further to 0.44 → 0.94 sum → gross 600 − 200 = 400 net → arb.
+        // Fall further to 0.44 -> 0.94 sum -> gross 600 - 200 = 400 net -> arb.
         let mut deep = HashMap::new();
         deep.insert("ya".into(), book(&[(0.43, 100.0)], &[(0.44, 100.0)]));
         deep.insert("yb".into(), book(&[(0.49, 100.0)], &[(0.50, 100.0)]));
@@ -1110,7 +1110,7 @@ mod tests {
     #[test]
     fn gas_cushion_drops_a_tiny_profit() {
         let eng = PredictionArbEngine::new(PredictionArbConfig {
-            gas_cushion_usd: dec!(100), // absurdly high → nukes the profit
+            gas_cushion_usd: dec!(100), // absurdly high -> nukes the profit
             ..engine().config
         });
         let m = binary_market("c1", "yes1", "no1", 5000.0);
@@ -1151,12 +1151,12 @@ mod tests {
             .iter()
             .find(|o| o.strategy == PredictionStrategy::BinaryUnderpriced)
             .expect("fires on the touch");
-        // Touch: 0.90 set → gross 1000, net 800 after the 200 fee. The touch
+        // Touch: 0.90 set -> gross 1000, net 800 after the 200 fee. The touch
         // `sets` is the optimistic 3-share cap.
         assert_eq!(o.cost_per_set, dec!(0.90));
         assert_eq!(o.net_edge_bps, dec!(800));
         // Depth: only 3 sets clear $1 (the 1.06 level is skipped). Here the 3
-        // fillable sets are all at the touch, so the edge matches — but the
+        // fillable sets are all at the touch, so the edge matches - but the
         // *size* is the honest 3, not the "100" the touch level implied.
         assert_eq!(o.depth_sets, dec!(3));
         assert_eq!(o.depth_avg_price, dec!(0.90));
@@ -1190,7 +1190,7 @@ mod tests {
             .find(|o| o.strategy == PredictionStrategy::BinaryUnderpriced)
             .expect("fires");
         assert_eq!(o.depth_sets, dec!(50), "fills both profitable tiers");
-        // avg (10*0.90 + 40*0.98)/50 = 0.964 → gross 360, net 160 after the fee.
+        // avg (10*0.90 + 40*0.98)/50 = 0.964 -> gross 360, net 160 after the fee.
         assert_eq!(o.depth_avg_price, dec!(0.964));
         assert_eq!(o.depth_net_edge_bps, dec!(160));
         // Touch net is 800 (0.90 set); the honest depth edge is a fifth of it.
@@ -1218,7 +1218,7 @@ mod tests {
         let mut tracker = PersistenceTracker::default();
         let a = opp_for("mkt-a");
 
-        // Three consecutive scans of the same arb → episode grows 1, 2, 3.
+        // Three consecutive scans of the same arb -> episode grows 1, 2, 3.
         assert_eq!(tracker.observe(&[a.clone()], 1_000)[0].scans_seen, 1);
         let second = tracker.observe(&[a.clone()], 2_000)[0];
         assert_eq!(second.scans_seen, 2);
@@ -1240,7 +1240,7 @@ mod tests {
         let b = opp_for("mkt-b");
         tracker.observe(&[a.clone()], 1_000);
         tracker.observe(&[a.clone()], 2_000);
-        // b is new this cycle; a is on its third — they don't share a counter.
+        // b is new this cycle; a is on its third - they don't share a counter.
         let out = tracker.observe(&[a.clone(), b.clone()], 3_000);
         assert_eq!(out[0].scans_seen, 3);
         assert_eq!(out[1].scans_seen, 1);

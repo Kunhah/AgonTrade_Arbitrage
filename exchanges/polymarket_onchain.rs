@@ -16,7 +16,7 @@
 //! Reads are safe to call anywhere. Every *write* goes through
 //! [`PolymarketLiveConfig`], which is `None` unless the full operator
 //! credential set is present, and additionally refuses to run unless
-//! `live_enabled` — the same hard gate the rest of the live path uses.
+//! `live_enabled` - the same hard gate the rest of the live path uses.
 
 use rust_decimal::Decimal;
 use serde_json::{Value, json};
@@ -36,7 +36,7 @@ pub struct ApprovalStatus {
     pub spender: String,
     /// True when the venue can actually move our funds. For ERC-20 this means
     /// a *large* allowance (see [`SUFFICIENT_ALLOWANCE_MICRO`]) rather than
-    /// merely non-zero — a dust allowance left over from a partial approval
+    /// merely non-zero - a dust allowance left over from a partial approval
     /// would otherwise read as "ready" and then fail mid-trade.
     pub approved: bool,
     /// Raw allowance in collateral micro-units. `None` for ERC-1155 (boolean).
@@ -64,11 +64,11 @@ pub struct AllowancesReport {
 #[derive(Debug, Clone, serde::Serialize)]
 pub struct WalletBalances {
     pub address: String,
-    /// Native MATIC/POL — needed for gas on every CTF operation.
+    /// Native MATIC/POL - needed for gas on every CTF operation.
     pub matic: Decimal,
-    /// USDC.e — the collateral Polymarket actually settles in.
+    /// USDC.e - the collateral Polymarket actually settles in.
     pub usdc_e: Decimal,
-    /// Native circle USDC — NOT accepted as collateral; shown so an operator
+    /// Native circle USDC - NOT accepted as collateral; shown so an operator
     /// who funded the wrong token can see why nothing trades.
     pub usdc_native: Decimal,
 }
@@ -82,7 +82,7 @@ pub struct ReadyStatus {
     pub issues: Vec<String>,
 }
 
-/// Minimum MATIC we insist on before calling an on-chain write "ready" — a
+/// Minimum MATIC we insist on before calling an on-chain write "ready" - a
 /// split/merge that runs out of gas mid-flight leaves a half-built position.
 const MIN_GAS_MATIC: Decimal = Decimal::from_parts(5, 0, 0, false, 1); // 0.5
 
@@ -214,10 +214,10 @@ impl PolymarketOnchain {
                 balances.usdc_e,
                 amount,
                 if balances.usdc_native > Decimal::ZERO {
-                    // The single most common funding mistake — call it out.
+                    // The single most common funding mistake - call it out.
                     format!(
                         " (you hold {} native USDC, which Polymarket does NOT \
-                         accept as collateral — swap it to USDC.e)",
+                         accept as collateral - swap it to USDC.e)",
                         balances.usdc_native
                     )
                 } else {
@@ -264,7 +264,7 @@ impl PolymarketOnchain {
         Ok(sent)
     }
 
-    /// `splitPosition` — mint a full outcome set from `amount` collateral.
+    /// `splitPosition` - mint a full outcome set from `amount` collateral.
     pub async fn split(&self, condition_id: &str, amount: Decimal) -> ExchangeResult<String> {
         self.require_live()?;
         let calldata = ctf::split_position_calldata(
@@ -276,7 +276,7 @@ impl PolymarketOnchain {
         send_ctf_tx(&self.cfg, ctf::CONDITIONAL_TOKENS, &calldata).await
     }
 
-    /// `mergePositions` — burn a full set back into `amount` collateral.
+    /// `mergePositions` - burn a full set back into `amount` collateral.
     pub async fn merge(&self, condition_id: &str, amount: Decimal) -> ExchangeResult<String> {
         self.require_live()?;
         let calldata = ctf::merge_positions_calldata(
@@ -288,7 +288,7 @@ impl PolymarketOnchain {
         send_ctf_tx(&self.cfg, ctf::CONDITIONAL_TOKENS, &calldata).await
     }
 
-    /// `redeemPositions` — claim \$1 per winning share after resolution.
+    /// `redeemPositions` - claim \$1 per winning share after resolution.
     /// Neg-risk markets route through the NegRiskAdapter instead, which takes
     /// explicit amounts rather than index sets.
     pub async fn redeem(
@@ -313,7 +313,7 @@ impl PolymarketOnchain {
     }
 
     /// Merge whatever *paired* YES/NO shares we hold back into collateral. The
-    /// mergeable amount is the min of the two balances — an unpaired excess on
+    /// mergeable amount is the min of the two balances - an unpaired excess on
     /// either side isn't a set and can't be merged.
     ///
     /// Returns `None` when there is nothing to merge (below `min_shares`).
@@ -387,7 +387,7 @@ impl PolymarketOnchain {
 
     /// Call an RPC method returning a hex quantity/data word and decode the
     /// low 128 bits. Values that genuinely exceed u128 (an infinite ERC-20
-    /// allowance is 2^256-1) saturate rather than error — callers only ever
+    /// allowance is 2^256-1) saturate rather than error - callers only ever
     /// compare against thresholds, so saturation is the correct reading.
     async fn rpc_u256(&self, method: &str, params: Value) -> ExchangeResult<u128> {
         let body = json!({ "jsonrpc": "2.0", "id": 1, "method": method, "params": params });
@@ -429,7 +429,7 @@ fn scale_down(raw: u128, decimals: u32) -> Decimal {
     value.normalize()
 }
 
-/// Whole units → 6-decimal micro-units, rounded to the nearest unit.
+/// Whole units -> 6-decimal micro-units, rounded to the nearest unit.
 fn to_micro(amount: Decimal) -> u128 {
     use rust_decimal::prelude::ToPrimitive;
     (amount * Decimal::from(MICRO))
@@ -461,7 +461,7 @@ mod tests {
         assert_eq!(decode_u256_saturating("0x0f4240"), 1_000_000);
         // A 32-byte word of zeros decodes as zero, not as a parse failure.
         assert_eq!(decode_u256_saturating(&format!("0x{}", "0".repeat(64))), 0);
-        // An infinite ERC-20 allowance (2^256-1) saturates instead of erroring —
+        // An infinite ERC-20 allowance (2^256-1) saturates instead of erroring -
         // callers compare against thresholds so saturation reads correctly.
         assert_eq!(
             decode_u256_saturating(&format!("0x{}", "f".repeat(64))),
@@ -487,7 +487,7 @@ mod tests {
 
     #[test]
     fn dust_allowance_is_not_treated_as_approved() {
-        // A leftover 1 USDC allowance must NOT read as ready — it would fail
+        // A leftover 1 USDC allowance must NOT read as ready - it would fail
         // mid-trade on the first real-sized order.
         assert!(1_000_000u128 < SUFFICIENT_ALLOWANCE_MICRO);
         assert!(u128::MAX >= SUFFICIENT_ALLOWANCE_MICRO);

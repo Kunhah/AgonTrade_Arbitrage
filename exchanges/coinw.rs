@@ -137,13 +137,9 @@ impl Exchange for CoinWExchange {
     ) -> ExchangeResult<crate::venue_filters::SymbolFilters> {
         use crate::venue_filters::{SymbolFilters, step_to_scale};
 
-        // CoinW's `returnSymbol` is the only public source of per-pair trading
-        // metadata. Unlike `get_symbols` (which keys off the same endpoint),
-        // the live response wraps the entries in a JSON **array**, each entry
-        // carrying a `currencyPair` field in CoinW's underscore format
-        // (e.g. "BTC_USDT"). The `symbol` we receive here is already the
-        // venue-native symbol (see config `exchange_symbol`, e.g. "USDC_USDT"),
-        // so we match it directly against `currencyPair`.
+        // returnSymbol is CoinW's only public source of per-pair metadata. The live
+        // response wraps entries in an array, each with a currencyPair in underscore
+        // format. The symbol we receive is already venue-native, so match it directly.
         let url = format!("{}/api/v1/public?command=returnSymbol", self.base_url);
         let response: Value = self.client.get(url).send().await?.json().await?;
         coinw_check_error(&response)?;
@@ -160,10 +156,9 @@ impl Exchange for CoinWExchange {
         }
         .ok_or_else(|| format!("CoinW returnSymbol: no entry for {symbol}"))?;
 
-        // `pricePrecision` / `countPrecision` are integer decimal-place COUNTS
-        // (verified live: BTC_USDT -> pricePrecision=2, countPrecision=4), so
-        // they map straight to u32 scales. We still defensively accept a step
-        // string via `step_to_scale` if CoinW ever changes the encoding.
+        // pricePrecision / countPrecision are integer decimal-place counts (BTC_USDT ->
+        // 2 and 4), so they map straight to u32 scales. step_to_scale stays as a
+        // defensive fallback if CoinW changes the encoding.
         let scale_from = |field: &str| -> Option<u32> {
             let v = entry.get(field)?;
             if let Some(n) = v.as_u64() {
@@ -173,7 +168,7 @@ impl Exchange for CoinWExchange {
                 return (n >= 0).then_some(n as u32);
             }
             // Decimal-place count encoded as a string ("2"), or a step
-            // string ("0.01") — try the integer reading first, then steps.
+            // string ("0.01") - try the integer reading first, then steps.
             v.as_str().and_then(|s| {
                 s.parse::<u32>()
                     .ok()
@@ -186,10 +181,8 @@ impl Exchange for CoinWExchange {
         let quantity_scale = scale_from("countPrecision")
             .ok_or("CoinW returnSymbol: missing/invalid countPrecision")?;
 
-        // `minBuyCount` is the minimum order quantity in base units;
-        // `minBuyAmount` is the minimum order notional in quote units
-        // (verified live: BTC_USDT -> minBuyAmount="5.0..."). Both arrive as
-        // decimal strings; absent/zero values collapse to `None`.
+        // minBuyCount is minimum quantity in base units, minBuyAmount minimum notional
+        // in quote units. Both arrive as decimal strings; absent/zero collapse to None.
         let decimal_field = |field: &str| -> Option<Decimal> {
             entry
                 .get(field)
@@ -222,12 +215,9 @@ impl Exchange for CoinWExchange {
     }
 
     async fn place_order(&self, order: OrderRequest) -> ExchangeResult<OrderResponse> {
-        // CoinW's `doTrade` endpoint has no time-in-force concept — every
-        // limit order behaves as GTC and rests on the book. Refusing
-        // IOC/FOK/PostOnly explicitly is safer than silently dropping the
-        // intent: arbitrage callers that ask for IOC absolutely do not want
-        // their order resting on the book waiting to fill. Market orders
-        // (no price intent) pass through fine.
+        // CoinW's doTrade has no time-in-force concept, so every limit order rests as
+        // GTC. Refuse IOC/FOK/PostOnly explicitly rather than silently dropping the
+        // intent: an arb caller asking for IOC does not want a resting order.
         if matches!(order.order_type, OrderType::Limit) {
             match &order.time_in_force {
                 None | Some(TimeInForce::GTC) => {}
@@ -423,7 +413,7 @@ impl Exchange for CoinWExchange {
     /// covers spot REST + a separate futures WS (`ws.futurescw.info/perpum`),
     /// and the in-browser spot client multiplexes its quote stream through a
     /// socket.io/engine.io session with no documented schema. We poll the REST
-    /// chart endpoint instead — same trait surface, no fragile reverse-engineering.
+    /// chart endpoint instead - same trait surface, no fragile reverse-engineering.
     async fn start_kline_websocket(
         &self,
         symbol: &str,
@@ -435,7 +425,7 @@ impl Exchange for CoinWExchange {
         let timeframe = timeframe.to_string();
         let period_secs = Self::map_interval_seconds(&timeframe);
         // Poll faster than the candle cadence so the latest in-progress
-        // candle still surfaces — but never tighter than 2s to stay friendly.
+        // candle still surfaces - but never tighter than 2s to stay friendly.
         let poll_secs = std::cmp::max(2, period_secs / 6) as u64;
         let base_url = self.base_url.clone();
         let client = self.client.clone();
@@ -506,6 +496,64 @@ impl Exchange for CoinWExchange {
         Ok(())
     }
 
+    async fn start_quote_websocket_batch(
+        &self,
+        symbols: &[String],
+        signal_sender: broadcast::Sender<QuoteSignal>,
+    ) -> ExchangeResult<bool> {
+        if symbols.is_empty() {
+            return Ok(false);
+        }
+        // CoinW has no public quote websocket. The per-symbol path spawned one REST
+        // poller per symbol, each fetching the entire returnTicker every 500ms. This
+        // batch form polls once and fans the response out to every requested symbol.
+        let symbols = symbols.to_vec();
+        let base_url = self.base_url.clone();
+        let client = self.client.clone();
+
+        tokio::spawn(async move {
+            loop {
+                if signal_sender.receiver_count() == 0 {
+                    return;
+                }
+                let url = format!("{}/api/v1/public?command=returnTicker", base_url);
+                if let Ok(resp) = client.get(&url).send().await {
+                    if let Ok(json) = resp.json::<Value>().await {
+                        if coinw_check_error(&json).is_ok() {
+                            for symbol in &symbols {
+                                let ticker = &json["data"][symbol];
+                                let bid = ticker["highestBid"]
+                                    .as_str()
+                                    .and_then(|v| Decimal::from_str(v).ok());
+                                let ask = ticker["lowestAsk"]
+                                    .as_str()
+                                    .and_then(|v| Decimal::from_str(v).ok());
+                                if let (Some(bid_price), Some(ask_price)) = (bid, ask) {
+                                    let signal = QuoteSignal {
+                                        symbol: symbol.clone(),
+                                        bid_price,
+                                        ask_price,
+                                        bid_size: Decimal::ONE,
+                                        ask_size: Decimal::ONE,
+                                        timestamp: chrono::Utc::now(),
+                                        exchange_type: ExchangeType::CoinW,
+                                    };
+                                    if signal_sender.send(signal).is_err() {
+                                        return;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                // Keep the cadence well under the bot's `max_quote_age` so
+                // emitted quotes aren't immediately stale (default 800ms).
+                tokio::time::sleep(Duration::from_millis(500)).await;
+            }
+        });
+        Ok(true)
+    }
+
     async fn start_quote_websocket(
         &self,
         symbol: &str,
@@ -545,98 +593,13 @@ impl Exchange for CoinWExchange {
                         }
                     }
                 }
-                // CoinW has no public quote websocket, so this loop polls
-                // returnTicker. Keep the cadence well under the bot's
-                // `max_quote_age` so emitted quotes aren't immediately stale
-                // (default is 800ms — see SymbolConfig).
+                // No public quote websocket, so poll returnTicker. Keep the cadence well under
+                // max_quote_age (800ms by default) so emitted quotes aren't immediately stale.
                 tokio::time::sleep(Duration::from_millis(500)).await;
             }
         });
 
         Ok(())
-    }
-
-    /// CoinW has no public spot quote websocket, so quotes come from polling
-    /// `returnTicker`. That response carries EVERY market in one payload, so
-    /// spawning a poller per symbol means N full fetches per cycle for N
-    /// symbols. This batch override collapses that to ONE fetch per cycle: a
-    /// single task pulls `returnTicker` once, parses it once, then fans the
-    /// single response out to every requested symbol. The per-symbol lookup
-    /// and bid/ask parsing are kept identical to `start_quote_websocket` so
-    /// symbols resolve and quotes price the same way.
-    async fn start_quote_websocket_batch(
-        &self,
-        exchange_symbols: &[String],
-        signal_sender: broadcast::Sender<QuoteSignal>,
-    ) -> ExchangeResult<bool> {
-        if exchange_symbols.is_empty() {
-            return Ok(false);
-        }
-        let symbols: Vec<String> = exchange_symbols.to_vec();
-        let base_url = self.base_url.clone();
-        let client = self.client.clone();
-
-        tokio::spawn(async move {
-            loop {
-                // Stop polling once nobody is listening anymore.
-                if signal_sender.receiver_count() == 0 {
-                    return;
-                }
-                let url = format!("{}/api/v1/public?command=returnTicker", base_url);
-                match client.get(&url).send().await {
-                    Ok(resp) => match resp.json::<Value>().await {
-                        Ok(json) => {
-                            if let Err(e) = coinw_check_error(&json) {
-                                crate::exchanges::websocket_manager::record_ws_connection_failure(
-                                    &e.to_string(),
-                                );
-                            } else {
-                                let now = chrono::Utc::now();
-                                // ONE parsed payload feeds every requested symbol.
-                                for symbol in &symbols {
-                                    let ticker = &json["data"][symbol];
-                                    let bid = ticker["highestBid"]
-                                        .as_str()
-                                        .and_then(|v| Decimal::from_str(v).ok());
-                                    let ask = ticker["lowestAsk"]
-                                        .as_str()
-                                        .and_then(|v| Decimal::from_str(v).ok());
-                                    if let (Some(bid_price), Some(ask_price)) = (bid, ask) {
-                                        let signal = QuoteSignal {
-                                            symbol: symbol.clone(),
-                                            bid_price,
-                                            ask_price,
-                                            bid_size: Decimal::ONE,
-                                            ask_size: Decimal::ONE,
-                                            timestamp: now,
-                                            exchange_type: ExchangeType::CoinW,
-                                        };
-                                        if signal_sender.send(signal).is_err() {
-                                            return;
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                        Err(e) => {
-                            crate::exchanges::websocket_manager::record_ws_connection_failure(
-                                &e.to_string(),
-                            );
-                        }
-                    },
-                    Err(e) => {
-                        crate::exchanges::websocket_manager::record_ws_connection_failure(
-                            &e.to_string(),
-                        );
-                    }
-                }
-                // Same cadence as the single-symbol poller: well under the bot's
-                // default `max_quote_age` (800ms) so quotes aren't born stale.
-                tokio::time::sleep(Duration::from_millis(500)).await;
-            }
-        });
-
-        Ok(true)
     }
 
     async fn stop_kline_websocket(&self, _bot_id: Uuid) -> ExchangeResult<()> {

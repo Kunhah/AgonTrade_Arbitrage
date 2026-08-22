@@ -4,12 +4,12 @@
 //! they can be replayed deterministically by [`crate::backtest`]. One JSON
 //! object per line; each is a depth snapshot stamped with a wall-clock
 //! millisecond timestamp. Recording the *book* (not just top-of-book) is what
-//! lets the backtester reproduce realistic slippage — the same thing shadow
+//! lets the backtester reproduce realistic slippage - the same thing shadow
 //! mode does live, but now repeatable.
 //!
 //! Run with `ARB_RUN_MODE=record`. Tuned by env:
 //! - `ARB_RECORD_OUT`         output path (default `recording.jsonl`). A path
-//!                            ending in `.gz` is gzip-compressed on the fly —
+//!                            ending in `.gz` is gzip-compressed on the fly -
 //!                            recommended for long runs, since raw L2 depth is
 //!                            bulky (~GB/day) and compresses ~5-10x.
 //! - `ARB_RECORD_DEPTH`       L2 levels per snapshot (default 50)
@@ -21,7 +21,7 @@
 //!                            and the replay reader handles multi-member gzip).
 //! - `ARB_RECORD_ENSURE_DAYS` when set, "top up to N days" mode (deploy-time
 //!                            bootstrap): measure how much the existing output
-//!                            already spans, exit immediately if it's ≥ N days,
+//!                            already spans, exit immediately if it's >= N days,
 //!                            otherwise record only the *deficit* (appending)
 //!                            and stop. Overrides `ARB_RECORD_SECS`/`_APPEND`.
 //!
@@ -117,7 +117,7 @@ fn open_output(path: &str, append: bool) -> std::io::Result<std::fs::File> {
     options.open(path)
 }
 
-/// Capture-time span (seconds) already present in `path`: `max(ts) − min(ts)`
+/// Capture-time span (seconds) already present in `path`: `max(ts) - min(ts)`
 /// over the recorded snapshots. Returns 0 when the file is missing, empty, or
 /// unreadable. Reads only the `ts_ms` field, so it's cheap even on a big gzip.
 fn existing_span_secs(path: &str) -> i64 {
@@ -157,7 +157,7 @@ pub async fn run(config: BotConfig) -> Result<()> {
 
     // "Ensure N days" bootstrap: only record the deficit, and skip entirely if
     // the output already covers the target. Lets a deploy run the recorder
-    // unconditionally — it records on a fresh volume, no-ops once it has enough.
+    // unconditionally - it records on a fresh volume, no-ops once it has enough.
     if let Some(ensure_days) = std::env::var("ARB_RECORD_ENSURE_DAYS")
         .ok()
         .and_then(|v| v.parse::<f64>().ok())
@@ -170,7 +170,7 @@ pub async fn run(config: BotConfig) -> Result<()> {
                 path = %out_path,
                 have_days = have_secs as f64 / 86_400.0,
                 target_days = ensure_days,
-                "recorder: already have enough data — nothing to record"
+                "recorder: already have enough data - nothing to record"
             );
             return Ok(());
         }
@@ -186,15 +186,13 @@ pub async fn run(config: BotConfig) -> Result<()> {
         append = true; // extend the existing file rather than overwrite it
     }
 
-    // Raw adapters (no shadow wrapping) — we want the real book.
+    // Raw adapters (no shadow wrapping) - we want the real book.
     let exchanges = crate::app::build_exchanges(&config, false)?;
 
     let (tx, mut rx) = mpsc::channel::<RecordedBook>(4096);
 
-    // Writer task: owns the file, drains the channel, flushes on close. Runs on
-    // a blocking thread because gzip (flate2) is synchronous; the recorder
-    // process does nothing else, so a dedicated blocking writer is the clean
-    // fit. A `.gz` output path is compressed on the fly.
+    // Writer task: owns the file, drains the channel, flushes on close. Runs on a
+    // blocking thread because gzip is synchronous. A .gz path compresses on the fly.
     let writer_path = out_path.clone();
     let writer = tokio::task::spawn_blocking(move || -> u64 {
         let file = match open_output(&writer_path, append) {
@@ -267,7 +265,7 @@ pub async fn run(config: BotConfig) -> Result<()> {
         interval_ms,
         duration_secs,
         append,
-        "recorder started — capturing real L2 depth"
+        "recorder started - capturing real L2 depth"
     );
 
     // Stop on duration (if set) or Ctrl-C, then abort pollers so the writer's

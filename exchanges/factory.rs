@@ -1,8 +1,9 @@
 use crate::exchanges::{
     binance_futures::BinanceFuturesExchange, binance_spot::BinanceSpotExchange,
-    bybit::BybitExchange, coinbase::CoinbaseExchange, coinex::CoinExExchange, coinw::CoinWExchange,
-    gmx_v2::GmxV2Exchange, kraken::KrakenExchange, kraken_futures::KrakenFuturesExchange,
-    kucoin::KuCoinExchange, mexc::MexcExchange, okx::OkxExchange, onchain::OnChainConfig,
+    bybit::BybitExchange, bybit_futures::BybitFuturesExchange, coinbase::CoinbaseExchange,
+    coinex::CoinExExchange, coinw::CoinWExchange, gmx_v2::GmxV2Exchange, kraken::KrakenExchange,
+    kraken_futures::KrakenFuturesExchange, kucoin::KuCoinExchange, mexc::MexcExchange,
+    mexc_futures::MexcFuturesExchange, okx::OkxExchange, onchain::OnChainConfig,
     onchain::OnChainDexExchange, pancakeswap::PancakeSwapExchange, polymarket::PolymarketExchange,
     sushiswap::SushiSwapExchange, traits::*,
 };
@@ -76,6 +77,16 @@ impl ExchangeFactory {
                 }
             }
             ExchangeType::Bybit => Arc::new(BybitExchange::new(config.api_key, config.secret_key)),
+            ExchangeType::BybitFutures => {
+                if config.is_testnet {
+                    Arc::new(BybitFuturesExchange::new_demo(
+                        config.api_key,
+                        config.secret_key,
+                    ))
+                } else {
+                    Arc::new(BybitFuturesExchange::new(config.api_key, config.secret_key))
+                }
+            }
             ExchangeType::Coinbase => {
                 let passphrase = config
                     .passphrase
@@ -96,6 +107,9 @@ impl ExchangeFactory {
                 }
             }
             ExchangeType::MEXC => Arc::new(MexcExchange::new(config.api_key, config.secret_key)),
+            // Public contract endpoints only - the adapter takes no credentials
+            // because MEXC won't accept contract orders from ordinary keys.
+            ExchangeType::MEXCFutures => Arc::new(MexcFuturesExchange::new()),
             ExchangeType::OKX => {
                 let passphrase = config.passphrase.ok_or("Passphrase required for OKX")?;
                 if config.is_testnet {
@@ -157,7 +171,7 @@ impl ExchangeFactory {
             }
             ExchangeType::CoinW => Arc::new(CoinWExchange::new(config.api_key, config.secret_key)),
             ExchangeType::GmxV2 => {
-                // GMX V2 signs on the user's wallet — no api_key/secret needed,
+                // GMX V2 signs on the user's wallet - no api_key/secret needed,
                 // just the target chain.
                 let chain_id = config.gmx_chain_id.unwrap_or(42161);
                 Arc::new(GmxV2Exchange::new(chain_id))
@@ -190,15 +204,17 @@ impl ExchangeFactory {
         Ok(exchange)
     }
 
-    /// Every exchange type we know how to instantiate — including ones that
+    /// Every exchange type we know how to instantiate - including ones that
     /// can't trade yet. Use [`Self::trading_exchanges`] for the user-facing list.
     pub fn all_exchanges() -> Vec<ExchangeType> {
         vec![
             ExchangeType::BinanceSpot,
             ExchangeType::BinanceFutures,
             ExchangeType::Bybit,
+            ExchangeType::BybitFutures,
             ExchangeType::Coinbase,
             ExchangeType::MEXC,
+            ExchangeType::MEXCFutures,
             ExchangeType::OKX,
             ExchangeType::BloFin,
             ExchangeType::Kraken,
@@ -212,22 +228,20 @@ impl ExchangeFactory {
         ]
     }
 
-    /// Exchanges whose place/cancel/balances triad is implemented — i.e. those
+    /// Exchanges whose place/cancel/balances triad is implemented - i.e. those
     /// the dashboard can offer as live or simulated trading targets.
     pub fn trading_exchanges() -> Vec<ExchangeType> {
         Self::all_exchanges()
             .into_iter()
-            // `can_trade()` requires place/cancel/balances. On-chain DEX swaps
-            // are atomic and can't be canceled, so they fail that triad — but
-            // they ARE valid arb targets (place + balances + atomic swap). Add
-            // OnChain explicitly rather than relaxing the global predicate,
-            // which would also surface unrelated half-wired DEX stubs.
+            // can_trade() requires place/cancel/balances. On-chain DEX swaps are atomic and
+            // can't be canceled, so they fail that triad despite being valid arb targets.
+            // Add OnChain explicitly rather than relaxing the global predicate.
             .filter(|t| Self::capabilities(t).can_trade() || matches!(t, ExchangeType::OnChain))
             .collect()
     }
 
     /// Backwards-compatible alias. The "supported" surface area now means
-    /// "supported for trading" — half-implemented adapters are hidden.
+    /// "supported for trading" - half-implemented adapters are hidden.
     pub fn get_supported_exchanges() -> Vec<ExchangeType> {
         Self::trading_exchanges()
     }
@@ -255,7 +269,7 @@ impl ExchangeFactory {
                 ),
                 futures,
                 leverage: futures,
-                // Sweep is only meaningful on a spot venue — futures balances
+                // Sweep is only meaningful on a spot venue - futures balances
                 // are quote-collateral only, not separate volatile assets.
                 can_convert: !futures,
             },
@@ -370,10 +384,9 @@ impl ExchangeFactory {
                 can_convert: false,
             },
             ExchangeType::GmxV2 => ExchangeCapabilities {
-                // The trade triad runs through `prepare_evm_order` on the
-                // frontend, not the standard CEX path — flag the CEX-shaped
-                // capabilities false so the dashboard's `can_trade()` filter
-                // doesn't list GMX V2 as a generic trading target.
+                // The trade triad runs through prepare_evm_order on the frontend, not the CEX
+                // path, so flag the CEX-shaped capabilities false to keep GMX V2 out of the
+                // dashboard's can_trade() filter.
                 place_order: false,
                 cancel_order: false,
                 get_order: false,
@@ -384,6 +397,38 @@ impl ExchangeFactory {
                 quote_websocket: false,
                 futures: true,
                 leverage: true,
+                can_convert: false,
+            },
+            ExchangeType::BybitFutures => ExchangeCapabilities {
+                place_order: true,
+                cancel_order: true,
+                get_order: true,
+                get_balances: true,
+                get_positions: true,
+                klines: true,
+                kline_websocket: true,
+                quote_websocket: true,
+                futures: true,
+                leverage: true,
+                // Perp balances are quote collateral, not separate volatile
+                // assets, so there is nothing for the sweeper to convert.
+                can_convert: false,
+            },
+            ExchangeType::MEXCFutures => ExchangeCapabilities {
+                // Data-only: MEXC restricts contract order placement to
+                // approved accounts, so every trading method errors and the
+                // venue must not reach the dashboard's trading targets. See
+                // `exchanges/mexc_futures.rs`.
+                place_order: false,
+                cancel_order: false,
+                get_order: false,
+                get_balances: false,
+                get_positions: false,
+                klines: true,
+                kline_websocket: false,
+                quote_websocket: true,
+                futures: true,
+                leverage: false,
                 can_convert: false,
             },
             ExchangeType::KrakenFutures => ExchangeCapabilities {
@@ -403,10 +448,8 @@ impl ExchangeFactory {
                 can_convert: false,
             },
             ExchangeType::OnChain => ExchangeCapabilities {
-                // The adapter implements live swaps (UniV2 router) + ERC-20
-                // balance reads + pool price reads. Swaps are atomic, so
-                // cancel/get_order stay false (handled by `trading_exchanges`,
-                // which whitelists OnChain despite the missing cancel).
+                // Live swaps (UniV2 router) plus ERC-20 balance and pool price reads. Swaps are
+                // atomic, so cancel/get_order stay false; trading_exchanges whitelists OnChain.
                 place_order: true,
                 cancel_order: false,
                 get_order: false,
@@ -420,10 +463,8 @@ impl ExchangeFactory {
                 can_convert: false,
             },
             ExchangeType::Polymarket => ExchangeCapabilities {
-                // Read-only data source: the connector serves the public CLOB
-                // order book (get_market_data / get_order_book) but does not
-                // place orders yet. can_trade() is false, so it surfaces in the
-                // exchange catalog as a source, not a trading target.
+                // Read-only data source: serves the public CLOB order book but places no orders
+                // yet, so it surfaces in the catalog as a source rather than a trading target.
                 place_order: false,
                 cancel_order: false,
                 get_order: false,
@@ -443,7 +484,10 @@ impl ExchangeFactory {
     pub fn supports_futures(exchange_type: &ExchangeType) -> bool {
         matches!(
             exchange_type,
-            ExchangeType::BinanceFutures | ExchangeType::GmxV2 | ExchangeType::BloFin
+            ExchangeType::BinanceFutures
+                | ExchangeType::BybitFutures
+                | ExchangeType::MEXCFutures
+                | ExchangeType::GmxV2
         )
     }
 
@@ -456,9 +500,7 @@ impl ExchangeFactory {
     pub fn get_leverage_limits(exchange_type: &ExchangeType) -> Option<(u32, u32)> {
         match exchange_type {
             ExchangeType::BinanceFutures => Some((1, 125)),
-            // BloFin publishes maxLeverage per instrument (150x on BTC-USDT,
-            // lower on alts); 150 is the venue-wide ceiling.
-            ExchangeType::BloFin => Some((1, 150)),
+            ExchangeType::BybitFutures => Some((1, 100)),
             // GMX V2 leverage caps vary per market; 50x is the practical ceiling.
             ExchangeType::GmxV2 => Some((1, 50)),
             _ => None,
@@ -468,7 +510,7 @@ impl ExchangeFactory {
     /// Map a canonical "BASE/QUOTE" pair to the symbol form a given exchange
     /// expects on the wire. Operators enter `BTC/USDT` once and the bot rewrites
     /// it for each venue (Binance `BTCUSDT`, KuCoin `BTC-USDT`, CoinW `BTC_USDT`,
-    /// Kraken `BTC/USDT` for WS — the Kraken adapter converts to `XBTUSDT`
+    /// Kraken `BTC/USDT` for WS - the Kraken adapter converts to `XBTUSDT`
     /// internally for REST).
     pub fn canonical_exchange_symbol(exchange_type: &ExchangeType, canonical: &str) -> String {
         let (base, quote) = split_pair(canonical);
@@ -479,12 +521,15 @@ impl ExchangeFactory {
             ExchangeType::BinanceSpot
             | ExchangeType::BinanceFutures
             | ExchangeType::Bybit
+            | ExchangeType::BybitFutures
             | ExchangeType::MEXC
             | ExchangeType::CoinEx => format!("{base}{quote}"),
+            // MEXC's contract API keeps the separator its spot API drops.
+            ExchangeType::MEXCFutures => format!("{base}_{quote}"),
             ExchangeType::KuCoin
             | ExchangeType::OKX
-            | ExchangeType::Coinbase
-            | ExchangeType::BloFin => {
+            | ExchangeType::BloFin
+            | ExchangeType::Coinbase => {
                 format!("{base}-{quote}")
             }
             ExchangeType::CoinW => format!("{base}_{quote}"),
@@ -494,7 +539,7 @@ impl ExchangeFactory {
             | ExchangeType::OnChain
             | ExchangeType::GmxV2 => format!("{base}/{quote}"),
             // Polymarket "symbols" are opaque CLOB token ids, not BASE/QUOTE
-            // pairs — pass them through unchanged.
+            // pairs - pass them through unchanged.
             ExchangeType::Polymarket => canonical.trim().to_string(),
         }
     }
@@ -525,7 +570,7 @@ impl ExchangeFactory {
                 }
             }
             ExchangeType::Polymarket => {
-                // Read-only public data source — no API key/secret required.
+                // Read-only public data source - no API key/secret required.
             }
             _ => {
                 if config.api_key.is_empty() {
@@ -538,10 +583,7 @@ impl ExchangeFactory {
 
                 if matches!(
                     config.exchange_type,
-                    ExchangeType::Coinbase
-                        | ExchangeType::OKX
-                        | ExchangeType::KuCoin
-                        | ExchangeType::BloFin
+                    ExchangeType::Coinbase | ExchangeType::OKX | ExchangeType::KuCoin
                 ) {
                     if config.passphrase.is_none() || config.passphrase.as_ref().unwrap().is_empty()
                     {

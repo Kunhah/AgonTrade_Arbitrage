@@ -29,7 +29,7 @@ fn kraken_rest_pair(symbol: &str) -> String {
 }
 
 /// Map Kraken's order status string into the trait enum. `closed` means
-/// fully filled (Kraken doesn't distinguish partial fills via status —
+/// fully filled (Kraken doesn't distinguish partial fills via status -
 /// `vol_exec` does that). `pending`/`open` stay as `New` so the polling
 /// loop keeps waiting; `canceled`/`expired`/`rejected` are definitive.
 fn parse_kraken_order_status(value: &str) -> OrderStatus {
@@ -53,7 +53,7 @@ pub struct KrakenExchange {
 
 /// Kraken's REST envelope is `{ "error": [...], "result": {...} }`. A
 /// non-empty `error` array means the call failed even when the HTTP status
-/// was 200 — surface it as an Err instead of panicking on `result.as_object()`.
+/// was 200 - surface it as an Err instead of panicking on `result.as_object()`.
 fn kraken_check_error(response: &Value) -> ExchangeResult<()> {
     if let Some(errors) = response.get("error").and_then(Value::as_array) {
         if !errors.is_empty() {
@@ -151,6 +151,10 @@ impl Exchange for KrakenExchange {
         })
     }
 
+    fn supports_order_book(&self) -> bool {
+        true
+    }
+
     async fn get_order_book(&self, symbol: &str, depth: u32) -> ExchangeResult<OrderBookData> {
         let rest_pair = kraken_rest_pair(symbol);
         let url = format!(
@@ -159,10 +163,8 @@ impl Exchange for KrakenExchange {
         );
         let response: Value = self.client.get(&url).send().await?.json().await?;
         kraken_check_error(&response)?;
-        // Kraken keys `result` by altname (which can drift from the requested
-        // pair), so take the single returned entry. Each level is
-        // [price, volume, timestamp] — parse_level_pairs ignores the trailing
-        // timestamp.
+        // Kraken keys result by altname, which can drift from the requested pair, so
+        // take the single returned entry. parse_level_pairs ignores the trailing timestamp.
         let book = response
             .get("result")
             .and_then(Value::as_object)
@@ -191,10 +193,8 @@ impl Exchange for KrakenExchange {
         let response: Value = self.client.get(&url).send().await?.json().await?;
         kraken_check_error(&response)?;
 
-        // Kraken keys `result` by altname (e.g. `XBTUSDT`), which can drift
-        // from the requested pair, so take the single returned entry rather
-        // than indexing by `rest_pair`. Missing entry → Err so the caller
-        // falls back to family defaults.
+        // Kraken keys result by altname (e.g. XBTUSDT), which can drift from the
+        // requested pair, so take the single entry rather than indexing by rest_pair.
         let pair = response
             .get("result")
             .and_then(Value::as_object)
@@ -217,7 +217,7 @@ impl Exchange for KrakenExchange {
             as u32;
 
         // `ordermin` (base qty) and `costmin` (quote notional) are strings and
-        // optional across pairs — parse softly into `None` on absence.
+        // optional across pairs - parse softly into `None` on absence.
         let min_qty = pair
             .get("ordermin")
             .and_then(Value::as_str)
@@ -478,7 +478,7 @@ impl Exchange for KrakenExchange {
         kraken_check_error(&response)?;
 
         // Kraken keys the OHLC payload under the resolved pair, not necessarily
-        // the requested one — fall back to the first array entry under
+        // the requested one - fall back to the first array entry under
         // `result` so we don't panic on prefix drift (XBTUSD vs XXBTZUSD).
         let data = response["result"][symbol]
             .as_array()
@@ -533,7 +533,7 @@ impl Exchange for KrakenExchange {
                 }
                 match connect_with_retry(ws_url).await {
                     Ok((ws_stream, _)) => {
-                        println!("✅ Connected to Kraken WebSocket v2");
+                        println!("Connected to Kraken WebSocket v2");
                         let (mut write, mut read) = ws_stream.split();
 
                         let subscribe_msg = json!({
@@ -549,7 +549,7 @@ impl Exchange for KrakenExchange {
                             .send(Message::Text(subscribe_msg.to_string().into()))
                             .await
                         {
-                            println!("⚠️ Failed to subscribe: {}", e);
+                            println!("Failed to subscribe: {}", e);
                             continue;
                         }
 
@@ -572,7 +572,7 @@ impl Exchange for KrakenExchange {
                                                 };
 
                                                 if signal_sender.send(signal).is_err() {
-                                                    println!("❌ Signal sender closed for bot {}", bot_id);
+                                                    println!("Signal sender closed for bot {}", bot_id);
                                                     return;
                                                 }
                                                 }
@@ -586,7 +586,7 @@ impl Exchange for KrakenExchange {
                                             break;
                                         }
                                         Some(Err(e)) => {
-                                            println!("⚠️ Kraken WebSocket error: {}", e);
+                                            println!("Kraken WebSocket error: {}", e);
                                             break;
                                         }
                                         None => break,
@@ -596,7 +596,7 @@ impl Exchange for KrakenExchange {
 
                                 _ = ping_interval.tick() => {
                                     if let Err(e) = send_ping(&mut write).await {
-                                        println!("⚠️ Failed to send ping: {}", e);
+                                        println!("Failed to send ping: {}", e);
                                         break;
                                     }
                                 }
@@ -606,7 +606,7 @@ impl Exchange for KrakenExchange {
                         println!("🔄 Reconnecting Kraken WebSocket...");
                     }
                     Err(e) => {
-                        println!("❌ Failed to connect to Kraken WebSocket: {}", e);
+                        println!("Failed to connect to Kraken WebSocket: {}", e);
                         tokio::time::sleep(tokio::time::Duration::from_secs(5)).await;
                     }
                 }
@@ -614,6 +614,51 @@ impl Exchange for KrakenExchange {
         });
 
         Ok(())
+    }
+
+    async fn start_quote_websocket_batch(
+        &self,
+        symbols: &[String],
+        signal_sender: broadcast::Sender<QuoteSignal>,
+    ) -> ExchangeResult<bool> {
+        if symbols.is_empty() {
+            return Ok(false);
+        }
+        // Kraken v2 ticker entries carry `symbol`, so one connection
+        // subscribed to the whole `symbol` array routes cleanly.
+        fn parse(value: &Value) -> Option<ParsedQuote> {
+            let entry = value.get("data")?.as_array()?.first()?;
+            Some(ParsedQuote {
+                symbol: entry.get("symbol")?.as_str()?.to_string(),
+                bid_price: Decimal::from_f64(entry.get("bid")?.as_f64()?)?,
+                ask_price: Decimal::from_f64(entry.get("ask")?.as_f64()?)?,
+                bid_size: entry
+                    .get("bid_qty")
+                    .and_then(|v| v.as_f64())
+                    .and_then(Decimal::from_f64)
+                    .unwrap_or(Decimal::ONE),
+                ask_size: entry
+                    .get("ask_qty")
+                    .and_then(|v| v.as_f64())
+                    .and_then(Decimal::from_f64)
+                    .unwrap_or(Decimal::ONE),
+            })
+        }
+        let subscribe = vec![json!({
+            "method": "subscribe",
+            "params": { "channel": "ticker", "symbol": symbols }
+        })];
+        start_combined_json_quotes(
+            "wss://ws.kraken.com/v2".to_string(),
+            subscribe,
+            WsKeepAlive::Frame {
+                interval: std::time::Duration::from_secs(20),
+            },
+            ExchangeType::Kraken,
+            parse,
+            signal_sender,
+        );
+        Ok(true)
     }
 
     async fn start_quote_websocket(
@@ -710,92 +755,6 @@ impl Exchange for KrakenExchange {
         });
 
         Ok(())
-    }
-
-    /// Collapse the whole symbol universe onto ONE Kraken WS v2 connection
-    /// instead of a socket per symbol. Kraken v2 accepts an array of symbols in
-    /// a single `ticker` subscribe and pushes one `data` array per frame whose
-    /// entries carry their own `symbol`, so the parse closure routes by that
-    /// field. Returns `true` (handled) so the orchestrator skips the per-symbol
-    /// path; `false` when there's nothing to subscribe.
-    async fn start_quote_websocket_batch(
-        &self,
-        exchange_symbols: &[String],
-        signal_sender: broadcast::Sender<QuoteSignal>,
-    ) -> ExchangeResult<bool> {
-        if exchange_symbols.is_empty() {
-            return Ok(false);
-        }
-
-        // One subscribe message carrying the whole symbol array (Kraken WS v2).
-        let subscribe_msg = json!({
-            "method": "subscribe",
-            "params": {
-                "channel": "ticker",
-                "symbol": exchange_symbols.to_vec()
-            }
-        })
-        .to_string();
-
-        // Route by the `symbol` field in each ticker entry; emit one
-        // ParsedQuote per entry. Heartbeat / status / ack frames carry no
-        // usable `data` array (or no bid/ask), so they yield an empty Vec.
-        let parse = std::sync::Arc::new(|text: &str| -> Vec<ParsedQuote> {
-            let Ok(json_msg) = serde_json::from_str::<Value>(text) else {
-                return Vec::new();
-            };
-            let Some(data) = json_msg.get("data").and_then(|value| value.as_array()) else {
-                return Vec::new();
-            };
-
-            let mut quotes = Vec::with_capacity(data.len());
-            for entry in data {
-                let Some(symbol) = entry.get("symbol").and_then(|value| value.as_str()) else {
-                    continue;
-                };
-                let bid_price = entry
-                    .get("bid")
-                    .and_then(|value| value.as_f64())
-                    .and_then(Decimal::from_f64);
-                let ask_price = entry
-                    .get("ask")
-                    .and_then(|value| value.as_f64())
-                    .and_then(Decimal::from_f64);
-                let bid_size = entry
-                    .get("bid_qty")
-                    .and_then(|value| value.as_f64())
-                    .and_then(Decimal::from_f64)
-                    .unwrap_or(Decimal::ONE);
-                let ask_size = entry
-                    .get("ask_qty")
-                    .and_then(|value| value.as_f64())
-                    .and_then(Decimal::from_f64)
-                    .unwrap_or(Decimal::ONE);
-
-                if let (Some(bid_price), Some(ask_price)) = (bid_price, ask_price) {
-                    quotes.push(ParsedQuote {
-                        symbol: symbol.to_string(),
-                        bid_price,
-                        ask_price,
-                        bid_size,
-                        ask_size,
-                    });
-                }
-            }
-            quotes
-        });
-
-        start_combined_json_quotes(
-            "wss://ws.kraken.com/v2".to_string(),
-            vec![subscribe_msg],
-            WsKeepAlive::Frame,
-            std::time::Duration::from_secs(20),
-            parse,
-            signal_sender,
-            ExchangeType::Kraken,
-        );
-
-        Ok(true)
     }
 
     async fn stop_kline_websocket(

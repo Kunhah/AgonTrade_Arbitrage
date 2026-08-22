@@ -13,24 +13,24 @@ use uuid::Uuid;
 /// This adapter is **read-only** for now: it exposes the public CLOB order
 /// book + Gamma market catalog so the prediction-arbitrage scanner
 /// ([`crate::prediction`]) can detect "YES + NO < \$1" and neg-risk basket
-/// mispricings. It does *not* place orders — order placement needs EIP-712
+/// mispricings. It does *not* place orders - order placement needs EIP-712
 /// signing against the CLOB / CTF split-merge contracts, which is the phase-2
 /// live path. Every trading method therefore returns "not implemented", and
 /// [`ExchangeCapabilities::can_trade`] is false, so the dashboard lists it as a
 /// data source rather than a trading target.
 ///
 /// Reads need no auth (public endpoints):
-///   * Gamma  `https://gamma-api.polymarket.com/markets` — market catalog,
+///   * Gamma  `https://gamma-api.polymarket.com/markets` - market catalog,
 ///     `clobTokenIds` (index 0 = YES, 1 = NO), `negRisk` flag, liquidity.
-///   * CLOB   `https://clob.polymarket.com/book`  — single-token order book.
-///   * CLOB   `https://clob.polymarket.com/books` — batched (≤50 tokens/call).
+///   * CLOB   `https://clob.polymarket.com/book`  - single-token order book.
+///   * CLOB   `https://clob.polymarket.com/books` - batched (<=50 tokens/call).
 pub struct PolymarketExchange {
     http: Client,
     gamma_base: String,
     clob_base: String,
 }
 
-/// One tradable outcome of a market — a single CLOB token. A binary market has
+/// One tradable outcome of a market - a single CLOB token. A binary market has
 /// two (YES at index 0, NO at index 1). `token_id` is the CLOB `asset_id` used
 /// to fetch the order book.
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
@@ -50,13 +50,13 @@ pub struct PredictionMarket {
     /// Stable per-market id (Polymarket `conditionId`).
     pub condition_id: String,
     pub question: String,
-    /// True when this market trades on the neg-risk CTF contracts — its
+    /// True when this market trades on the neg-risk CTF contracts - its
     /// outcomes are linked to the other markets in the same neg-risk group.
     pub neg_risk: bool,
     /// Group key shared by every binary market in a neg-risk event
     /// (Polymarket `negRiskMarketID`). `None` for standalone binary markets.
     pub neg_risk_market_id: Option<String>,
-    /// Gamma liquidity figure — used to rank the scan universe so we spend the
+    /// Gamma liquidity figure - used to rank the scan universe so we spend the
     /// (Cloudflare-throttled) book-fetch budget on markets that can actually
     /// absorb size.
     pub liquidity_usd: Decimal,
@@ -77,7 +77,7 @@ impl PredictionMarket {
 }
 
 impl PolymarketExchange {
-    /// The CLOB base URL — used by the live executor to build order requests.
+    /// The CLOB base URL - used by the live executor to build order requests.
     pub fn clob_base(&self) -> &str {
         &self.clob_base
     }
@@ -98,7 +98,7 @@ impl PolymarketExchange {
     /// `clobTokenIds` and `outcomes` arrive from Gamma as JSON-*encoded
     /// strings* (e.g. `"[\"123\",\"456\"]"`), so we parse them a second time.
     /// Markets missing a two-token pair or an order book are skipped rather
-    /// than failing the whole page — one malformed row can't blind the scan.
+    /// than failing the whole page - one malformed row can't blind the scan.
     pub async fn discover_markets(&self, limit: usize) -> ExchangeResult<Vec<PredictionMarket>> {
         let url = format!(
             "{}/markets?active=true&closed=false&archived=false&limit={}&order=liquidityNum&ascending=false",
@@ -111,7 +111,7 @@ impl PolymarketExchange {
         }
         let body: Value = resp.json().await?;
         // Gamma returns either a bare array or `{ "data": [...] }` depending on
-        // endpoint version — accept both.
+        // endpoint version - accept both.
         let rows = body
             .as_array()
             .cloned()
@@ -128,9 +128,9 @@ impl PolymarketExchange {
     }
 
     /// Fetch order books for up to 50 token ids in one batched CLOB call.
-    /// Returns a `token_id → OrderBookData` map (bids best-first / descending,
+    /// Returns a `token_id -> OrderBookData` map (bids best-first / descending,
     /// asks best-first / ascending). Tokens the venue doesn't answer for are
-    /// simply absent — the caller treats a missing token as "no book this tick".
+    /// simply absent - the caller treats a missing token as "no book this tick".
     pub async fn fetch_books(
         &self,
         token_ids: &[String],
@@ -171,7 +171,7 @@ pub fn parse_gamma_market_public(row: &Value) -> Option<PredictionMarket> {
     parse_gamma_market(row)
 }
 
-/// [`decode_string_array`] for other Gamma readers — the JSON-encoded-string
+/// [`decode_string_array`] for other Gamma readers - the JSON-encoded-string
 /// array convention is catalog-wide, not specific to this module.
 pub fn decode_string_array_public(node: Option<&Value>) -> Option<Vec<String>> {
     decode_string_array(node)
@@ -193,7 +193,7 @@ fn parse_gamma_market(row: &Value) -> Option<PredictionMarket> {
         .to_string();
 
     let token_ids = decode_string_array(row.get("clobTokenIds"))?;
-    // Only classic binary markets (YES/NO) — multi-token markets aren't the
+    // Only classic binary markets (YES/NO) - multi-token markets aren't the
     // CLOB shape we model.
     if token_ids.len() != 2 {
         return None;
@@ -356,6 +356,10 @@ impl Exchange for PolymarketExchange {
         })
     }
 
+    fn supports_order_book(&self) -> bool {
+        true
+    }
+
     async fn get_order_book(&self, symbol: &str, _depth: u32) -> ExchangeResult<OrderBookData> {
         let books = self.fetch_books(&[symbol.to_string()]).await?;
         books
@@ -366,11 +370,10 @@ impl Exchange for PolymarketExchange {
     }
 
     async fn place_order(&self, order: OrderRequest) -> ExchangeResult<OrderResponse> {
-        // Live CLOB order via the operator-signed path. Hard-gated: requires the
-        // full POLYMARKET_* credential set AND POLYMARKET_LIVE_ENABLED=true.
-        // The prediction executor calls submit_clob_order directly (with the
-        // market's neg_risk flag); this trait entry point assumes a binary
-        // market and FOK semantics for manual / generic use.
+        // Live CLOB order via the operator-signed path, hard-gated on the full
+        // POLYMARKET_* credential set and POLYMARKET_LIVE_ENABLED. The prediction
+        // executor calls submit_clob_order directly; this entry point assumes a binary
+        // market and FOK semantics.
         let cfg = crate::exchanges::polymarket_exec::PolymarketLiveConfig::from_env().ok_or(
             "Polymarket live creds not configured (need POLYMARKET_OPERATOR_KEY, \
              POLYMARKET_API_KEY/SECRET/PASSPHRASE, POLYMARKET_RPC_URL)",

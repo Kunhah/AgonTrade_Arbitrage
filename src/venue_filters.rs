@@ -17,13 +17,13 @@ use std::collections::HashMap;
 pub struct SymbolFilters {
     /// Number of decimal places allowed in the order quantity, derived
     /// from `LOT_SIZE.stepSize` (Binance/MEXC) or `lotSz` (OKX). A
-    /// `stepSize=1.0` collapses to `0` (whole units only); `0.001` → `3`.
+    /// `stepSize=1.0` collapses to `0` (whole units only); `0.001` -> `3`.
     pub quantity_scale: u32,
     /// Number of decimal places allowed in the order price, derived from
     /// `PRICE_FILTER.tickSize` or `tickSz`. Same encoding as
     /// `quantity_scale`.
     pub price_scale: u32,
-    /// Minimum order notional (price × quantity) in the quote currency.
+    /// Minimum order notional (price x quantity) in the quote currency.
     /// `None` when the venue doesn't expose a notional filter directly.
     pub min_notional: Option<Decimal>,
     /// Minimum order quantity in the base currency. `None` when the
@@ -31,7 +31,7 @@ pub struct SymbolFilters {
     pub min_qty: Option<Decimal>,
 }
 
-/// `(exchange_id, canonical_symbol)` → filters. Built once at startup
+/// `(exchange_id, canonical_symbol)` -> filters. Built once at startup
 /// in [`crate::app`] and then consulted when constructing
 /// [`crate::aggregator::Aggregator`]'s runtime config.
 pub type VenueFilterMap = HashMap<(ExchangeId, Symbol), SymbolFilters>;
@@ -47,7 +47,7 @@ pub fn step_to_scale(step: Decimal) -> Option<u32> {
     if step >= Decimal::ONE {
         return Some(0);
     }
-    // `normalize()` strips trailing zeros so `"0.10000000"` → scale 1
+    // `normalize()` strips trailing zeros so `"0.10000000"` -> scale 1
     // (not 8). Without normalize the venue's wire format leaks into our
     // rounding logic and we'd over-restrict every price.
     Some(step.normalize().scale())
@@ -55,16 +55,16 @@ pub fn step_to_scale(step: Decimal) -> Option<u32> {
 
 /// Combine per-venue filters for a `symbol` traded across `venues` into
 /// the strictest cap that every venue will accept. Returns `None` when
-/// no venue in `venues` has reported filters for `symbol` — caller
+/// no venue in `venues` has reported filters for `symbol` - caller
 /// should then fall back to the family-default functions in
 /// [`crate::config`].
 ///
 /// Strictness rule:
 /// - `quantity_scale` / `price_scale`: take the **minimum** across
-///   venues — the coarsest step wins (e.g. Binance USDCUSDT
+///   venues - the coarsest step wins (e.g. Binance USDCUSDT
 ///   `stepSize=1` beats OKX `lotSz=0.000001`, because a fractional
 ///   quantity that's legal on OKX still gets rejected by Binance).
-/// - `min_notional` / `min_qty`: take the **maximum** across venues —
+/// - `min_notional` / `min_qty`: take the **maximum** across venues -
 ///   the highest floor wins, since the order has to clear every venue's
 ///   floor.
 pub fn effective_filters_for(

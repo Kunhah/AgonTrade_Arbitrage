@@ -15,14 +15,14 @@ pub struct OrderRequest {
     pub stop_price: Option<Decimal>,
     pub time_in_force: Option<TimeInForce>,
     pub leverage: Option<u32>, // For futures trading
-    /// Contract surface — defaults to Spot so existing CEX callers don't need to
+    /// Contract surface - defaults to Spot so existing CEX callers don't need to
     /// populate this. Derivative venues (GMX V2, futures) read it to route the order.
     #[serde(default)]
     pub contract_type: ContractType,
     /// Optional margin mode for derivatives. Default isolated when needed.
     #[serde(default)]
     pub margin_mode: Option<MarginMode>,
-    /// On-chain perps determine size from `collateral × leverage` rather than
+    /// On-chain perps determine size from `collateral x leverage` rather than
     /// `quantity`; CEX exchanges ignore this field.
     #[serde(default)]
     pub collateral: Option<Decimal>,
@@ -70,7 +70,7 @@ impl Default for MarginMode {
 
 /// Unsigned EVM transaction payload returned to the frontend for wallet signing.
 /// Used by on-chain exchanges that delegate signing to the user's MetaMask /
-/// WalletConnect — the backend never sees the user's private key.
+/// WalletConnect - the backend never sees the user's private key.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct UnsignedEvmOrder {
     pub chain_id: u64,
@@ -81,7 +81,7 @@ pub struct UnsignedEvmOrder {
     pub value: String,
     /// Optional gas hint; wallets typically estimate.
     pub gas_limit: Option<u64>,
-    /// Human-readable description of the order — surfaced in the wallet UI.
+    /// Human-readable description of the order - surfaced in the wallet UI.
     pub description: String,
     /// Echo of the order intent so the UI can confirm details before signing.
     pub intent: serde_json::Value,
@@ -177,7 +177,7 @@ pub struct ConversionResult {
     pub to_asset: String,
     pub executed_amount: Decimal,
     pub executed_price: Decimal,
-    /// Echoed from the exchange — order id, convert quote id, etc. Empty when
+    /// Echoed from the exchange - order id, convert quote id, etc. Empty when
     /// the venue doesn't return an identifier.
     pub exchange_ref: String,
 }
@@ -185,7 +185,7 @@ pub struct ConversionResult {
 /// Raw funding-rate reading from a perpetual venue's public endpoint. The
 /// exchange-layer analogue of [`crate::domain::FundingRate`]; the venue
 /// adapter maps this into the engine type. `rate` is a fraction per
-/// `interval_hours` (e.g. `0.0001` = 1 bp). Spot adapters never return this —
+/// `interval_hours` (e.g. `0.0001` = 1 bp). Spot adapters never return this -
 /// the default [`Exchange::get_funding_rate`] errors.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct FundingInfo {
@@ -195,6 +195,28 @@ pub struct FundingInfo {
     pub mark_price: Decimal,
     pub index_price: Decimal,
     pub next_funding_time_ms: i64,
+}
+
+/// One perpetual contract's full scanner-relevant state, as returned by a
+/// venue's whole-universe ticker endpoint: top of book *and* funding in a
+/// single row.
+///
+/// Exists because the perp-spread scanner needs both for hundreds of contracts
+/// at once, and both Bybit's `tickers` and MEXC's `contract/ticker` already
+/// carry them together - asking for quotes and funding separately would double
+/// the request count for data the venue hands over in one response.
+/// `bid_size`/`ask_size` are `None` on venues that publish no top-of-book size.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PerpTicker {
+    pub symbol: String,
+    pub bid_price: Decimal,
+    pub ask_price: Decimal,
+    pub bid_size: Option<Decimal>,
+    pub ask_size: Option<Decimal>,
+    pub funding_rate: Decimal,
+    pub interval_hours: u32,
+    pub mark_price: Decimal,
+    pub index_price: Decimal,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -232,7 +254,7 @@ pub struct ExchangeCapabilities {
 }
 
 impl ExchangeCapabilities {
-    /// True when the exchange can actually run a live trading loop —
+    /// True when the exchange can actually run a live trading loop -
     /// place an order, cancel it, and read balances.
     pub fn can_trade(&self) -> bool {
         self.place_order && self.cancel_order && self.get_balances
@@ -244,10 +266,17 @@ pub enum ExchangeType {
     BinanceSpot,
     BinanceFutures,
     Bybit,
+    /// Bybit USDT-perpetuals (V5 `category=linear`). A separate venue from
+    /// `Bybit` spot, not a mode of it: different book, funding, and positions.
+    BybitFutures,
     Coinbase,
     MEXC,
+    /// MEXC USDT-perpetual contracts. Public data only - MEXC restricts
+    /// contract order placement to approved accounts, so the adapter serves
+    /// quotes and funding for the perp-spread scanner and refuses orders.
+    MEXCFutures,
     OKX,
-    /// BloFin USDT-margined perpetual swaps. Perps only — no spot market.
+    /// BloFin USDT-margined perpetual swaps. Perps only - no spot market.
     BloFin,
     Kraken,
     KrakenFutures,
@@ -259,23 +288,62 @@ pub enum ExchangeType {
     OnChain,
     GmxV2,
     /// Polymarket prediction-market CLOB (Polygon). Read-only in the arbitrage
-    /// engine today — used as the data source for the prediction-arb scanner.
+    /// engine today - used as the data source for the prediction-arb scanner.
     Polymarket,
 }
 
 impl ExchangeType {
     /// True for venues whose market is a **derivative** (perpetual/dated
     /// futures) rather than spot. Consumed by the arb layer to keep derivative
-    /// legs out of instant cross-venue pairing — their gap vs spot is basis
-    /// (funding-compensated, realized only at convergence), not
-    /// capturable-now edge. Keep in sync when adding venue variants.
+    /// legs out of instant cross-venue pairing - their gap vs spot is basis,
+    /// not capturable-now edge. Keep in sync when adding venue variants.
     pub fn is_derivative(&self) -> bool {
         matches!(
             self,
             ExchangeType::BinanceFutures
+                | ExchangeType::BybitFutures
+                | ExchangeType::MEXCFutures
                 | ExchangeType::KrakenFutures
                 | ExchangeType::GmxV2
                 | ExchangeType::BloFin
+        )
+    }
+
+    /// True for venues that are **automated market makers** - a liquidity pool
+    /// priced by a curve - rather than an order book.
+    ///
+    /// One fact about a venue, and the arb layer has to know it for two
+    /// separate reasons.
+    ///
+    /// **A pool cannot hold a resting order.** There is no queue and no passive
+    /// side: every interaction is a swap that executes against the curve
+    /// immediately, at whatever price the curve gives. There is no post-only,
+    /// and nothing to cancel. This matters because the maker-then-hedge path
+    /// resolves its resting leg by *side* (buy or sell), not by venue kind, so
+    /// left unchecked it will choose a pool to rest on - and the swap that
+    /// follows fills instantly at the taker price while the bot books it as a
+    /// maker fill at the maker rate, fabricating the fee saving that made the
+    /// opportunity clear its gate. A pool is a perfectly good *hedge*, which is
+    /// a taker action; it just cannot be the passive one.
+    ///
+    /// **A pool's unchanged price is not a stale feed.** The staleness rule that
+    /// rejects a leg whose price has sat still for a few seconds exists to catch
+    /// one venue's dead feed being compared against another's live one. A pool
+    /// has no feed to die: its price is computed from on-chain reserves, so an
+    /// unchanged price means nobody has swapped, and that is the price it will
+    /// quote to anyone who asks right now. Measured on Base, the USDC/USDT
+    /// 0.01% pool held one price for two minutes straight - against a three
+    /// second bar, applying the rule there rejects every on-chain leg
+    /// permanently. Liveness is still enforced, by the quote's observation time
+    /// against `max_quote_age`, which advances on every poll whether or not the
+    /// price moved - the timestamp that actually distinguishes a live quote from
+    /// a dead one.
+    ///
+    /// Keep in sync when adding venue variants.
+    pub fn is_amm(&self) -> bool {
+        matches!(
+            self,
+            ExchangeType::OnChain | ExchangeType::PancakeSwap | ExchangeType::SushiSwap
         )
     }
 }
@@ -306,29 +374,27 @@ pub trait Exchange: Send + Sync {
         symbol: &str,
     ) -> Result<MarketData, Box<dyn std::error::Error + Send + Sync>>;
 
-    /// True when the venue can return many symbols' top-of-book in a single
-    /// REST call (see [`Exchange::get_market_data_batch`]). The polling loop
-    /// uses this to issue one batched request per tick instead of one call
-    /// per symbol — the root-cause fix for Binance Futures `-1003` ("too many
-    /// requests / IP banned") when polling a wide universe. Default `false`
-    /// so the ~15 non-batch adapters fall back to per-symbol polling.
+    /// True when [`Exchange::get_market_data_batch`] is a real path that fetches
+    /// many symbols in fewer requests than calling `get_market_data` N times.
+    /// The quote polling loop uses one batched request per tick instead of one
+    /// REST call per symbol - this is what keeps a wide symbol universe from
+    /// tripping Binance's request-weight IP ban (`-1003`). Defaults to false so
+    /// every other venue keeps its existing per-symbol polling untouched.
     fn supports_batch_quotes(&self) -> bool {
         false
     }
 
-    /// Batched form of [`Exchange::get_market_data`]: fetch top-of-book for
-    /// `symbols` in as few requests as possible and return a `symbol → MarketData`
-    /// map. The returned keys are the venue's own symbol strings (same form as
-    /// passed in). Symbols the venue doesn't answer for are simply absent from
-    /// the map; the caller treats a missing symbol as a per-symbol failure.
-    ///
-    /// Default impl errors so only venues that override
-    /// [`Exchange::supports_batch_quotes`] use this path.
+    /// Fetch top-of-book for many symbols in a single request, for venues that
+    /// expose a batch endpoint (e.g. Binance's array-form `bookTicker`). Returns
+    /// a map keyed by the venue-native symbol; callers look up their own
+    /// symbols and treat a missing key as "not quoted this tick". The default
+    /// errors so the polling loop falls back to per-symbol `get_market_data` -
+    /// only venues that override `supports_batch_quotes` to true are asked.
     async fn get_market_data_batch(
         &self,
         _symbols: &[String],
     ) -> Result<HashMap<String, MarketData>, Box<dyn std::error::Error + Send + Sync>> {
-        Err("batched market data not implemented for this exchange".into())
+        Err("batch market data not implemented for this exchange".into())
     }
 
     /// Fetch the top `depth` levels of the venue's L2 order book for
@@ -342,6 +408,19 @@ pub trait Exchange: Send + Sync {
         _depth: u32,
     ) -> Result<OrderBookData, Box<dyn std::error::Error + Send + Sync>> {
         Err("order book depth not implemented for this exchange".into())
+    }
+
+    /// Whether this adapter implements [`Self::get_order_book`] at all.
+    ///
+    /// `get_order_book` returning `Err` is ambiguous: it covers both "this
+    /// venue was rate-limited for a second" and "no one ever wrote the depth
+    /// endpoint for this exchange". Only the second is permanent, and only
+    /// the second means a depth-dependent strategy can *never* run here -
+    /// which the operator needs told once and loudly, not as an endless
+    /// stream of routine no-fill rows. Any adapter that overrides
+    /// `get_order_book` must override this to `true`.
+    fn supports_order_book(&self) -> bool {
+        false
     }
 
     /// Place a new order
@@ -394,6 +473,17 @@ pub trait Exchange: Send + Sync {
         Err("funding rate not implemented for this exchange".into())
     }
 
+    /// Fetch top-of-book **and** funding for every perpetual contract this
+    /// venue lists, in as few requests as possible. Only perp venues whose
+    /// ticker endpoint carries both implement this; the default errors so the
+    /// caller can skip the venue. Consumed by the perp-spread scanner, which
+    /// needs the whole universe each cycle and cannot afford per-symbol calls.
+    async fn get_perp_tickers(
+        &self,
+    ) -> Result<Vec<PerpTicker>, Box<dyn std::error::Error + Send + Sync>> {
+        Err("perp ticker batch not implemented for this exchange".into())
+    }
+
     /// Set leverage for a symbol (futures only)
     async fn set_leverage(
         &self,
@@ -427,16 +517,16 @@ pub trait Exchange: Send + Sync {
         Err("quote websocket not implemented for this exchange".into())
     }
 
-    /// Start quote streaming for the WHOLE symbol list at once, if the venue
-    /// supports a combined/multiplexed stream (Binance). Returns `Ok(true)` when
-    /// it handled the batch — the caller then skips the one-connection-per-symbol
-    /// path; `Ok(false)` (the default) means unsupported and the caller falls
-    /// back to per-symbol `start_quote_websocket`. Collapsing a wide universe
-    /// onto a few combined sockets keeps the connection-rate footprint flat and
-    /// avoids the N-way handshake storm that re-trips Binance's limits.
+    /// Start quote streams for the whole symbol universe over as few
+    /// connections as possible (e.g. Binance combined streams: one socket for
+    /// many symbols). Returns `Ok(true)` if the venue handled the batch - the
+    /// caller must then NOT also open per-symbol sockets. The default returns
+    /// `Ok(false)`, meaning "unsupported": the caller falls back to opening one
+    /// `start_quote_websocket` per symbol. This keeps the wide-universe
+    /// connection-rate footprint flat instead of growing one socket per symbol.
     async fn start_quote_websocket_batch(
         &self,
-        _exchange_symbols: &[String],
+        _symbols: &[String],
         _signal_sender: broadcast::Sender<QuoteSignal>,
     ) -> Result<bool, Box<dyn std::error::Error + Send + Sync>> {
         Ok(false)
@@ -470,14 +560,14 @@ pub trait Exchange: Send + Sync {
         Err("This exchange does not support unsigned EVM order preparation".into())
     }
 
-    /// Convert `amount` of `from_asset` into `target_stable` on this venue —
+    /// Convert `amount` of `from_asset` into `target_stable` on this venue -
     /// the auto-sweep / "lock in profits" path.
     ///
     /// Default implementation: market-sell on the `{from_asset}/{target_stable}`
     /// pair via `place_order_fast`. Works for any spot CEX whose `place_order`
     /// is implemented and whose symbol format is known to `ExchangeFactory`.
     /// Exchanges can override to use a native /convert endpoint (lower fees,
-    /// no order-book slippage) — Binance Spot, OKX, and Coinbase all expose
+    /// no order-book slippage) - Binance Spot, OKX, and Coinbase all expose
     /// one.
     ///
     /// The auto-sweep worker only invokes this on exchanges whose

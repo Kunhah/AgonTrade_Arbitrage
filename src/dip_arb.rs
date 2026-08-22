@@ -6,21 +6,21 @@
 //! price it opened at?". Two outcome tokens, UP and DOWN; exactly one settles
 //! to \$1. So *any* pair of UP+DOWN bought for a combined total under \$1 is a
 //! settlement-guaranteed profit, identical in kind to the binary arb in
-//! [`crate::prediction`] — the difference is how you get filled at that total.
+//! [`crate::prediction`] - the difference is how you get filled at that total.
 //!
 //! You rarely see UP+DOWN < \$1 on the touch simultaneously. What you do see,
 //! in a market this short and this thin, is a **panic leg**: an emotional
 //! seller dumps one side and its ask collapses 15% in a couple of seconds. So
 //! the position is built in two legs:
 //!
-//!   * **Leg 1** — buy the side that just cratered (the "dip"), at its
+//!   * **Leg 1** - buy the side that just cratered (the "dip"), at its
 //!     temporarily-cheap ask.
-//!   * **Leg 2** — wait for the *other* side to be cheap enough that
-//!     `leg1 + leg2 ≤ sum_target` (default 0.92, i.e. ≥8% locked), then buy it
+//!   * **Leg 2** - wait for the *other* side to be cheap enough that
+//!     `leg1 + leg2 <= sum_target` (default 0.92, i.e. >=8% locked), then buy it
 //!     and hold a hedged set.
 //!
 //! Once both legs are held, the set is merged on-chain back into \$1 of
-//! collateral — the profit is realized immediately rather than waiting for the
+//! collateral - the profit is realized immediately rather than waiting for the
 //! round to resolve.
 //!
 //! # Why the sliding window is the whole strategy
@@ -28,10 +28,10 @@
 //! The dip threshold is measured over a **3-second window**, not since the
 //! round opened. That distinction is the edge:
 //!
-//!   * −15% in 3 seconds is a liquidity event; the price usually snaps back.
-//!   * −15% over 5 minutes is the market correctly repricing because the
+//!   * -15% in 3 seconds is a liquidity event; the price usually snaps back.
+//!   * -15% over 5 minutes is the market correctly repricing because the
 //!     underlying moved. Buying that is not arbitrage, it's catching a falling
-//!     knife — and the hedge leg will only get more expensive.
+//!     knife - and the hedge leg will only get more expensive.
 //!
 //! A poll-based feed cannot see the former, which is why this strategy is
 //! driven off [`crate::exchanges::polymarket_ws`] rather than REST.
@@ -41,7 +41,7 @@
 //! Between leg 1 and leg 2 the position is **naked directional**. If the
 //! hedge never gets cheap enough, [`DipArbConfig::leg2_timeout_seconds`]
 //! expires the round and the runner exits leg 1 at market rather than riding an
-//! unhedged bet into resolution. That exit is a real, expected loss — it is the
+//! unhedged bet into resolution. That exit is a real, expected loss - it is the
 //! cost of the strategy, and it is why the detector is deliberately strict
 //! about what counts as a dip.
 //!
@@ -92,9 +92,9 @@ impl DipSide {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum SignalSource {
-    /// This side collapsed within the sliding window — buy it.
+    /// This side collapsed within the sliding window - buy it.
     Dip,
-    /// The *other* side spiked within the window — buy this one, expecting
+    /// The *other* side spiked within the window - buy this one, expecting
     /// mean reversion.
     Surge,
     /// The underlying's distance from the price-to-beat implies a win
@@ -118,7 +118,7 @@ impl SignalSource {
 pub struct DipArbConfig {
     /// Shares per leg. Both legs must match exactly or the hedge is unbalanced.
     pub shares: Decimal,
-    /// Maximum combined cost of both legs. 0.92 ⇒ ≥8% gross on the set.
+    /// Maximum combined cost of both legs. 0.92 => >=8% gross on the set.
     pub sum_target: Decimal,
     /// Fractional drop within the sliding window that counts as a dip.
     pub dip_threshold: Decimal,
@@ -130,7 +130,7 @@ pub struct DipArbConfig {
     /// Length of the instantaneous-move window. The core parameter: widen it
     /// and you stop trading liquidity events and start trading trends.
     pub sliding_window_ms: i64,
-    /// Only take leg 1 within this many minutes of a round opening — later in
+    /// Only take leg 1 within this many minutes of a round opening - later in
     /// a round the hedge has less time to come to us.
     pub window_minutes: i64,
     /// Price padding on the limit order, as a fraction.
@@ -148,7 +148,7 @@ pub struct DipArbConfig {
     pub underlyings: Vec<String>,
     /// Preferred round length in minutes (5 or 15).
     pub duration_minutes: u32,
-    /// Refuse any leg whose notional is below this — Polymarket rejects orders
+    /// Refuse any leg whose notional is below this - Polymarket rejects orders
     /// under \$1, so a position under this bound could not be exited.
     pub min_trade_value_usd: Decimal,
 }
@@ -254,7 +254,7 @@ pub struct FilledLeg {
 pub enum RoundPhase {
     /// No position yet; hunting for a leg-1 entry.
     Waiting,
-    /// Leg 1 held, unhedged — the only phase with directional risk.
+    /// Leg 1 held, unhedged - the only phase with directional risk.
     Leg1Filled,
     /// Both legs held (or merged). Done.
     Completed,
@@ -313,7 +313,7 @@ pub struct Leg1Signal {
     /// Limit price after slippage padding.
     pub target_price: Decimal,
     pub shares: Decimal,
-    /// Best ask on the hedge side right now — leg 2's likely cost.
+    /// Best ask on the hedge side right now - leg 2's likely cost.
     pub opposite_ask: Decimal,
     /// `target_price + opposite_ask` if we had to hedge immediately.
     pub estimated_total_cost: Decimal,
@@ -328,7 +328,7 @@ pub struct Leg2Signal {
     pub token_id: String,
     pub current_price: Decimal,
     pub target_price: Decimal,
-    /// Combined cost of both legs — must be ≤ `sum_target`.
+    /// Combined cost of both legs - must be <= `sum_target`.
     pub total_cost: Decimal,
     pub expected_profit_rate: Decimal,
     /// Always equals leg 1's fill size; a mismatch is an unhedged remainder.
@@ -341,7 +341,7 @@ pub struct Leg2Signal {
 pub enum DipArbSignal {
     Leg1(Leg1Signal),
     Leg2(Leg2Signal),
-    /// Leg 2 never arrived — dump leg 1 at market rather than hold an
+    /// Leg 2 never arrived - dump leg 1 at market rather than hold an
     /// unhedged bet into resolution.
     ExitLeg1 {
         round_id: String,
@@ -363,7 +363,7 @@ pub fn set_profit_rate(total_cost: Decimal) -> Decimal {
 ///
 /// This is a *heuristic*, not a model: it maps the relative distance onto a
 /// bounded ramp. It is only ever used to spot gross divergence (a side priced
-/// at 0.30 when the underlying says ~0.70), never to price a trade — which is
+/// at 0.30 when the underlying says ~0.70), never to price a trade - which is
 /// why `enable_mispricing` is separable and the threshold reuses the same
 /// large `dip_threshold`.
 pub fn estimate_up_win_rate(current_price: Decimal, price_to_beat: Decimal) -> Decimal {
@@ -371,7 +371,7 @@ pub fn estimate_up_win_rate(current_price: Decimal, price_to_beat: Decimal) -> D
         return dec!(0.5);
     }
     let relative = (current_price - price_to_beat) / price_to_beat;
-    // ±1% from the strike saturates the estimate at 0.95/0.05 — over a 15
+    // +/-1% from the strike saturates the estimate at 0.95/0.05 - over a 15
     // minute round that is roughly where the outcome stops being in doubt.
     let scaled = dec!(0.5) + relative * dec!(45);
     scaled.clamp(dec!(0.05), dec!(0.95))
@@ -423,7 +423,7 @@ impl PriceHistory {
         }
     }
 
-    /// Clear between rounds — a move measured across a round boundary is
+    /// Clear between rounds - a move measured across a round boundary is
     /// meaningless (each round reprices from scratch).
     pub fn clear(&mut self) {
         self.samples.clear();
@@ -437,7 +437,7 @@ impl PriceHistory {
         self.samples.is_empty()
     }
 
-    /// The most recent sample at least `window_ms` old — the baseline the
+    /// The most recent sample at least `window_ms` old - the baseline the
     /// instantaneous move is measured against.
     ///
     /// Returns `None` when history doesn't span the window yet. That matters:
@@ -512,7 +512,7 @@ impl DipArbEngine {
     pub fn on_book(&mut self, touch: BookTouch, now_ms: i64) -> Option<DipArbSignal> {
         self.history.record(now_ms, touch.up_ask, touch.down_ask);
 
-        // Cooldown applies to *acting*, not to recording — history must stay
+        // Cooldown applies to *acting*, not to recording - history must stay
         // continuous or the window baseline develops holes.
         if now_ms - self.last_signal_ms < self.config.execution_cooldown_ms {
             return None;
@@ -552,7 +552,7 @@ impl DipArbEngine {
             .history
             .price_at(DipSide::Down, now_ms, self.config.sliding_window_ms);
 
-        // Pattern 1 — instantaneous dip: buy the side that just collapsed.
+        // Pattern 1 - instantaneous dip: buy the side that just collapsed.
         for (side, current, ago) in [
             (DipSide::Up, touch.up_ask, up_ago),
             (DipSide::Down, touch.down_ask, down_ago),
@@ -565,7 +565,7 @@ impl DipArbEngine {
             }
         }
 
-        // Pattern 2 — surge on the other side: buy this one, expecting the
+        // Pattern 2 - surge on the other side: buy this one, expecting the
         // spike to revert. The reference price is *this* side's window-ago
         // price, so the recorded move stays comparable across sources.
         if self.config.enable_surge {
@@ -593,7 +593,7 @@ impl DipArbEngine {
             }
         }
 
-        // Pattern 3 — win-rate divergence against the underlying.
+        // Pattern 3 - win-rate divergence against the underlying.
         if self.config.enable_mispricing
             && round.price_to_beat > Decimal::ZERO
             && self.underlying_price > Decimal::ZERO
@@ -742,7 +742,7 @@ pub struct DipArbStats {
 ///
 /// Opt-in via `POLYMARKET_DIPARB_ENABLED`. Detection-only unless the operator
 /// credential set is present **and** both `POLYMARKET_LIVE_ENABLED` and
-/// `POLYMARKET_DIPARB_LIVE_ENABLED` are set — the extra per-strategy switch
+/// `POLYMARKET_DIPARB_LIVE_ENABLED` are set - the extra per-strategy switch
 /// exists so enabling live arb execution doesn't silently enable this, which
 /// carries directional risk the pure arb path does not.
 pub fn spawn_dip_arb(pg: PgClient, mut shutdown: watch::Receiver<bool>) {
@@ -776,7 +776,7 @@ pub fn spawn_dip_arb(pg: PgClient, mut shutdown: watch::Receiver<bool>) {
             sliding_window_ms = config.sliding_window_ms,
             sum_target = %config.sum_target,
             "polymarket dip-arb started{}",
-            if live.is_some() { " (LIVE)" } else { " (paper — no orders placed)" }
+            if live.is_some() { " (LIVE)" } else { " (paper - no orders placed)" }
         );
 
         // Rotate markets on a timer; trade off the push feed in between.
@@ -795,7 +795,7 @@ pub fn spawn_dip_arb(pg: PgClient, mut shutdown: watch::Receiver<bool>) {
                 _ = rotate.tick() => {
                     let needs_market = match (&market, &engine.round) {
                         (None, _) => true,
-                        // Only rotate between rounds — never out from under an
+                        // Only rotate between rounds - never out from under an
                         // unhedged leg 1.
                         (Some(m), Some(round)) => {
                             config.auto_rotate
@@ -902,7 +902,7 @@ async fn handle_signal(
     match signal {
         DipArbSignal::Leg1(mut leg1) => {
             // Only leg 1 opens new risk, so it is the only leg the risk gate
-            // may block — blocking leg 2 would strand an unhedged position.
+            // may block - blocking leg 2 would strand an unhedged position.
             let gate = risk.can_trade(now_ms);
             if !gate.is_allowed() {
                 warn!(gate = gate.label(), "dip-arb: leg1 blocked by risk gate");
@@ -953,7 +953,7 @@ async fn handle_signal(
                         filled_at_ms: now_ms,
                     });
                 }
-                // A killed FOK left us flat — stay in Waiting and keep hunting.
+                // A killed FOK left us flat - stay in Waiting and keep hunting.
                 Ok(_) => info!("dip-arb: leg1 FOK unfilled, staying flat"),
                 Err(error) => warn!(?error, "dip-arb: leg1 order failed"),
             }
@@ -1000,7 +1000,7 @@ async fn handle_signal(
                     stats.realized_profit_usd += profit;
                     engine.on_leg2_filled();
 
-                    // Merge the completed set straight back to collateral —
+                    // Merge the completed set straight back to collateral -
                     // the whole point is not to wait for resolution.
                     if config.auto_merge {
                         let onchain = crate::exchanges::polymarket_onchain::PolymarketOnchain::new(
@@ -1024,7 +1024,7 @@ async fn handle_signal(
                         }
                     }
                 }
-                Ok(_) => info!("dip-arb: leg2 FOK unfilled — still unhedged, will retry"),
+                Ok(_) => info!("dip-arb: leg2 FOK unfilled - still unhedged, will retry"),
                 Err(error) => warn!(?error, "dip-arb: leg2 order failed"),
             }
         }
@@ -1033,7 +1033,7 @@ async fn handle_signal(
             warn!(
                 side = leg.side.as_str(),
                 held_secs = (now_ms - leg.filled_at_ms) / 1000,
-                "dip-arb: leg2 timed out — exiting unhedged leg1"
+                "dip-arb: leg2 timed out - exiting unhedged leg1"
             );
             stats.rounds_expired += 1;
             if let Err(error) = pg
@@ -1048,7 +1048,7 @@ async fn handle_signal(
                 warn!(?error, "dip-arb: failed to record leg1 exit");
             }
             if let Some(cfg) = live {
-                // Sell into the bid with slippage room — getting flat matters
+                // Sell into the bid with slippage room - getting flat matters
                 // more than the last basis point here.
                 let exit_price = (leg.price * (Decimal::ONE - config.max_slippage)).max(dec!(0.01));
                 match submit_clob_order(
@@ -1070,7 +1070,7 @@ async fn handle_signal(
                         stats.realized_profit_usd += loss;
                     }
                     Ok(_) => {
-                        warn!("dip-arb: exit FOK unfilled — leg1 still open, holding to resolution")
+                        warn!("dip-arb: exit FOK unfilled - leg1 still open, holding to resolution")
                     }
                     Err(error) => warn!(?error, "dip-arb: exit order failed"),
                 }
@@ -1171,7 +1171,7 @@ mod tests {
     #[test]
     fn slow_decline_over_minutes_does_not_fire() {
         // THE core distinction: the same 20% drop, spread over 5 minutes, is
-        // the market repricing — not a liquidity event. It must not trigger.
+        // the market repricing - not a liquidity event. It must not trigger.
         let mut e = engine();
         let mut price = dec!(0.50);
         let mut t = T0;
@@ -1205,7 +1205,7 @@ mod tests {
     fn history_clears_between_rounds_so_no_cross_round_dip() {
         let mut e = engine();
         e.on_book(touch(dec!(0.90), dec!(0.10)), T0);
-        // New round reprices from scratch; the 0.90 → 0.40 "drop" spans a
+        // New round reprices from scratch; the 0.90 -> 0.40 "drop" spans a
         // round boundary and is meaningless.
         e.start_round(
             "round-2".into(),
@@ -1273,13 +1273,13 @@ mod tests {
             shares: dec!(20),
             filled_at_ms: T0,
         });
-        // Hedge at 0.50 → padded 0.51 → total 0.96 > 0.92 target: wait.
+        // Hedge at 0.50 -> padded 0.51 -> total 0.96 > 0.92 target: wait.
         assert!(
             e.on_book(touch(dec!(0.45), dec!(0.50)), T0 + 1_000)
                 .is_none()
         );
 
-        // Hedge falls to 0.45 → padded 0.459 → total 0.909 ≤ 0.92: hedge now.
+        // Hedge falls to 0.45 -> padded 0.459 -> total 0.909 <= 0.92: hedge now.
         let signal = e.on_book(touch(dec!(0.45), dec!(0.45)), T0 + 2_000);
         let Some(DipArbSignal::Leg2(leg2)) = signal else {
             panic!("expected leg2, got {signal:?}");
@@ -1300,7 +1300,7 @@ mod tests {
             shares: dec!(20),
             filled_at_ms: T0,
         });
-        // 181s later with the hedge still expensive → exit, don't ride it.
+        // 181s later with the hedge still expensive -> exit, don't ride it.
         let signal = e.on_book(touch(dec!(0.45), dec!(0.60)), T0 + 181_000);
         assert!(
             matches!(signal, Some(DipArbSignal::ExitLeg1 { .. })),
@@ -1310,7 +1310,7 @@ mod tests {
 
     #[test]
     fn timeout_wins_over_a_late_attractive_hedge() {
-        // If we've been naked past the timeout, get flat — an attractive
+        // If we've been naked past the timeout, get flat - an attractive
         // hedge this tick doesn't undo minutes of directional exposure.
         let mut e = engine();
         e.on_leg1_filled(FilledLeg {
@@ -1356,7 +1356,7 @@ mod tests {
         });
         e.start_round("r".into(), dec!(0), touch(dec!(0.5), dec!(0.5)), T0, 15);
         e.on_book(touch(dec!(0.50), dec!(0.50)), T0);
-        // 1 share @ ~0.41 = $0.41 — under the $1.50 floor, so no entry: a
+        // 1 share @ ~0.41 = $0.41 - under the $1.50 floor, so no entry: a
         // position that small could not be exited.
         assert!(
             e.on_book(touch(dec!(0.40), dec!(0.50)), T0 + 3_500)
@@ -1387,7 +1387,7 @@ mod tests {
 
     #[test]
     fn profit_rate_matches_the_dollar_payout() {
-        // $0.92 in, $1.00 out ⇒ 8.7% on cost.
+        // $0.92 in, $1.00 out => 8.7% on cost.
         assert_eq!(set_profit_rate(dec!(0.92)).round_dp(4), dec!(0.0870));
         assert_eq!(set_profit_rate(dec!(1)), Decimal::ZERO, "no edge at par");
         assert_eq!(set_profit_rate(dec!(1.05)), Decimal::ZERO, "never negative");
@@ -1422,8 +1422,8 @@ mod tests {
             ..Default::default()
         });
         e.start_round("r".into(), dec!(100), touch(dec!(0.3), dec!(0.7)), T0, 15);
-        // Underlying is 1% above the strike ⇒ UP win rate saturates at 0.95,
-        // yet UP is quoted at 0.30. Flat book, no dip — divergence alone.
+        // Underlying is 1% above the strike => UP win rate saturates at 0.95,
+        // yet UP is quoted at 0.30. Flat book, no dip - divergence alone.
         e.underlying_price = dec!(101);
         e.on_book(touch(dec!(0.30), dec!(0.70)), T0);
         let signal = e.on_book(touch(dec!(0.30), dec!(0.70)), T0 + 3_500);

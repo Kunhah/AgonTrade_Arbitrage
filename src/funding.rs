@@ -4,8 +4,8 @@
 //! index (spot venues answer `None`, perp venues answer real data) and stores
 //! the latest reading per `(venue, symbol)` in a shared [`FundingCache`]. The
 //! carry scorer (stage 3) reads the cache to decide whether a delta-neutral
-//! *long spot + short perp* position collects enough funding — annualized and
-//! net of fees and basis — to be worth opening.
+//! *long spot + short perp* position collects enough funding - annualized and
+//! net of fees and basis - to be worth opening.
 //!
 //! This is intentionally the *first* thing built: it lets us observe the real
 //! funding APR on live markets before any capital-touching machinery exists,
@@ -20,8 +20,8 @@ use std::time::Duration;
 use tokio::time::{MissedTickBehavior, interval};
 use tracing::{debug, info};
 
-/// Default cadence for refreshing funding rates. Funding settles every 1–8h
-/// and the *rate* drifts slowly, so a minute is ample — far below any
+/// Default cadence for refreshing funding rates. Funding settles every 1-8h
+/// and the *rate* drifts slowly, so a minute is ample - far below any
 /// settlement interval, cheap on rate limits.
 pub const DEFAULT_FUNDING_POLL: Duration = Duration::from_secs(60);
 

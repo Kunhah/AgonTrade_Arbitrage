@@ -4,17 +4,17 @@
 //! needs (market catalog + books). This module covers the rest of the public
 //! read surface that the *strategy* layers need:
 //!
-//!   * **Data API** (`data-api.polymarket.com`) — a wallet's positions and
+//!   * **Data API** (`data-api.polymarket.com`) - a wallet's positions and
 //!     realized PnL, the trader leaderboard, the global trade feed, market
 //!     holders. This is what makes trader-quality scoring
 //!     ([`crate::smart_money`]) possible: you cannot judge a leaderboard
 //!     entry without pulling its position history.
-//!   * **Gamma extras** — events, trending markets, and the short-duration
+//!   * **Gamma extras** - events, trending markets, and the short-duration
 //!     UP/DOWN crypto markets that [`crate::dip_arb`] trades.
 //!
 //! Everything here is unauthenticated and read-only. Endpoints that a rate
 //! limiter might reject return an error rather than an empty list, so a caller
-//! can tell "no data" from "we got throttled" — silently treating a 429 as an
+//! can tell "no data" from "we got throttled" - silently treating a 429 as an
 //! empty leaderboard would make every trader look unqualified.
 
 use rust_decimal::Decimal;
@@ -222,7 +222,7 @@ impl PolymarketDataApi {
             .collect())
     }
 
-    /// Short-duration crypto UP/DOWN markets (`btc-updown-15m-…`) — the
+    /// Short-duration crypto UP/DOWN markets (`btc-updown-15m-...`) - the
     /// universe [`crate::dip_arb`] trades. Gamma has no "series" filter that
     /// covers these cleanly, so we pull the freshest active markets and match
     /// on the slug convention.
@@ -294,7 +294,7 @@ impl Underlying {
         }
     }
 
-    /// The websocket `crypto_prices_chainlink` symbol for this underlying —
+    /// The websocket `crypto_prices_chainlink` symbol for this underlying -
     /// the same feed the market resolves against.
     pub fn chainlink_symbol(self) -> &'static str {
         match self {
@@ -342,7 +342,7 @@ pub fn underlying_from_slug(slug: &str) -> Option<Underlying> {
     None
 }
 
-/// Round length from an UP/DOWN slug. Defaults to 15m — the common case and
+/// Round length from an UP/DOWN slug. Defaults to 15m - the common case and
 /// the only duration the reference bot's auto-rotate uses.
 pub fn duration_from_slug(slug: &str) -> u32 {
     let lower = slug.to_ascii_lowercase();
@@ -368,7 +368,7 @@ fn parse_updown_market(row: &Value) -> Option<UpDownMarket> {
     let labels = crate::exchanges::polymarket::decode_string_array_public(row.get("outcomes"))
         .unwrap_or_default();
     // Gamma lists outcomes in declaration order, which for these markets is
-    // ["Up","Down"] — but don't assume it: match on the label when present so a
+    // ["Up","Down"] - but don't assume it: match on the label when present so a
     // reordered payload can't invert every hedge.
     let (up_index, down_index) = match (
         labels.iter().position(|l| l.eq_ignore_ascii_case("up")),

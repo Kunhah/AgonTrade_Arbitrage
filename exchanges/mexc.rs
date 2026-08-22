@@ -1,6 +1,8 @@
-use crate::exchanges::http_client::{build_low_latency_client, fmt_decimal_wire};
+use crate::exchanges::http_client::{
+    build_low_latency_client, fmt_decimal_wire, parse_level_pairs,
+};
 use crate::exchanges::traits::*;
-use crate::exchanges::websocket_manager::{connect_with_retry, jittered_backoff};
+use crate::exchanges::websocket_manager::*;
 use async_trait::async_trait;
 use futures_util::{SinkExt, StreamExt};
 use reqwest::Client;
@@ -17,13 +19,13 @@ use uuid::Uuid;
 ///
 /// MEXC's spot V3 WS pushes binary frames encoded as the protobuf message
 /// `PushDataV3ApiWrapper` (see https://github.com/mexcdevelop/websocket-proto).
-/// We only need three message types — wrapper + bookTicker + spotKline —
+/// We only need three message types - wrapper + bookTicker + spotKline -
 /// each with a handful of string/int64 fields. Hand-rolling that decode
 /// avoids pulling in `prost` + `prost-build` + a build.rs step just for
 /// three message types.
 mod pb {
     /// Decoded payload of `PushDataV3ApiWrapper`. Only the fields we care
-    /// about — the wrapper's `oneof body` is materialised as either a
+    /// about - the wrapper's `oneof body` is materialised as either a
     /// bookTicker or a kline depending on the channel string.
     pub struct PushData {
         pub channel: String,
@@ -228,7 +230,7 @@ mod pb {
                 }
                 (6, 0) => out.send_time = Some(read_varint(buf, &mut cursor)? as i64),
                 // PushDataV3ApiWrapper oneof body. Non-aggregated and aggregated
-                // bookTicker share the same wire format — both decode through
+                // bookTicker share the same wire format - both decode through
                 // `decode_book_ticker`.
                 (305, 2) | (311, 2) | (315, 2) => {
                     out.book_ticker = decode_book_ticker(read_length_delimited(buf, &mut cursor)?);
@@ -279,10 +281,9 @@ fn mexc_decimal(value: &Value, key: &str) -> Decimal {
 }
 
 fn mexc_order_status(text: &str) -> OrderStatus {
-    // Default unknown statuses to `New` (keep polling) rather than `Rejected`.
-    // `PARTIALLY_CANCELED` and other rarer states would previously surface as
-    // rejected, prompting the executor to retry an order that may already
-    // have a real position attached.
+    // Unknown statuses default to New (keep polling) rather than Rejected.
+    // PARTIALLY_CANCELED used to surface as rejected, prompting the executor to
+    // retry an order that may already have a real position attached.
     match text {
         "NEW" => OrderStatus::New,
         "PARTIALLY_FILLED" => OrderStatus::PartiallyFilled,
@@ -313,7 +314,7 @@ impl MexcExchange {
         }
     }
 
-    /// MEXC's REST kline expects "60m" instead of "1h" — they share most
+    /// MEXC's REST kline expects "60m" instead of "1h" - they share most
     /// labels with Binance otherwise. Pass through the rest unchanged.
     fn map_interval(timeframe: &str) -> &'static str {
         match timeframe {
@@ -403,12 +404,9 @@ impl Exchange for MexcExchange {
         &self,
         symbol: &str,
     ) -> ExchangeResult<crate::venue_filters::SymbolFilters> {
-        // MEXC's `?symbol=` filtering works, so we get a tightly scoped
-        // response. Unlike Binance, MEXC leaves `filters` empty for most
-        // pairs and instead exposes the trading constraints as top-level
-        // fields: `baseSizePrecision` (LOT_SIZE.stepSize equivalent),
-        // `quoteAmountPrecision` (min notional), and `quoteAssetPrecision`
-        // (price decimal places).
+        // MEXC's ?symbol= filtering works, so the response is tightly scoped. Unlike
+        // Binance it leaves filters empty for most pairs and exposes the constraints as
+        // top-level fields: baseSizePrecision, quoteAmountPrecision, quoteAssetPrecision.
         let url = format!("{}/api/v3/exchangeInfo?symbol={}", self.base_url, symbol);
         let response: Value = self.client.get(url).send().await?.json().await?;
         let entry = response["symbols"]
@@ -431,10 +429,9 @@ impl Exchange for MexcExchange {
             .and_then(Value::as_u64)
             .map(|n| n as u32)
             .ok_or("mexc exchangeInfo: missing quoteAssetPrecision")?;
-        // `quoteAmountPrecision` doubles as MEXC's min-notional floor —
-        // confirmed empirically (USDCUSDT returns "1" = $1 minimum). Treat
-        // a missing/zero value as "no floor reported" so it doesn't
-        // override another venue's stricter cap.
+        // quoteAmountPrecision doubles as MEXC's min-notional floor (USDCUSDT returns
+        // "1"). A missing/zero value means no floor reported, so it must not override
+        // another venue's stricter cap.
         let min_notional =
             parse_decimal_field("quoteAmountPrecision").filter(|d| *d > Decimal::ZERO);
 
@@ -462,6 +459,39 @@ impl Exchange for MexcExchange {
         })
     }
 
+    fn supports_order_book(&self) -> bool {
+        true
+    }
+
+    async fn get_order_book(&self, symbol: &str, depth: u32) -> ExchangeResult<OrderBookData> {
+        // MEXC mirrors Binance's spot REST surface, depth included: same path,
+        // same `limit`, same [price, qty] string pairs. MEXC caps `limit` at
+        // 5000 and rounds to its own buckets, so the operator's depth passes
+        // through untouched.
+        //
+        // This venue is the reason the endpoint matters. It is the only one in
+        // the stablecoin preset with a 0 bps maker fee, which makes it the only
+        // one whose grid round trip (maker in, taker out) fits inside the few
+        // bps a pegged pair actually travels. Without depth the grid could not
+        // price its walls here and so declined every signal, on the one venue
+        // where the arithmetic clears.
+        let url = format!(
+            "{}/api/v3/depth?symbol={}&limit={}",
+            self.base_url, symbol, depth
+        );
+        let response: Value = self.client.get(&url).send().await?.json().await?;
+        let bids = parse_level_pairs(&response["bids"]);
+        let asks = parse_level_pairs(&response["asks"]);
+        if bids.is_empty() && asks.is_empty() {
+            return Err(format!("mexc depth {symbol}: empty/invalid book ({response})").into());
+        }
+        Ok(OrderBookData {
+            symbol: symbol.to_string(),
+            bids,
+            asks,
+        })
+    }
+
     async fn place_order(&self, order: OrderRequest) -> ExchangeResult<OrderResponse> {
         let mut params = HashMap::new();
         params.insert("symbol".to_string(), order.symbol.clone());
@@ -472,10 +502,9 @@ impl Exchange for MexcExchange {
                 OrderSide::Sell => "SELL".to_string(),
             },
         );
-        // MEXC follows Binance Spot's conventions: post-only is a separate
-        // order type (`LIMIT_MAKER`), not a TIF value. The previous version
-        // hardcoded `timeInForce: IOC` regardless of caller intent, which
-        // silently overrode the executor's chosen TIF on every order.
+        // MEXC follows Binance Spot: post-only is a separate order type (LIMIT_MAKER),
+        // not a TIF value. The previous version hardcoded timeInForce: IOC and silently
+        // overrode the executor's chosen TIF.
         let is_post_only = matches!(order.order_type, OrderType::Limit)
             && matches!(order.time_in_force, Some(TimeInForce::PostOnly));
         let mexc_type = if is_post_only {
@@ -552,10 +581,8 @@ impl Exchange for MexcExchange {
             .signed_request(reqwest::Method::GET, "api/v3/order", params)
             .await?;
         mexc_check_error(&response)?;
-        // Same orderId-shape guard as `place_order` — `.to_string()` on a
-        // `serde_json::Value` returns literal "null" for a missing field and
-        // wraps numbers in quotes (e.g. `"\"12345\""`), neither of which is
-        // a valid id to pass back to a subsequent cancel/get call.
+        // Same orderId guard as place_order: .to_string() on a Value yields "null" for a
+        // missing field and wraps numbers in quotes.
         let id = response
             .get("orderId")
             .and_then(|value| {
@@ -654,10 +681,10 @@ impl Exchange for MexcExchange {
             .collect())
     }
 
-    /// MEXC spot V3 WebSocket — push frames are protobuf-encoded
+    /// MEXC spot V3 WebSocket - push frames are protobuf-encoded
     /// `PushDataV3ApiWrapper` messages on the binary path. Subscribe is
     /// plain JSON. Channel format: `spot@public.kline.v3.api.pb@<SYMBOL>@<INTERVAL>`.
-    /// Heartbeat is `{"method":"PING"}` every 25 s — MEXC drops sockets
+    /// Heartbeat is `{"method":"PING"}` every 25 s - MEXC drops sockets
     /// after 30 s of silence and after 60 s of no data even on a live sub.
     async fn start_kline_websocket(
         &self,
@@ -680,7 +707,7 @@ impl Exchange for MexcExchange {
                 }
                 match connect_with_retry(&ws_url).await {
                     Ok((ws_stream, _)) => {
-                        println!("✅ Connected to MEXC WebSocket: {}", channel);
+                        println!("Connected to MEXC WebSocket: {}", channel);
                         let (mut write, mut read) = ws_stream.split();
 
                         let sub = json!({"method": "SUBSCRIPTION", "params": [channel.clone()]});
@@ -708,11 +735,9 @@ impl Exchange for MexcExchange {
                                         Some(Ok(Message::Binary(bytes))) => {
                                             let Some(push) = pb::decode_push(&bytes) else { continue };
                                             let Some(k) = push.kline else { continue };
-                                            // MEXC's proto doesn't declare a unit on `windowStart`.
-                                            // The REST `/klines` endpoint returns ms but community
-                                            // implementations of the WS feed have reported seconds —
-                                            // auto-scale rather than guess. 10^11 splits sec vs. ms
-                                            // cleanly through year 5138 in seconds.
+                                            // MEXC's proto doesn't declare a unit on windowStart. REST /klines returns ms
+                                            // but community WS implementations report seconds, so auto-scale. 10^11 splits
+                                            // sec from ms cleanly through year 5138.
                                             let to_ms = |t: i64| if t > 0 && t < 100_000_000_000 { t * 1000 } else { t };
                                             let open_time = to_ms(k.window_start);
                                             let close_time = if k.window_end > 0 {
@@ -750,7 +775,7 @@ impl Exchange for MexcExchange {
                                             }
                                         }
                                         Some(Ok(Message::Text(_))) => {
-                                            // Subscribe ack / pong arrive as JSON text frames —
+                                            // Subscribe ack / pong arrive as JSON text frames -
                                             // nothing to do, the protobuf path handles real data.
                                         }
                                         Some(Ok(Message::Ping(payload))) => {
@@ -770,6 +795,105 @@ impl Exchange for MexcExchange {
         });
 
         Ok(())
+    }
+
+    /// Combined form of `start_quote_websocket`: subscribe to many symbols'
+    /// bookTicker channels over as few connections as possible (MEXC caps a
+    /// connection at ~30 subscriptions, so we chunk). The protobuf push carries
+    /// `symbol`, so each frame routes to the right pair. Replaces the
+    /// one-socket-per-symbol fan-out.
+    async fn start_quote_websocket_batch(
+        &self,
+        symbols: &[String],
+        signal_sender: broadcast::Sender<QuoteSignal>,
+    ) -> ExchangeResult<bool> {
+        if symbols.is_empty() {
+            return Ok(false);
+        }
+        // Stay safely under MEXC's ~30-subscriptions-per-connection cap.
+        const MEXC_SUBS_PER_CONN: usize = 25;
+        for chunk in symbols.chunks(MEXC_SUBS_PER_CONN) {
+            let channels: Vec<String> = chunk
+                .iter()
+                .map(|s| format!("spot@public.bookTicker.v3.api.pb@{s}"))
+                .collect();
+            let signal_sender = signal_sender.clone();
+            let ws_url = "wss://wbs-api.mexc.com/ws".to_string();
+
+            tokio::spawn(async move {
+                loop {
+                    if signal_sender.receiver_count() == 0 {
+                        return;
+                    }
+                    match connect_with_retry(&ws_url).await {
+                        Ok((ws_stream, _)) => {
+                            let (mut write, mut read) = ws_stream.split();
+
+                            let sub = json!({"method": "SUBSCRIPTION", "params": channels.clone()});
+                            if write
+                                .send(Message::Text(sub.to_string().into()))
+                                .await
+                                .is_err()
+                            {
+                                continue;
+                            }
+
+                            let mut ping_timer = tokio::time::interval(Duration::from_secs(25));
+                            ping_timer.tick().await;
+
+                            loop {
+                                tokio::select! {
+                                    _ = ping_timer.tick() => {
+                                        let ping = json!({"method": "PING"});
+                                        if write.send(Message::Text(ping.to_string().into())).await.is_err() {
+                                            break;
+                                        }
+                                    }
+                                    msg = read.next() => {
+                                        match msg {
+                                            Some(Ok(Message::Binary(bytes))) => {
+                                                let Some(push) = pb::decode_push(&bytes) else { continue };
+                                                // Route by the symbol in the push, not a captured one.
+                                                let Some(symbol) = push.symbol.clone() else { continue };
+                                                let Some(bt) = push.book_ticker else { continue };
+                                                let parse_dec = |s: &str| Decimal::from_str(s).ok();
+                                                let (Some(bid_price), Some(ask_price)) =
+                                                    (parse_dec(&bt.bid_price), parse_dec(&bt.ask_price))
+                                                else {
+                                                    continue;
+                                                };
+                                                let bid_size = parse_dec(&bt.bid_qty).unwrap_or(Decimal::ONE);
+                                                let ask_size = parse_dec(&bt.ask_qty).unwrap_or(Decimal::ONE);
+                                                let signal = QuoteSignal {
+                                                    symbol,
+                                                    bid_price,
+                                                    ask_price,
+                                                    bid_size,
+                                                    ask_size,
+                                                    timestamp: chrono::Utc::now(),
+                                                    exchange_type: ExchangeType::MEXC,
+                                                };
+                                                if signal_sender.send(signal).is_err() {
+                                                    return;
+                                                }
+                                            }
+                                            Some(Ok(Message::Text(_))) => {}
+                                            Some(Ok(Message::Ping(payload))) => {
+                                                let _ = write.send(Message::Pong(payload)).await;
+                                            }
+                                            Some(Ok(Message::Close(_))) | Some(Err(_)) | None => break,
+                                            _ => {}
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        Err(_) => tokio::time::sleep(Duration::from_secs(2)).await,
+                    }
+                }
+            });
+        }
+        Ok(true)
     }
 
     /// Subscribe to `spot@public.bookTicker.v3.api.pb` for instant best-bid/ask
@@ -855,125 +979,6 @@ impl Exchange for MexcExchange {
         });
 
         Ok(())
-    }
-
-    /// Combined-stream quote feed: instead of one socket per symbol, open a
-    /// SMALL set of connections each carrying up to 25 `bookTicker`
-    /// subscriptions. MEXC caps a single connection at ~30 subscriptions, so
-    /// 25-per-socket stays comfortably under the limit while collapsing the
-    /// whole symbol universe onto a handful of sockets.
-    ///
-    /// This is the MEXC analogue of `start_binance_combined_book_ticker`, but
-    /// MEXC pushes BINARY protobuf frames (`PushDataV3ApiWrapper`) rather than
-    /// JSON, so it's a direct implementation: each binary frame is decoded with
-    /// the local `pb::decode_push`, routed by the wrapper's own `symbol` field
-    /// (already venue-native — matches the symbols passed in), and republished
-    /// as a `QuoteSignal`. Subscribe + keep-alive are still plain JSON.
-    async fn start_quote_websocket_batch(
-        &self,
-        exchange_symbols: &[String],
-        signal_sender: broadcast::Sender<QuoteSignal>,
-    ) -> ExchangeResult<bool> {
-        if exchange_symbols.is_empty() {
-            return Ok(false);
-        }
-
-        const SUBS_PER_SOCKET: usize = 25;
-        let ws_url = "wss://wbs-api.mexc.com/ws".to_string();
-
-        for chunk in exchange_symbols.chunks(SUBS_PER_SOCKET) {
-            let channels: Vec<String> = chunk
-                .iter()
-                .map(|s| format!("spot@public.bookTicker.v3.api.pb@{}", s))
-                .collect();
-            let sender = signal_sender.clone();
-            let ws_url = ws_url.clone();
-
-            tokio::spawn(async move {
-                let mut attempt: u32 = 0;
-                loop {
-                    if sender.receiver_count() == 0 {
-                        return;
-                    }
-                    match connect_with_retry(&ws_url).await {
-                        Ok((ws_stream, _)) => {
-                            attempt = 0;
-                            let (mut write, mut read) = ws_stream.split();
-
-                            // One subscribe listing every bookTicker channel in this chunk.
-                            let sub = json!({"method": "SUBSCRIPTION", "params": channels.clone()});
-                            if write
-                                .send(Message::Text(sub.to_string().into()))
-                                .await
-                                .is_err()
-                            {
-                                tokio::time::sleep(jittered_backoff(attempt)).await;
-                                attempt = attempt.saturating_add(1);
-                                continue;
-                            }
-
-                            let mut ping_timer = tokio::time::interval(Duration::from_secs(25));
-                            ping_timer.tick().await;
-
-                            loop {
-                                tokio::select! {
-                                    _ = ping_timer.tick() => {
-                                        let ping = json!({"method": "PING"});
-                                        if write.send(Message::Text(ping.to_string().into())).await.is_err() {
-                                            break;
-                                        }
-                                    }
-                                    msg = read.next() => {
-                                        match msg {
-                                            Some(Ok(Message::Binary(bytes))) => {
-                                                let Some(push) = pb::decode_push(&bytes) else { continue };
-                                                let Some(bt) = push.book_ticker else { continue };
-                                                // The wrapper carries the venue-native symbol; route by it.
-                                                let Some(symbol) = push.symbol else { continue };
-                                                let parse_dec = |s: &str| Decimal::from_str(s).ok();
-                                                let (Some(bid_price), Some(ask_price)) =
-                                                    (parse_dec(&bt.bid_price), parse_dec(&bt.ask_price))
-                                                else {
-                                                    continue;
-                                                };
-                                                let bid_size = parse_dec(&bt.bid_qty).unwrap_or(Decimal::ONE);
-                                                let ask_size = parse_dec(&bt.ask_qty).unwrap_or(Decimal::ONE);
-                                                let signal = QuoteSignal {
-                                                    symbol,
-                                                    bid_price,
-                                                    ask_price,
-                                                    bid_size,
-                                                    ask_size,
-                                                    timestamp: chrono::Utc::now(),
-                                                    exchange_type: ExchangeType::MEXC,
-                                                };
-                                                if sender.send(signal).is_err() {
-                                                    return;
-                                                }
-                                            }
-                                            Some(Ok(Message::Text(_))) => {
-                                                // Subscribe ack / pong arrive as JSON text — ignore.
-                                            }
-                                            Some(Ok(Message::Ping(payload))) => {
-                                                let _ = write.send(Message::Pong(payload)).await;
-                                            }
-                                            Some(Ok(Message::Close(_))) | Some(Err(_)) | None => break,
-                                            _ => {}
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                        Err(_) => {
-                            tokio::time::sleep(jittered_backoff(attempt)).await;
-                            attempt = attempt.saturating_add(1);
-                        }
-                    }
-                }
-            });
-        }
-
-        Ok(true)
     }
 
     async fn stop_kline_websocket(&self, _bot_id: Uuid) -> ExchangeResult<()> {

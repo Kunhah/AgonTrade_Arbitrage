@@ -1,10 +1,10 @@
 //! Per-(route, pair) survival-rate and net-edge report.
 //!
 //! "Survival rate" = of the opportunities the strategy *attempted* on a given
-//! route (`buy_venue → sell_venue`, one symbol), what fraction actually filled
+//! route (`buy_venue -> sell_venue`, one symbol), what fraction actually filled
 //! versus skipped because the book moved during latency. Paired with the
 //! average realized net edge (after fees) on the fills that *did* land, this is
-//! the honest read on **where cross-venue edge survives** — the exact question
+//! the honest read on **where cross-venue edge survives** - the exact question
 //! behind widening the paper universe to second-tier venues and alts. A route
 //! that attempts often but fills ~never (or fills at negative net edge) is not
 //! a real opportunity, however wide its quoted spread looked.
@@ -30,18 +30,18 @@ struct RouteStats {
     hedged: u64,
     /// Bought, sell leg missed, position held as inventory.
     held: u64,
-    /// IOC accepted but never crossed — the book moved during latency.
+    /// IOC accepted but never crossed - the book moved during latency.
     skipped: u64,
     /// Hard failures (rejects, errors).
     failed: u64,
     /// Sum of realized net edge (bps) over outcomes that produced a fill,
-    /// and the count of those — so we can report the mean.
+    /// and the count of those - so we can report the mean.
     net_edge_bps_sum: Decimal,
     net_edge_bps_n: u64,
 }
 
 impl RouteStats {
-    /// Fraction of attempts that produced a clean fill (0.0–1.0).
+    /// Fraction of attempts that produced a clean fill (0.0-1.0).
     fn clear_rate(&self) -> f64 {
         if self.attempts == 0 {
             0.0
@@ -61,8 +61,9 @@ impl RouteStats {
 
     /// Expected realized net edge (bps) per *attempt*, not per fill. Skipped /
     /// failed attempts contribute zero realized edge, so a route that quotes a
-    /// fat spread but rarely fills is correctly diluted toward zero. This is the
-    /// honest "is this route worth running" number.
+    /// fat spread but rarely fills is correctly diluted toward zero. This is
+    /// the honest "is this route worth running" number - a high avg-per-fill
+    /// edge means little if it only lands one attempt in fifty.
     fn ev_per_attempt_bps(&self) -> Decimal {
         if self.attempts == 0 {
             Decimal::ZERO
@@ -71,16 +72,20 @@ impl RouteStats {
         }
     }
 
-    /// Classify this route against the decision bar.
+    /// Classify this route against the decision bar. The verdict is what turns
+    /// a wall of numbers into a go/no-go per route.
     fn verdict(&self, bar: &SurvivalBar) -> RouteVerdict {
         if self.attempts < bar.min_attempts || self.net_edge_bps_n == 0 {
             return RouteVerdict::ThinData;
         }
-        // Fills too rarely → quoted edge was mostly phantom (laggy/heartbeating
-        // feed) or adversely selected (only fills once the market moved against us).
+        // Fills too rarely -> the quoted edge was mostly phantom (a laggy /
+        // heartbeating feed) or adversely selected (it only fills when the
+        // market has already moved against us).
         if self.clear_rate() < bar.min_clear_rate {
             return RouteVerdict::Phantom;
         }
+        // It fills, but not at a net edge worth the operational + inventory
+        // risk of running it.
         match self.avg_net_edge_bps() {
             Some(edge) if edge > bar.min_avg_net_edge_bps => RouteVerdict::Clears,
             _ => RouteVerdict::Unprofitable,
@@ -88,13 +93,18 @@ impl RouteStats {
     }
 }
 
-/// Go/no-go classification for one route against `SurvivalBar`.
+/// Go/no-go classification for one route against [`SurvivalBar`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RouteVerdict {
-    Clears,       // enough sample, fills often enough, net-positive after fees
-    Unprofitable, // fills, but net edge doesn't beat the bar
-    Phantom,      // quotes a spread but almost never fills — not real
-    ThinData,     // not enough attempts / zero fills to judge
+    /// Enough sample, fills often enough, and net-positive after fees - a real
+    /// edge worth hardening for live.
+    Clears,
+    /// Fills, but the net edge doesn't beat the bar (a loss or too thin).
+    Unprofitable,
+    /// Quotes a spread but almost never fills - phantom / adverse, not real.
+    Phantom,
+    /// Not enough attempts (or zero fills) to judge yet.
+    ThinData,
 }
 
 impl RouteVerdict {
@@ -107,6 +117,7 @@ impl RouteVerdict {
         }
     }
 
+    /// Verdict sort rank - CLEARS routes float to the top of the report.
     fn rank(self) -> u8 {
         match self {
             RouteVerdict::Clears => 0,
@@ -118,16 +129,24 @@ impl RouteVerdict {
 }
 
 /// The profitability bar a route must clear to count as a real edge. Tunable
-/// via env so a measurement run can be retuned without recompiling.
+/// via env so a measurement run can be tightened/loosened without recompiling:
+/// `ARB_SURVIVAL_MIN_ATTEMPTS`, `ARB_SURVIVAL_MIN_NET_BPS`,
+/// `ARB_SURVIVAL_MIN_CLEAR_RATE`.
 #[derive(Debug, Clone, Copy)]
 pub struct SurvivalBar {
+    /// Minimum attempts before a route is judged at all (sample size).
     pub min_attempts: u64,
+    /// Minimum mean realized net edge (bps) across fills to count as profit.
     pub min_avg_net_edge_bps: Decimal,
+    /// Minimum fill rate; below this the quoted edge is treated as phantom.
     pub min_clear_rate: f64,
 }
 
 impl Default for SurvivalBar {
     fn default() -> Self {
+        // Deliberately conservative: a real edge should survive a decent
+        // sample, fill at least a quarter of the time, and net a couple of bps
+        // after fees. These are the knobs to argue about with the data in hand.
         Self {
             min_attempts: 20,
             min_avg_net_edge_bps: rust_decimal_macros::dec!(2),
@@ -196,10 +215,11 @@ impl SurvivalTracker {
         }
     }
 
-    /// Render the current tally as human-readable lines, winners first: routes
-    /// that CLEAR the `bar` sort to the top (then by EV/attempt desc), led by a
-    /// headline VERDICT line answering "does any route actually make money?".
-    /// Returned (not just logged) so it can also feed a dashboard endpoint.
+    /// Render the current tally as human-readable lines against the decision
+    /// `bar`, CLEARS routes first. The first line is the headline verdict
+    /// ("N of M routes clear ...") - the single number that answers whether any
+    /// durable cross-venue edge exists in this sample. Returned (not just
+    /// logged) so it can also feed a dashboard endpoint or a memo.
     pub fn report_lines(&self, bar: &SurvivalBar) -> Vec<String> {
         let Ok(guard) = self.inner.lock() else {
             return vec!["survival report unavailable (lock poisoned)".to_string()];
@@ -208,12 +228,14 @@ impl SurvivalTracker {
             return vec!["survival report: no attempts recorded yet".to_string()];
         }
         let mut rows: Vec<(&PathKey, &RouteStats)> = guard.iter().collect();
+        // CLEARS first, then by expected edge per attempt - winners on top.
         rows.sort_by(|a, b| {
             a.1.verdict(bar)
                 .rank()
                 .cmp(&b.1.verdict(bar).rank())
                 .then(b.1.ev_per_attempt_bps().cmp(&a.1.ev_per_attempt_bps()))
         });
+
         let clears = rows
             .iter()
             .filter(|(_, s)| s.verdict(bar) == RouteVerdict::Clears)
@@ -227,7 +249,7 @@ impl SurvivalTracker {
             bar.min_clear_rate * 100.0,
             bar.min_avg_net_edge_bps,
             if clears == 0 {
-                " — no durable cross-venue edge in this sample"
+                " - no durable cross-venue edge in this sample"
             } else {
                 ""
             }
@@ -252,7 +274,7 @@ impl SurvivalTracker {
             let avg_edge = stats
                 .avg_net_edge_bps()
                 .map(|e| format!("{}", e.round_dp(2)))
-                .unwrap_or_else(|| "—".to_string());
+                .unwrap_or_else(|| "-".to_string());
             lines.push(format!(
                 "{:<26} {:>8} {:>6} {:>6} {:>6} {:>6.1}% {:>11} {:>11} {:>9}",
                 truncate(&route, 26),
@@ -269,8 +291,8 @@ impl SurvivalTracker {
         lines
     }
 
-    /// Number of routes that clear `bar`, and total routes seen — the go/no-go
-    /// tuple.
+    /// Number of routes that clear `bar`, and the total routes seen. The
+    /// go/no-go for a paper run in one tuple.
     pub fn clearing_count(&self, bar: &SurvivalBar) -> (usize, usize) {
         let Ok(guard) = self.inner.lock() else {
             return (0, 0);
@@ -283,7 +305,7 @@ impl SurvivalTracker {
         (clears, total)
     }
 
-    /// Emit the report to the log at INFO, using the env-tuned decision bar.
+    /// Emit the report to the log at INFO using the env-configured bar.
     pub fn log_summary(&self) {
         let lines = self.report_lines(&SurvivalBar::from_env());
         info!(target: "survival_report", "\n{}", lines.join("\n"));
@@ -299,6 +321,100 @@ fn truncate(s: &str, max: usize) -> String {
     }
 }
 
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::domain::{ExchangeId, Symbol, TradeDetails};
+    use rust_decimal_macros::dec;
+
+    fn feedback(route: &str, status: ExecutionStatus, edge: Option<Decimal>) -> ExecutionFeedback {
+        ExecutionFeedback {
+            path: PathKey {
+                symbol: Symbol::new("WLD/USDT"),
+                buy_exchange: ExchangeId::new(route),
+                sell_exchange: ExchangeId::new("mexc"),
+            },
+            status,
+            realized_edge_bps: edge,
+            trade: TradeDetails {
+                opportunity_id: None,
+                buy_price: dec!(1),
+                sell_price: dec!(1),
+                buy_executed_price: None,
+                sell_executed_price: None,
+                quantity: dec!(1),
+                expected_edge_bps: dec!(0),
+                buy_fee_bps: dec!(0),
+                sell_fee_bps: dec!(0),
+                failure_reason: None,
+            },
+        }
+    }
+
+    fn record_n(
+        t: &SurvivalTracker,
+        route: &str,
+        n: u64,
+        status: ExecutionStatus,
+        edge: Option<Decimal>,
+    ) {
+        for _ in 0..n {
+            t.record(&feedback(route, status, edge));
+        }
+    }
+
+    #[test]
+    fn profitable_high_fill_route_clears() {
+        let t = SurvivalTracker::new();
+        record_n(&t, "binance", 30, ExecutionStatus::Success, Some(dec!(5)));
+        assert_eq!(t.clearing_count(&SurvivalBar::default()), (1, 1));
+        assert!(t.report_lines(&SurvivalBar::default())[0].contains("1 of 1 routes clear"));
+    }
+
+    #[test]
+    fn rarely_filling_route_is_phantom_not_a_clear() {
+        // Fat quoted edge on the few fills, but it fills ~5% of attempts - the
+        // classic laggy-feed phantom. Must NOT count as a real edge.
+        let t = SurvivalTracker::new();
+        record_n(&t, "coinex", 2, ExecutionStatus::Success, Some(dec!(8)));
+        record_n(&t, "coinex", 40, ExecutionStatus::Skipped, None);
+        assert_eq!(t.clearing_count(&SurvivalBar::default()), (0, 1));
+        assert!(t.report_lines(&SurvivalBar::default())[0].contains("no durable cross-venue edge"));
+    }
+
+    #[test]
+    fn filling_but_thin_edge_does_not_clear() {
+        let t = SurvivalTracker::new();
+        record_n(&t, "okx", 30, ExecutionStatus::Success, Some(dec!(1)));
+        assert_eq!(t.clearing_count(&SurvivalBar::default()), (0, 1));
+    }
+
+    #[test]
+    fn insufficient_sample_does_not_clear() {
+        let t = SurvivalTracker::new();
+        record_n(&t, "kucoin", 10, ExecutionStatus::Success, Some(dec!(9)));
+        assert_eq!(t.clearing_count(&SurvivalBar::default()), (0, 1));
+    }
+
+    #[test]
+    fn ev_per_attempt_dilutes_with_misses() {
+        // 10 fills @ +10 bps and 30 skips -> avg-per-fill is +10, but expected
+        // value per attempt is 10*10/40 = 2.5 bps. The dilution is the point.
+        let t = SurvivalTracker::new();
+        record_n(&t, "gate", 10, ExecutionStatus::Success, Some(dec!(10)));
+        record_n(&t, "gate", 30, ExecutionStatus::Skipped, None);
+        let line = t
+            .report_lines(&SurvivalBar::default())
+            .into_iter()
+            .find(|l| l.contains("gate"))
+            .expect("route line present");
+        assert!(
+            line.contains("2.5"),
+            "ev/attempt should dilute to 2.5, got: {line}"
+        );
+    }
+}
+
 /// Default cadence for logging the survival report.
 pub const DEFAULT_REPORT_EVERY: Duration = Duration::from_secs(120);
 
@@ -311,110 +427,11 @@ pub fn spawn_survival_reporter(
     tokio::spawn(async move {
         let mut ticker = interval(every);
         ticker.set_missed_tick_behavior(MissedTickBehavior::Skip);
-        // Skip the immediate first tick — nothing has happened at t=0.
+        // Skip the immediate first tick - nothing has happened at t=0.
         ticker.tick().await;
         loop {
             ticker.tick().await;
             tracker.log_summary();
         }
     })
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::domain::{ExchangeId, ExecutionStatus, Symbol, TradeDetails};
-    use rust_decimal_macros::dec;
-
-    fn path() -> PathKey {
-        PathKey {
-            symbol: Symbol::new("ABC/USDT"),
-            buy_exchange: ExchangeId::new("binance"),
-            sell_exchange: ExchangeId::new("bybit"),
-        }
-    }
-
-    fn feedback(status: ExecutionStatus, realized_edge_bps: Option<Decimal>) -> ExecutionFeedback {
-        ExecutionFeedback {
-            path: path(),
-            status,
-            realized_edge_bps,
-            trade: TradeDetails {
-                opportunity_id: None,
-                buy_price: dec!(0),
-                sell_price: dec!(0),
-                buy_executed_price: None,
-                sell_executed_price: None,
-                quantity: dec!(0),
-                expected_edge_bps: dec!(0),
-                buy_fee_bps: dec!(0),
-                sell_fee_bps: dec!(0),
-                failure_reason: None,
-            },
-        }
-    }
-
-    fn feed(tracker: &SurvivalTracker, n: usize, status: ExecutionStatus, edge: Option<Decimal>) {
-        for _ in 0..n {
-            tracker.record(&feedback(status, edge));
-        }
-    }
-
-    #[test]
-    fn route_with_real_edge_clears() {
-        // 30 clean fills at +5 bps: enough sample, fills always, beats the bar.
-        let tracker = SurvivalTracker::new();
-        feed(&tracker, 30, ExecutionStatus::Success, Some(dec!(5)));
-        let bar = SurvivalBar::default();
-        assert_eq!(tracker.clearing_count(&bar), (1, 1));
-        assert!(
-            tracker.report_lines(&bar)[0].contains("1 of 1 routes clear"),
-            "headline: {}",
-            tracker.report_lines(&bar)[0]
-        );
-    }
-
-    #[test]
-    fn route_that_rarely_fills_is_phantom_not_clearing() {
-        // Fat quoted edge (+8 bps) but only 2 of 42 attempts fill → phantom.
-        let tracker = SurvivalTracker::new();
-        feed(&tracker, 2, ExecutionStatus::Success, Some(dec!(8)));
-        feed(&tracker, 40, ExecutionStatus::Skipped, None);
-        let bar = SurvivalBar::default();
-        assert_eq!(tracker.clearing_count(&bar), (0, 1));
-        assert!(
-            tracker.report_lines(&bar)[0].contains("no durable cross-venue edge"),
-            "headline: {}",
-            tracker.report_lines(&bar)[0]
-        );
-    }
-
-    #[test]
-    fn route_below_net_edge_bar_is_unprofitable() {
-        // Fills reliably, but +1 bps doesn't clear the >2 bps bar.
-        let tracker = SurvivalTracker::new();
-        feed(&tracker, 30, ExecutionStatus::Success, Some(dec!(1)));
-        assert_eq!(tracker.clearing_count(&SurvivalBar::default()), (0, 1));
-    }
-
-    #[test]
-    fn route_with_thin_sample_does_not_clear() {
-        // Great edge (+9 bps) but only 10 attempts (< 20 min) → thin, no verdict.
-        let tracker = SurvivalTracker::new();
-        feed(&tracker, 10, ExecutionStatus::Success, Some(dec!(9)));
-        assert_eq!(tracker.clearing_count(&SurvivalBar::default()), (0, 1));
-    }
-
-    #[test]
-    fn ev_per_attempt_is_diluted_by_skips() {
-        // 10 fills at +10 bps + 30 skips → EV/attempt = 100/40 = 2.5 bps,
-        // not the +10 the fills alone would suggest.
-        let tracker = SurvivalTracker::new();
-        feed(&tracker, 10, ExecutionStatus::Success, Some(dec!(10)));
-        feed(&tracker, 30, ExecutionStatus::Skipped, None);
-
-        let guard = tracker.inner.lock().unwrap();
-        let stats = guard.values().next().expect("one route recorded");
-        assert_eq!(stats.ev_per_attempt_bps(), dec!(2.5));
-    }
 }

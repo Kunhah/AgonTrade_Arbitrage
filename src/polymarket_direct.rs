@@ -2,7 +2,7 @@
 //!
 //! Unlike the arb, dip-arb and copy strategies, this one takes an outright
 //! view: read the trend on the underlying from Binance klines, then buy the
-//! matching side of a trending crypto market — YES when the trend is up, NO
+//! matching side of a trending crypto market - YES when the trend is up, NO
 //! when it's down.
 //!
 //! # Why the exit rules are the important half
@@ -13,11 +13,11 @@
 //! opened here is registered with a [`ProtectiveExit`] policy and evaluated on
 //! each sync:
 //!
-//!   * **Stop loss** (default 15%) — cut a losing view.
-//!   * **Take profit** (default 25%) — bank a winning one rather than round-trip.
-//!   * **Trailing stop** (default 10% off peak) — only ever tightens; it can
+//!   * **Stop loss** (default 15%) - cut a losing view.
+//!   * **Take profit** (default 25%) - bank a winning one rather than round-trip.
+//!   * **Trailing stop** (default 10% off peak) - only ever tightens; it can
 //!     never move the exit further away as price falls.
-//!   * **Max hold** (default 7 days) — capital in a stale position is capital
+//!   * **Max hold** (default 7 days) - capital in a stale position is capital
 //!     not working, and a market that hasn't moved in a week rarely will.
 //!
 //! Exit checks are ordered by severity: the stop is evaluated before the take
@@ -67,7 +67,7 @@ impl Trend {
 /// Classify a trend from klines: the mean close of the most recent `window`
 /// bars against the mean of the `window` before it.
 ///
-/// Returns [`Trend::Neutral`] when there aren't at least `2 × window` bars —
+/// Returns [`Trend::Neutral`] when there aren't at least `2 x window` bars -
 /// a half-formed comparison is worse than no signal, because it reads as
 /// conviction the data doesn't support.
 pub fn classify_trend(klines: &[Kline], window: usize, threshold_pct: Decimal) -> Trend {
@@ -130,7 +130,7 @@ pub enum ExitReason {
     TakeProfit,
     TrailingStop,
     MaxHold,
-    /// Market resolved — redeem rather than sell.
+    /// Market resolved - redeem rather than sell.
     Resolved,
     /// Operator flattened everything.
     Panic,
@@ -158,7 +158,7 @@ pub struct OpenPosition {
     pub entry_price: Decimal,
     pub shares: Decimal,
     pub opened_at_ms: i64,
-    /// Highest price seen since entry — the trailing stop's reference. Only
+    /// Highest price seen since entry - the trailing stop's reference. Only
     /// ever ratchets up.
     pub peak_price: Decimal,
     pub neg_risk: bool,
@@ -203,7 +203,7 @@ impl OpenPosition {
 /// Decide whether a position should be closed now.
 ///
 /// Checked most-severe-first so a move that crosses several thresholds at once
-/// reports the loss, not the profit — a gap through both the stop and the take
+/// reports the loss, not the profit - a gap through both the stop and the take
 /// profit is a stop-out, and calling it a win would overstate performance.
 pub fn check_exit(
     position: &OpenPosition,
@@ -370,7 +370,7 @@ pub fn spawn_direct_trader(pg: PgClient, mut shutdown: watch::Receiver<bool>) {
     tokio::spawn(async move {
         let data = PolymarketDataApi::new();
         let polymarket = crate::exchanges::PolymarketExchange::new();
-        // Klines are a public endpoint — no credentials needed for a read-only
+        // Klines are a public endpoint - no credentials needed for a read-only
         // trend measurement.
         let binance = crate::exchanges::BinanceSpot::new(String::new(), String::new());
         let mut risk = RiskManager::new(RiskConfig::from_env(), now_ms());
@@ -384,14 +384,14 @@ pub fn spawn_direct_trader(pg: PgClient, mut shutdown: watch::Receiver<bool>) {
             if live.is_some() {
                 " (LIVE)"
             } else {
-                " (paper — no orders placed)"
+                " (paper - no orders placed)"
             }
         );
 
         let mut cycle =
             tokio::time::interval(Duration::from_secs(config.cycle_minutes.max(1) * 60));
         cycle.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-        // Positions are checked far more often than new entries are sought —
+        // Positions are checked far more often than new entries are sought -
         // an exit that fires five minutes late is a materially worse fill.
         let mut manage = tokio::time::interval(Duration::from_secs(30));
         manage.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -452,7 +452,7 @@ pub fn spawn_direct_trader(pg: PgClient, mut shutdown: watch::Receiver<bool>) {
                         if trend == Trend::Neutral {
                             continue;
                         }
-                        // Up ⇒ buy YES, down ⇒ buy NO. Always a BUY: on a
+                        // Up => buy YES, down => buy NO. Always a BUY: on a
                         // prediction market, selling short a view means buying
                         // the other side.
                         let outcome = match trend {
@@ -562,7 +562,7 @@ pub fn spawn_direct_trader(pg: PgClient, mut shutdown: watch::Receiver<bool>) {
                     let now = now_ms();
                     let mut closed = Vec::new();
                     for (token_id, position) in positions.iter_mut() {
-                        // Mark against the bid — the price we could actually
+                        // Mark against the bid - the price we could actually
                         // exit at. Using the ask would flatter every position
                         // by the spread and delay real stops.
                         let Some(bid) = books
@@ -666,7 +666,7 @@ async fn submit(
 ///
 /// Deliberately an explicit operator action, never automatic: it realizes
 /// every loss at once, and the strategies' own exits are the graceful path.
-/// Reports per-position outcomes rather than failing on the first error — a
+/// Reports per-position outcomes rather than failing on the first error - a
 /// position that can't be sold must not prevent the rest from being flattened.
 pub async fn panic_sell(
     clob_base: &str,
@@ -680,7 +680,7 @@ pub async fn panic_sell(
         let Some(bid) = current_bids.get(&position.token_id).copied() else {
             results.push((
                 position.token_id.clone(),
-                Err("no bid — nothing to sell into".to_string()),
+                Err("no bid - nothing to sell into".to_string()),
             ));
             continue;
         };
@@ -703,7 +703,7 @@ pub async fn panic_sell(
 
 /// Redeem every resolved position for its \$1-per-winning-share payout.
 ///
-/// Positions in unresolved markets are skipped, not errored — the caller runs
+/// Positions in unresolved markets are skipped, not errored - the caller runs
 /// this on a timer over the whole book.
 pub async fn redeem_resolved(
     onchain: &crate::exchanges::polymarket_onchain::PolymarketOnchain,
@@ -781,7 +781,7 @@ mod tests {
 
     #[test]
     fn trend_classifies_up_down_and_flat() {
-        // Recent mean 110 vs older 100 → +10% > 2%.
+        // Recent mean 110 vs older 100 -> +10% > 2%.
         let up = series(&[100, 100, 100, 100, 100, 110, 110, 110, 110, 110]);
         assert_eq!(classify_trend(&up, 5, dec!(2)), Trend::Up);
 
@@ -830,7 +830,7 @@ mod tests {
 
     #[test]
     fn stop_loss_fires_at_the_threshold() {
-        // −15% from $0.50 is $0.425.
+        // -15% from $0.50 is $0.425.
         let policy = ProtectiveExit::default();
         assert_eq!(check_exit(&position(), dec!(0.43), T0, &policy), None);
         assert_eq!(
@@ -949,7 +949,7 @@ mod tests {
             market_underlying("Will SOL flip ETH?"),
             Some(Underlying::Sol)
         );
-        // "whether" contains "eth" — a substring match would tag this as an
+        // "whether" contains "eth" - a substring match would tag this as an
         // Ethereum market and trade a US-election question on the ETH trend.
         assert_eq!(market_underlying("Whether the bill passes"), None);
         assert_eq!(market_underlying("Will the Broncos win?"), None);

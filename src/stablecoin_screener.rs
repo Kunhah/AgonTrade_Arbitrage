@@ -22,6 +22,9 @@ use tokio::sync::RwLock;
 use tokio::time::MissedTickBehavior;
 use tracing::{info, warn};
 
+use crate::exchanges::endpoints::resolve_base_url;
+use crate::exchanges::http_client::apply_egress_policy;
+use crate::exchanges::traits::ExchangeType;
 
 const DEFAULT_CATALOG_URL: &str = "https://stablecoins.llama.fi/stablecoins?includePrices=true";
 
@@ -56,6 +59,10 @@ struct Config {
     grid_support_lookback_days: usize,
     grid_support_tolerance_bps: Decimal,
     grid_min_net_daily_range_bps: Decimal,
+    /// Days the typical-swing audit looks forward for an exit. Matches the
+    /// strategy's hold horizon; see
+    /// `stablecoin_grid::HistoryGates::forward_swing_horizon_days`.
+    grid_forward_swing_horizon_days: usize,
     grid_safety_margin_bps: Decimal,
     grid_history_cache_secs: u64,
     venues: HashSet<String>,
@@ -91,12 +98,17 @@ impl Config {
             extra_symbols: csv_env("STABLECOIN_SCREENER_EXTRA_SYMBOLS"),
             fee_overrides: json_decimal_map_env("STABLECOIN_SCREENER_TAKER_FEE_BPS"),
             maker_fee_overrides: json_decimal_map_env("STABLECOIN_SCREENER_MAKER_FEE_BPS"),
-            pair_taker_fee_overrides: json_decimal_map_env("STABLECOIN_SCREENER_PAIR_TAKER_FEE_BPS"),
-            pair_maker_fee_overrides: json_decimal_map_env("STABLECOIN_SCREENER_PAIR_MAKER_FEE_BPS"),
+            pair_taker_fee_overrides: json_decimal_map_env(
+                "STABLECOIN_SCREENER_PAIR_TAKER_FEE_BPS",
+            ),
+            pair_maker_fee_overrides: json_decimal_map_env(
+                "STABLECOIN_SCREENER_PAIR_MAKER_FEE_BPS",
+            ),
             grid_history_days: u64_env("STABLECOIN_GRID_MIN_HISTORY_DAYS", 365) as usize,
             grid_min_daily_range_bps: decimal_env("STABLECOIN_GRID_MIN_DAILY_RANGE_BPS", dec!(25)),
             grid_max_peg_breach_days: u64_env("STABLECOIN_GRID_MAX_PEG_BREACH_DAYS", 5) as usize,
-            grid_history_limit: u64_env("STABLECOIN_GRID_HISTORY_ENRICHMENT_LIMIT", 25).clamp(0, 200) as usize,
+            grid_history_limit: u64_env("STABLECOIN_GRID_HISTORY_ENRICHMENT_LIMIT", 25)
+                .clamp(0, 200) as usize,
             grid_min_support_levels: u64_env("STABLECOIN_GRID_MIN_SUPPORT_LEVELS", 2).clamp(1, 4)
                 as usize,
             grid_support_lookback_days: u64_env("STABLECOIN_GRID_SUPPORT_LOOKBACK_DAYS", 90)
@@ -109,6 +121,11 @@ impl Config {
                 "STABLECOIN_GRID_MIN_NET_DAILY_RANGE_BPS",
                 dec!(10),
             ),
+            grid_forward_swing_horizon_days: u64_env(
+                "STABLECOIN_GRID_FORWARD_SWING_HORIZON_DAYS",
+                3,
+            )
+            .clamp(1, 30) as usize,
             grid_safety_margin_bps: decimal_env("STABLECOIN_GRID_SAFETY_MARGIN_BPS", dec!(5)),
             grid_history_cache_secs: u64_env("STABLECOIN_GRID_HISTORY_CACHE_SECS", 43_200),
             venues: venue_set(),
@@ -515,7 +532,10 @@ impl StablecoinScreener {
         // Every venue is optional: an operator can narrow the list, and one
         // unreachable venue must not erase the others' results.
         let (binance, bybit, mexc, okx, gate, kucoin, kraken, coinex) = tokio::join!(
-            optional_venue(enabled("binance"), fetch_binance(&self.inner.client, config)),
+            optional_venue(
+                enabled("binance"),
+                fetch_binance(&self.inner.client, config)
+            ),
             optional_venue(enabled("bybit"), fetch_bybit(&self.inner.client, config)),
             optional_venue(enabled("mexc"), fetch_mexc(&self.inner.client, config)),
             optional_venue(enabled("okx"), fetch_okx(&self.inner.client, config)),
@@ -799,30 +819,26 @@ fn screening_client() -> Client {
     // "this venue is slow from this region" and "this venue is down": three
     // seconds to complete a TCP+TLS handshake is comfortable from Europe and
     // tight from a cold container several regions away.
-    let mut builder = Client::builder()
-        .tcp_nodelay(true)
-        .connect_timeout(Duration::from_secs(
-            u64_env("STABLECOIN_SCREENER_CONNECT_TIMEOUT_SECS", 5).clamp(1, 60),
-        ))
-        .timeout(Duration::from_secs(
-            u64_env("STABLECOIN_SCREENER_TIMEOUT_SECS", 12).clamp(2, 120),
-        ))
-        .pool_max_idle_per_host(4)
-        .user_agent("arbitrage-stablecoin-screen/1");
-    // Default to IPv4. A host that advertises IPv6 without a working IPv6
-    // route makes every request fail at the *connect* phase, uniformly, across
-    // every unrelated venue - which reads exactly like "all the exchanges are
-    // down" and is the single most common way this screener goes dark in a
-    // fresh deployment. Binding the local address to an IPv4 wildcard forces
-    // the A record, and every venue here publishes one, so nothing is lost.
-    //
-    // Set this false only on a deployment that is genuinely IPv6-only.
-    if bool_env("STABLECOIN_SCREENER_IPV4_ONLY", true) {
-        builder = builder.local_address(std::net::IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED));
-    }
-    builder
-        .build()
-        .expect("failed to build stablecoin screening client")
+    // The IPv4 pin this screener used to own is now the process-wide egress
+    // policy (it turned out the trading client and the latency probe needed it
+    // just as badly). `STABLECOIN_SCREENER_IPV4_ONLY` still wins where it is
+    // set, so existing deployments keep their configured behaviour; otherwise
+    // the global `ARB_IPV4_ONLY` decides.
+    apply_egress_policy(
+        Client::builder()
+            .tcp_nodelay(true)
+            .connect_timeout(Duration::from_secs(
+                u64_env("STABLECOIN_SCREENER_CONNECT_TIMEOUT_SECS", 5).clamp(1, 60),
+            ))
+            .timeout(Duration::from_secs(
+                u64_env("STABLECOIN_SCREENER_TIMEOUT_SECS", 12).clamp(2, 120),
+            ))
+            .pool_max_idle_per_host(4)
+            .user_agent("arbitrage-stablecoin-screen/1"),
+        Some("STABLECOIN_SCREENER_IPV4_ONLY"),
+    )
+    .build()
+    .expect("failed to build stablecoin screening client")
 }
 
 async fn fetch_catalog(
@@ -932,11 +948,12 @@ fn add_fiat_usd_quotes(out: &mut HashMap<String, StableAsset>, include_fiat_usd:
         return;
     }
     for symbol in ["USD", "ZUSD"] {
-        out.entry(symbol.to_string()).or_insert_with(|| StableAsset {
-            symbol: symbol.to_string(),
-            name: Some("US dollar (fiat balance)".to_string()),
-            price_usd: Some(Decimal::ONE),
-        });
+        out.entry(symbol.to_string())
+            .or_insert_with(|| StableAsset {
+                symbol: symbol.to_string(),
+                name: Some("US dollar (fiat balance)".to_string()),
+                price_usd: Some(Decimal::ONE),
+            });
     }
 }
 
@@ -1007,6 +1024,8 @@ fn unassessed(reason: String) -> crate::stablecoin_grid::HistoricalGridAssessmen
         consecutive_above_peg_days: 0,
         max_consecutive_below_peg_days: 0,
         max_consecutive_above_peg_days: 0,
+        max_forward_swing_bps: Decimal::ZERO,
+        typical_forward_swing_bps: Decimal::ZERO,
         support_levels: Vec::new(),
         support_window_days: 0,
         eligible: false,
@@ -1078,6 +1097,12 @@ async fn enrich_grid_history(
                         min_support_touches: 2,
                         round_trip_cost_bps: candidate.round_trip_cost_bps,
                         min_net_daily_range_bps: config.grid_min_net_daily_range_bps,
+                        // Reported to the dashboard, not gated on here: the
+                        // screener's job is to show the operator the shape of a
+                        // market, and a hard swing bar belongs with the other
+                        // tunables rather than hidden inside discovery.
+                        min_forward_swing_bps: Decimal::ZERO,
+                        forward_swing_horizon_days: config.grid_forward_swing_horizon_days,
                     };
                     crate::stablecoin_grid::assess_history(bars, &gates)
                 }
@@ -1096,10 +1121,16 @@ async fn enrich_grid_history(
     for index in failed_indices.into_iter().rev() {
         let candidate = qualified.remove(index);
         for reason in &candidate.rejection_reasons {
-            if let Some(summary) = rejection_summary.iter_mut().find(|row| row.reason == *reason) {
+            if let Some(summary) = rejection_summary
+                .iter_mut()
+                .find(|row| row.reason == *reason)
+            {
                 summary.count += 1;
             } else {
-                rejection_summary.push(RejectionSummary { reason: reason.clone(), count: 1 });
+                rejection_summary.push(RejectionSummary {
+                    reason: reason.clone(),
+                    count: 1,
+                });
             }
         }
         rejected.push(candidate);
@@ -1165,7 +1196,11 @@ fn epoch_millis(value: &Value) -> Option<i64> {
     if raw <= 0 {
         return None;
     }
-    Some(if raw < 100_000_000_000 { raw * 1000 } else { raw })
+    Some(if raw < 100_000_000_000 {
+        raw * 1000
+    } else {
+        raw
+    })
 }
 
 /// Where the candle array lives in the response body.
@@ -1177,28 +1212,37 @@ enum CandleContainer {
     KrakenResult,
 }
 
-fn daily_history_url(venue: &str, symbol: &str) -> anyhow::Result<(String, CandleContainer, CandleShape)> {
+fn daily_history_url(
+    venue: &str,
+    symbol: &str,
+) -> anyhow::Result<(String, CandleContainer, CandleShape)> {
     Ok(match venue {
         "binance" => {
-            let base = "https://api.binance.com";
+            let base = resolve_base_url(ExchangeType::BinanceSpot, "https://api.binance.com");
             (
-                format!("{base}/api/v3/klines?symbol={symbol}&interval=1d&limit={HISTORY_CANDLE_TARGET}"),
+                format!(
+                    "{base}/api/v3/klines?symbol={symbol}&interval=1d&limit={HISTORY_CANDLE_TARGET}"
+                ),
                 CandleContainer::Root,
                 CandleShape::OpenHighLowClose,
             )
         }
         "mexc" => {
-            let base = "https://api.mexc.com";
+            let base = resolve_base_url(ExchangeType::MEXC, "https://api.mexc.com");
             (
-                format!("{base}/api/v3/klines?symbol={symbol}&interval=1d&limit={HISTORY_CANDLE_TARGET}"),
+                format!(
+                    "{base}/api/v3/klines?symbol={symbol}&interval=1d&limit={HISTORY_CANDLE_TARGET}"
+                ),
                 CandleContainer::Root,
                 CandleShape::OpenHighLowClose,
             )
         }
         "bybit" => {
-            let base = "https://api.bybit.com";
+            let base = resolve_base_url(ExchangeType::Bybit, "https://api.bybit.com");
             (
-                format!("{base}/v5/market/kline?category=spot&symbol={symbol}&interval=D&limit={HISTORY_CANDLE_TARGET}"),
+                format!(
+                    "{base}/v5/market/kline?category=spot&symbol={symbol}&interval=D&limit={HISTORY_CANDLE_TARGET}"
+                ),
                 CandleContainer::Pointer("/result/list"),
                 CandleShape::OpenHighLowClose,
             )
@@ -1207,23 +1251,27 @@ fn daily_history_url(venue: &str, symbol: &str) -> anyhow::Result<(String, Candl
             let base = std::env::var("STABLECOIN_SCREENER_GATE_BASE_URL")
                 .unwrap_or_else(|_| "https://api.gateio.ws/api/v4".to_string());
             (
-                format!("{base}/spot/candlesticks?currency_pair={symbol}&interval=1d&limit={HISTORY_CANDLE_TARGET}"),
+                format!(
+                    "{base}/spot/candlesticks?currency_pair={symbol}&interval=1d&limit={HISTORY_CANDLE_TARGET}"
+                ),
                 CandleContainer::Root,
                 CandleShape::CloseHighLow,
             )
         }
         "kucoin" => {
-            let base = "https://api.kucoin.com";
+            let base = resolve_base_url(ExchangeType::KuCoin, "https://api.kucoin.com");
             let end = Utc::now().timestamp();
             let start = end - (HISTORY_CANDLE_TARGET as i64 * 86_400);
             (
-                format!("{base}/api/v1/market/candles?type=1day&symbol={symbol}&startAt={start}&endAt={end}"),
+                format!(
+                    "{base}/api/v1/market/candles?type=1day&symbol={symbol}&startAt={start}&endAt={end}"
+                ),
                 CandleContainer::Pointer("/data"),
                 CandleShape::CloseHighLow,
             )
         }
         "kraken" => {
-            let base = "https://api.kraken.com";
+            let base = resolve_base_url(ExchangeType::Kraken, "https://api.kraken.com");
             (
                 format!("{base}/0/public/OHLC?pair={symbol}&interval=1440"),
                 CandleContainer::KrakenResult,
@@ -1231,9 +1279,11 @@ fn daily_history_url(venue: &str, symbol: &str) -> anyhow::Result<(String, Candl
             )
         }
         "coinex" => {
-            let base = "https://api.coinex.com";
+            let base = resolve_base_url(ExchangeType::CoinEx, "https://api.coinex.com");
             (
-                format!("{base}/v2/spot/kline?market={symbol}&price_type=latest_price&period=1day&limit={HISTORY_CANDLE_TARGET}"),
+                format!(
+                    "{base}/v2/spot/kline?market={symbol}&price_type=latest_price&period=1day&limit={HISTORY_CANDLE_TARGET}"
+                ),
                 CandleContainer::Pointer("/data"),
                 CandleShape::Named,
             )
@@ -1242,7 +1292,14 @@ fn daily_history_url(venue: &str, symbol: &str) -> anyhow::Result<(String, Candl
     })
 }
 
-async fn fetch_daily_bars(
+/// Daily OHLC for one venue-native symbol.
+///
+/// Public because discovery is no longer the only consumer: the trading path
+/// seeds its range measurement from the same bars (see
+/// [`crate::grid_range_cache`]), and a second implementation of the venue
+/// quirks below - seconds versus milliseconds, four different column orders,
+/// OKX's 100-row page cap - would be a second set of them to get wrong.
+pub async fn fetch_daily_bars(
     client: &Client,
     venue: &str,
     symbol: &str,
@@ -1273,13 +1330,12 @@ async fn fetch_okx_daily_bars(
     symbol: &str,
 ) -> anyhow::Result<Vec<crate::stablecoin_grid::DailyBar>> {
     const PAGE: usize = 100;
-    let base = "https://www.okx.com";
+    let base = resolve_base_url(ExchangeType::OKX, "https://www.okx.com");
     let mut bars: Vec<crate::stablecoin_grid::DailyBar> = Vec::new();
     let mut after: Option<i64> = None;
     for _ in 0..HISTORY_CANDLE_TARGET.div_ceil(PAGE) {
-        let mut url = format!(
-            "{base}/api/v5/market/history-candles?instId={symbol}&bar=1D&limit={PAGE}"
-        );
+        let mut url =
+            format!("{base}/api/v5/market/history-candles?instId={symbol}&bar=1D&limit={PAGE}");
         if let Some(cursor) = after {
             // OKX pages backwards: `after` asks for candles older than this one.
             url.push_str(&format!("&after={cursor}"));
@@ -1302,12 +1358,15 @@ async fn fetch_okx_daily_bars(
             break;
         }
     }
-    anyhow::ensure!(!bars.is_empty(), "okx returned no daily candles for {symbol}");
+    anyhow::ensure!(
+        !bars.is_empty(),
+        "okx returned no daily candles for {symbol}"
+    );
     Ok(bars)
 }
 
 async fn fetch_binance(client: &Client, config: &Config) -> anyhow::Result<Vec<VenueQuote>> {
-    let base = "https://api.binance.com";
+    let base = resolve_base_url(ExchangeType::BinanceSpot, "https://api.binance.com");
     let (info, tickers, volumes) = tokio::join!(
         get_json(client, format!("{base}/api/v3/exchangeInfo")),
         get_json(client, format!("{base}/api/v3/ticker/bookTicker")),
@@ -1341,12 +1400,15 @@ async fn fetch_binance(client: &Client, config: &Config) -> anyhow::Result<Vec<V
         &metadata,
         &volume_map,
         config,
-        VenueFees { maker: dec!(10), taker: dec!(10) },
+        VenueFees {
+            maker: dec!(10),
+            taker: dec!(10),
+        },
     ))
 }
 
 async fn fetch_mexc(client: &Client, config: &Config) -> anyhow::Result<Vec<VenueQuote>> {
-    let base = "https://api.mexc.com";
+    let base = resolve_base_url(ExchangeType::MEXC, "https://api.mexc.com");
     let (info, tickers, volumes) = tokio::join!(
         get_json(client, format!("{base}/api/v3/exchangeInfo")),
         get_json(client, format!("{base}/api/v3/ticker/bookTicker")),
@@ -1392,7 +1454,10 @@ async fn fetch_mexc(client: &Client, config: &Config) -> anyhow::Result<Vec<Venu
         &metadata,
         &volume_map,
         config,
-        VenueFees { maker: Decimal::ZERO, taker: dec!(5) },
+        VenueFees {
+            maker: Decimal::ZERO,
+            taker: dec!(5),
+        },
     ))
 }
 
@@ -1473,7 +1538,7 @@ fn parse_quote_volume_map(value: &Value) -> HashMap<String, Decimal> {
 }
 
 async fn fetch_bybit(client: &Client, config: &Config) -> anyhow::Result<Vec<VenueQuote>> {
-    let base = "https://api.bybit.com";
+    let base = resolve_base_url(ExchangeType::Bybit, "https://api.bybit.com");
     let (info, tickers) = tokio::try_join!(
         get_json(
             client,
@@ -1496,7 +1561,10 @@ async fn fetch_bybit(client: &Client, config: &Config) -> anyhow::Result<Vec<Ven
             ))
         })
         .collect::<HashMap<_, _>>();
-    let defaults = VenueFees { maker: dec!(10), taker: dec!(10) };
+    let defaults = VenueFees {
+        maker: dec!(10),
+        taker: dec!(10),
+    };
     Ok(tickers["result"]["list"]
         .as_array()
         .into_iter()
@@ -1521,7 +1589,7 @@ async fn fetch_bybit(client: &Client, config: &Config) -> anyhow::Result<Vec<Ven
 }
 
 async fn fetch_okx(client: &Client, config: &Config) -> anyhow::Result<Vec<VenueQuote>> {
-    let base = "https://www.okx.com";
+    let base = resolve_base_url(ExchangeType::OKX, "https://www.okx.com");
     let (info, tickers) = tokio::try_join!(
         get_json(
             client,
@@ -1547,7 +1615,10 @@ async fn fetch_okx(client: &Client, config: &Config) -> anyhow::Result<Vec<Venue
             ))
         })
         .collect::<HashMap<_, _>>();
-    let defaults = VenueFees { maker: dec!(8), taker: dec!(10) };
+    let defaults = VenueFees {
+        maker: dec!(8),
+        taker: dec!(10),
+    };
     Ok(tickers["data"]
         .as_array()
         .into_iter()
@@ -1598,7 +1669,10 @@ async fn fetch_gate(client: &Client, config: &Config) -> anyhow::Result<Vec<Venu
             ))
         })
         .collect::<HashMap<_, _>>();
-    let defaults = VenueFees { maker: dec!(20), taker: dec!(20) };
+    let defaults = VenueFees {
+        maker: dec!(20),
+        taker: dec!(20),
+    };
     Ok(tickers
         .as_array()
         .into_iter()
@@ -1626,9 +1700,12 @@ async fn fetch_gate(client: &Client, config: &Config) -> anyhow::Result<Vec<Venu
 /// exactly the zero-fee promotion this method hunts for. Use it in preference
 /// to any venue-wide default.
 async fn fetch_kucoin(client: &Client, config: &Config) -> anyhow::Result<Vec<VenueQuote>> {
-    let base = "https://api.kucoin.com";
+    let base = resolve_base_url(ExchangeType::KuCoin, "https://api.kucoin.com");
     let tickers = get_json(client, format!("{base}/api/v1/market/allTickers")).await?;
-    let defaults = VenueFees { maker: dec!(10), taker: dec!(10) };
+    let defaults = VenueFees {
+        maker: dec!(10),
+        taker: dec!(10),
+    };
     Ok(tickers
         .pointer("/data/ticker")
         .and_then(Value::as_array)
@@ -1669,7 +1746,7 @@ async fn fetch_kucoin(client: &Client, config: &Config) -> anyhow::Result<Vec<Ve
 /// the venue the source method originally used. `wsname` carries the readable
 /// `BASE/QUOTE` form; the raw pair id keeps its X/Z asset-class prefixes.
 async fn fetch_kraken(client: &Client, config: &Config) -> anyhow::Result<Vec<VenueQuote>> {
-    let base = "https://api.kraken.com";
+    let base = resolve_base_url(ExchangeType::Kraken, "https://api.kraken.com");
     let (info, tickers) = tokio::try_join!(
         get_json(client, format!("{base}/0/public/AssetPairs")),
         get_json(client, format!("{base}/0/public/Ticker")),
@@ -1688,7 +1765,10 @@ async fn fetch_kraken(client: &Client, config: &Config) -> anyhow::Result<Vec<Ve
             ))
         })
         .collect::<HashMap<_, _>>();
-    let defaults = VenueFees { maker: dec!(16), taker: dec!(26) };
+    let defaults = VenueFees {
+        maker: dec!(16),
+        taker: dec!(26),
+    };
     Ok(tickers["result"]
         .as_object()
         .into_iter()
@@ -1726,7 +1806,7 @@ async fn fetch_kraken(client: &Client, config: &Config) -> anyhow::Result<Vec<Ve
 /// v1 bulk ticker is the one that carries an executable book, and a last-trade
 /// price is never accepted as a price you could have bought at.
 async fn fetch_coinex(client: &Client, config: &Config) -> anyhow::Result<Vec<VenueQuote>> {
-    let base = "https://api.coinex.com";
+    let base = resolve_base_url(ExchangeType::CoinEx, "https://api.coinex.com");
     let (info, tickers) = tokio::try_join!(
         get_json(client, format!("{base}/v2/spot/market")),
         get_json(client, format!("{base}/v1/market/ticker/all")),
@@ -1757,7 +1837,10 @@ async fn fetch_coinex(client: &Client, config: &Config) -> anyhow::Result<Vec<Ve
             ))
         })
         .collect::<HashMap<_, _>>();
-    let defaults = VenueFees { maker: dec!(20), taker: dec!(20) };
+    let defaults = VenueFees {
+        maker: dec!(20),
+        taker: dec!(20),
+    };
     Ok(tickers
         .pointer("/data/ticker")
         .and_then(Value::as_object)
@@ -1957,8 +2040,8 @@ fn rank_grid_watchlist(
             count_rejection(&mut rejection_counts, reason);
             // Half the preview budget at most: the historical audit rejects
             // rows later and both stages need to stay visible.
-            let identity_budget = (config.max_rejected_preview / 2)
-                .max(usize::from(config.max_rejected_preview > 0));
+            let identity_budget =
+                (config.max_rejected_preview / 2).max(usize::from(config.max_rejected_preview > 0));
             if rejected_preview.len() < identity_budget {
                 rejected_preview.push(identity_rejection_row(
                     row,
@@ -2615,6 +2698,7 @@ mod tests {
             grid_support_lookback_days: 90,
             grid_support_tolerance_bps: dec!(10),
             grid_min_net_daily_range_bps: dec!(10),
+            grid_forward_swing_horizon_days: 3,
             grid_safety_margin_bps: dec!(5),
             grid_history_cache_secs: 43_200,
             venues: ALL_VENUES.iter().map(|venue| venue.to_string()).collect(),
@@ -2674,7 +2758,13 @@ mod tests {
 
     /// A market that is on peg, liquid and cheap: the shape the watchlist is
     /// supposed to keep even when there is nothing to buy this second.
-    fn stable_quote(venue: &str, symbol: &str, base: &str, bid: Decimal, ask: Decimal) -> VenueQuote {
+    fn stable_quote(
+        venue: &str,
+        symbol: &str,
+        base: &str,
+        bid: Decimal,
+        ask: Decimal,
+    ) -> VenueQuote {
         VenueQuote {
             venue: venue.to_string(),
             symbol: symbol.to_string(),
@@ -2710,7 +2800,10 @@ mod tests {
             &metadata,
             &HashMap::new(),
             &config(),
-            VenueFees { maker: Decimal::ZERO, taker: dec!(5) },
+            VenueFees {
+                maker: Decimal::ZERO,
+                taker: dec!(5),
+            },
         );
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].ask, dec!(0.970));
@@ -2745,9 +2838,16 @@ mod tests {
             &metadata,
             &HashMap::new(),
             &config(),
-            VenueFees { maker: Decimal::ZERO, taker: dec!(5) },
+            VenueFees {
+                maker: Decimal::ZERO,
+                taker: dec!(5),
+            },
         );
-        assert_eq!(rows[0].taker_fee_bps, Decimal::ZERO, "venue default must not win");
+        assert_eq!(
+            rows[0].taker_fee_bps,
+            Decimal::ZERO,
+            "venue default must not win"
+        );
         assert_eq!(rows[0].maker_fee_bps, Decimal::ZERO);
     }
 
@@ -2772,7 +2872,10 @@ mod tests {
         zero_fee
             .pair_maker_fee_overrides
             .insert("bybit:pyusdusdt".to_string(), Decimal::ZERO);
-        let defaults = VenueFees { maker: dec!(10), taker: dec!(10) };
+        let defaults = VenueFees {
+            maker: dec!(10),
+            taker: dec!(10),
+        };
         let promoted = resolve_fees(&zero_fee, "bybit", "PYUSDUSDT", defaults, None);
         assert_eq!(promoted.maker, Decimal::ZERO);
         assert_eq!(promoted.taker, Decimal::ZERO);
@@ -2783,12 +2886,18 @@ mod tests {
 
     #[test]
     fn a_rate_the_venue_publishes_per_symbol_beats_the_venue_default() {
-        let reported = Some(VenueFees { maker: Decimal::ZERO, taker: dec!(1) });
+        let reported = Some(VenueFees {
+            maker: Decimal::ZERO,
+            taker: dec!(1),
+        });
         let fees = resolve_fees(
             &config(),
             "kucoin",
             "PYUSD-USDT",
-            VenueFees { maker: dec!(10), taker: dec!(10) },
+            VenueFees {
+                maker: dec!(10),
+                taker: dec!(10),
+            },
             reported,
         );
         assert_eq!(fees.maker, Decimal::ZERO);
@@ -2801,8 +2910,9 @@ mod tests {
             ("USD1".to_string(), asset("USD1", dec!(1))),
             ("USDT".to_string(), asset("USDT", dec!(1))),
         ]);
-        let quote =
-            |venue: &str, bid: Decimal, ask: Decimal| stable_quote(venue, "USD1USDT", "USD1", bid, ask);
+        let quote = |venue: &str, bid: Decimal, ask: Decimal| {
+            stable_quote(venue, "USD1USDT", "USD1", bid, ask)
+        };
         let local = vec![
             quote("cheap", dec!(0.969), dec!(0.970)),
             quote("fair-a", dec!(0.999), dec!(1.000)),
@@ -2969,7 +3079,11 @@ mod tests {
         let mut with_collision = catalog.clone();
         with_collision.insert(
             "XAI".to_string(),
-            StableAsset { symbol: "XAI".to_string(), name: None, price_usd: Some(Decimal::ONE) },
+            StableAsset {
+                symbol: "XAI".to_string(),
+                name: None,
+                price_usd: Some(Decimal::ONE),
+            },
         );
         assert!(
             rank_grid_watchlist(&with_collision, &collision, &config())
@@ -2984,16 +3098,22 @@ mod tests {
         // stage, and a dashboard reading "candidates 0, rejected preview 0" -
         // indistinguishable from a scanner that found nothing to look at.
         let catalog = HashMap::from([
-            ("USD1".to_string(), StableAsset {
-                symbol: "USD1".to_string(),
-                name: None,
-                price_usd: None,
-            }),
-            ("USDT".to_string(), StableAsset {
-                symbol: "USDT".to_string(),
-                name: None,
-                price_usd: None,
-            }),
+            (
+                "USD1".to_string(),
+                StableAsset {
+                    symbol: "USD1".to_string(),
+                    name: None,
+                    price_usd: None,
+                },
+            ),
+            (
+                "USDT".to_string(),
+                StableAsset {
+                    symbol: "USDT".to_string(),
+                    name: None,
+                    price_usd: None,
+                },
+            ),
         ]);
         let quotes = vec![stable_quote(
             "gate",
@@ -3020,16 +3140,22 @@ mod tests {
     #[test]
     fn identity_rejections_cannot_crowd_out_the_historical_ones() {
         let catalog = HashMap::from([
-            ("USD1".to_string(), StableAsset {
-                symbol: "USD1".to_string(),
-                name: None,
-                price_usd: None,
-            }),
-            ("USDT".to_string(), StableAsset {
-                symbol: "USDT".to_string(),
-                name: None,
-                price_usd: None,
-            }),
+            (
+                "USD1".to_string(),
+                StableAsset {
+                    symbol: "USD1".to_string(),
+                    name: None,
+                    price_usd: None,
+                },
+            ),
+            (
+                "USDT".to_string(),
+                StableAsset {
+                    symbol: "USDT".to_string(),
+                    name: None,
+                    price_usd: None,
+                },
+            ),
         ]);
         let quotes = (0..50)
             .map(|index| {
@@ -3043,7 +3169,10 @@ mod tests {
             })
             .collect::<Vec<_>>();
         let outcome = rank_grid_watchlist(&catalog, &quotes, &config());
-        assert_eq!(outcome.rejected_preview.len(), config().max_rejected_preview / 2);
+        assert_eq!(
+            outcome.rejected_preview.len(),
+            config().max_rejected_preview / 2
+        );
     }
 
     #[test]
@@ -3066,7 +3195,10 @@ mod tests {
     fn the_history_cache_evicts_its_oldest_entry_when_full() {
         let mut cache = HistoryCache::default();
         for index in 0..HistoryCache::CAPACITY {
-            cache.insert(("venue".to_string(), format!("PAIR{index}")), Ok(Vec::new()));
+            cache.insert(
+                ("venue".to_string(), format!("PAIR{index}")),
+                Ok(Vec::new()),
+            );
         }
         cache.insert(("venue".to_string(), "NEWEST".to_string()), Ok(Vec::new()));
         assert_eq!(cache.entries.len(), HistoryCache::CAPACITY);

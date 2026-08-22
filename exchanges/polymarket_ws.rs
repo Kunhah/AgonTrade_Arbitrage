@@ -4,7 +4,7 @@
 //! that stands for minutes. The two strategies added on top of it are *not*
 //! poll-shaped:
 //!
-//!   * [`crate::dip_arb`] fires on a >15% move **within a 3-second window** —
+//!   * [`crate::dip_arb`] fires on a >15% move **within a 3-second window** -
 //!     invisible to a 30s poll by construction.
 //!   * [`crate::smart_money`] copies a leaderboard wallet's trade; every second
 //!     of delay is slippage against the same fill.
@@ -72,7 +72,7 @@ impl Subscription {
         }
     }
 
-    /// Chainlink price feed for one symbol — the *same* oracle the UP/DOWN
+    /// Chainlink price feed for one symbol - the *same* oracle the UP/DOWN
     /// markets resolve against, so dip-arb must use this rather than a CEX
     /// mid-price when deciding a round's "price to beat".
     pub fn chainlink_price(symbol: &str) -> Self {
@@ -128,7 +128,7 @@ pub struct LiveTrade {
 /// A live connection to the venue's push feed.
 ///
 /// Cheap to clone; every clone shares the same socket and the same broadcast
-/// channel. Dropping every clone does *not* stop the reader task — call
+/// channel. Dropping every clone does *not* stop the reader task - call
 /// [`LiveFeed::shutdown`] for that.
 #[derive(Clone)]
 pub struct LiveFeed {
@@ -216,7 +216,7 @@ impl LiveFeed {
                         if self.is_stopped() {
                             return;
                         }
-                        warn!("polymarket live feed disconnected — reconnecting");
+                        warn!("polymarket live feed disconnected - reconnecting");
                     }
                     Err(error) => {
                         warn!(?error, "polymarket live feed connect failed");
@@ -310,7 +310,7 @@ impl LiveFeed {
                 if let LiveEvent::Book { token_id, book } = &event {
                     self.books.write().insert(token_id.clone(), book.clone());
                 }
-                // No receivers is normal (nothing subscribed yet) — not an error.
+                // No receivers is normal (nothing subscribed yet) - not an error.
                 let _ = self.events.send(event);
             }
         }

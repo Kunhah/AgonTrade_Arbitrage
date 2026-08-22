@@ -85,6 +85,11 @@ pub struct Venue {
     /// `exchange` or `blockchain` — drives the two dashboard sections.
     pub category: &'static str,
     pub kind: ProbeKind,
+    /// EVM chain id for an RPC venue; `None` for an exchange. Carried so the
+    /// selection pass can publish this chain's winner into the shared endpoint
+    /// registry (`crate::exchanges::endpoints`), which is what the on-chain
+    /// adapters actually dial through.
+    pub chain_id: Option<u64>,
     pub endpoints: Vec<Endpoint>,
 }
 
@@ -211,8 +216,12 @@ impl LatencyMonitor {
     /// the rolling window, then recompute the per-venue selections.
     pub async fn measure_once(&self) {
         let mut set: JoinSet<(String, Sample)> = JoinSet::new();
+        let mut rpc_urls: std::collections::HashSet<String> = std::collections::HashSet::new();
         for venue in self.venues.iter() {
             for endpoint in &venue.endpoints {
+                if venue.kind == ProbeKind::Rpc {
+                    rpc_urls.insert(endpoint.url.clone());
+                }
                 let client = self.client.clone();
                 let url = endpoint.url.clone();
                 let kind = venue.kind;
@@ -227,6 +236,29 @@ impl LatencyMonitor {
         while let Some(joined) = set.join_next().await {
             if let Ok(pair) = joined {
                 results.push(pair);
+            }
+        }
+
+        // Teach the shared RPC pool what this sweep just learned. The on-chain
+        // adapters walk their fallback list in latency order and skip recently
+        // failed nodes, and the only measurements they would otherwise have are
+        // the ones their own calls happen to produce - which is nothing at all
+        // for an endpoint they never reach because a slower one sorts ahead of
+        // it. The race times every candidate on every chain anyway, so handing
+        // the numbers over costs nothing and is the whole reason a pool is
+        // ordered rather than fixed.
+        for (url, sample) in &results {
+            if !rpc_urls.contains(url) {
+                continue;
+            }
+            if sample.ok {
+                crate::exchanges::endpoints::unbench_rpc_endpoint(url);
+                crate::exchanges::endpoints::record_rpc_latency(
+                    url,
+                    Duration::from_micros((sample.latency_ms * 1000.0).max(0.0) as u64),
+                );
+            } else {
+                crate::exchanges::endpoints::bench_rpc_endpoint(url);
             }
         }
 
@@ -249,6 +281,14 @@ impl LatencyMonitor {
     async fn recompute_selections(&self) {
         let store = self.store.read().await;
         let mut selected = self.selected.write().await;
+        // Winners are also published to `crate::exchanges::endpoints`, which is
+        // what the CEX adapters and the on-chain RPC caller read at
+        // construction time. Rebuilt whole each pass rather than patched, so a
+        // venue whose alternate degraded reverts to its canonical host instead
+        // of being pinned to a stale winner.
+        let mut cex_winners: HashMap<crate::exchanges::traits::ExchangeType, String> =
+            HashMap::new();
+        let mut rpc_winners: HashMap<u64, String> = HashMap::new();
         for venue in self.venues.iter() {
             let current = selected.get(&venue.id).map(String::as_str);
             if let Some(choice) = select_endpoint(&venue.endpoints, &store, current) {
@@ -262,6 +302,15 @@ impl LatencyMonitor {
                     .map(|e| e.base_url.as_str())
                 {
                     publish_base(&venue.id, base);
+                    match (venue.chain_id, exchange_type_for_venue(&venue.id)) {
+                        (Some(chain_id), _) => {
+                            rpc_winners.insert(chain_id, base.to_string());
+                        }
+                        (None, Some(exchange_type)) => {
+                            cex_winners.insert(exchange_type, base.to_string());
+                        }
+                        (None, None) => {}
+                    }
                 }
                 if current != Some(choice.as_str()) {
                     tracing::info!(
@@ -274,6 +323,8 @@ impl LatencyMonitor {
                 }
             }
         }
+        crate::exchanges::endpoints::store_resolved_cex(cex_winners);
+        crate::exchanges::endpoints::store_resolved_rpc(rpc_winners);
     }
 
     /// The endpoint URL currently routed to for `venue_id` — the fastest healthy
@@ -635,6 +686,48 @@ pub fn best_endpoint(venue_id: &str) -> Option<String> {
     selected_bases().read().get(venue_id).cloned()
 }
 
+/// Map a latency-monitor venue id back to the `ExchangeType` its adapter is
+/// built as, so a raced winner can be published where the adapter looks for it
+/// ([`crate::exchanges::endpoints::resolve_base_url`]). `None` for a venue with
+/// no adapter (or one whose host is not raced), which simply means it is
+/// measured for the dashboard and never adopted.
+fn exchange_type_for_venue(venue_id: &str) -> Option<crate::exchanges::traits::ExchangeType> {
+    use crate::exchanges::traits::ExchangeType;
+    Some(match venue_id {
+        "binance_spot" => ExchangeType::BinanceSpot,
+        "binance_futures" => ExchangeType::BinanceFutures,
+        "bybit" => ExchangeType::Bybit,
+        "bybit_futures" => ExchangeType::BybitFutures,
+        "coinbase" => ExchangeType::Coinbase,
+        "mexc" => ExchangeType::MEXC,
+        "mexc_futures" => ExchangeType::MEXCFutures,
+        "okx" => ExchangeType::OKX,
+        "blofin" => ExchangeType::BloFin,
+        "kraken" => ExchangeType::Kraken,
+        "kraken_futures" => ExchangeType::KrakenFutures,
+        "kucoin" => ExchangeType::KuCoin,
+        "coinex" => ExchangeType::CoinEx,
+        "coinw" => ExchangeType::CoinW,
+        _ => return None,
+    })
+}
+
+/// Race every endpoint once, publish the winners, and return - before any
+/// trading adapter is constructed.
+///
+/// Adapters read the shared registry at construction time, so a worker started
+/// before the first sweep lands is pinned to its canonical host for the life of
+/// that adapter no matter how much faster a mirror turns out to be. One bounded
+/// sweep up front is what makes adoption apply to the profiles that start at
+/// boot rather than only to ones created later. Bounded by the probe timeouts;
+/// a no-op when the operator disabled the monitor.
+pub async fn prime_endpoints() {
+    if LatencyMonitor::is_disabled() {
+        return;
+    }
+    LatencyMonitor::from_env().measure_once().await;
+}
+
 /// Map an EVM chain id to the latency-monitor venue id that races its RPCs.
 /// `None` for a chain we don't track (caller falls back to the configured node).
 pub fn venue_id_for_chain(chain_id: u64) -> Option<&'static str> {
@@ -728,6 +821,7 @@ fn default_cex_venues() -> Vec<Venue> {
         label: label.to_string(),
         category: "exchange",
         kind: ProbeKind::Cex,
+        chain_id: None,
         endpoints,
     };
     vec![
@@ -821,83 +915,54 @@ fn default_cex_venues() -> Vec<Venue> {
     ]
 }
 
-/// Default public EVM RPCs — several providers per chain so the optimizer can
-/// route to whichever node is fastest from this replica. Replaced wholesale when
-/// `ARB_LATENCY_RPCS` is set.
+/// Default EVM RPC venues, built from the shared pool in
+/// [`crate::exchanges::endpoints`] rather than a second hand-maintained list.
+///
+/// The pools there are what the on-chain adapters actually fall back across,
+/// and they are deeper and periodically re-verified. Racing a *different*,
+/// shallower list here would report latency for endpoints nothing dials and
+/// stay silent about the ones that matter - and it is how the two lists drift
+/// apart. Replaced wholesale when `ARB_LATENCY_RPCS` is set.
 fn default_rpc_venues() -> Vec<Venue> {
-    let rpc = |id: &str, label: &str, endpoints: Vec<Endpoint>| Venue {
-        id: id.to_string(),
-        label: label.to_string(),
-        category: "blockchain",
-        kind: ProbeKind::Rpc,
-        endpoints,
-    };
-    vec![
-        rpc(
-            "ethereum",
-            "Ethereum",
-            vec![
-                ep("https://ethereum-rpc.publicnode.com", "publicnode"),
-                ep("https://eth.drpc.org", "drpc"),
-                ep("https://cloudflare-eth.com", "cloudflare"),
-                ep("https://rpc.ankr.com/eth", "ankr"),
-            ],
-        ),
-        rpc(
-            "arbitrum",
-            "Arbitrum One",
-            vec![
-                ep("https://arbitrum-one-rpc.publicnode.com", "publicnode"),
-                ep("https://arb1.arbitrum.io/rpc", "official"),
-                ep("https://arbitrum.drpc.org", "drpc"),
-            ],
-        ),
-        rpc(
-            "optimism",
-            "Optimism",
-            vec![
-                ep("https://optimism-rpc.publicnode.com", "publicnode"),
-                ep("https://mainnet.optimism.io", "official"),
-                ep("https://optimism.drpc.org", "drpc"),
-            ],
-        ),
-        rpc(
-            "base",
-            "Base",
-            vec![
-                ep("https://base-rpc.publicnode.com", "publicnode"),
-                ep("https://mainnet.base.org", "official"),
-                ep("https://base.drpc.org", "drpc"),
-            ],
-        ),
-        rpc(
-            "polygon",
-            "Polygon",
-            vec![
-                ep("https://polygon-bor-rpc.publicnode.com", "publicnode"),
-                ep("https://polygon.drpc.org", "drpc"),
-                ep("https://rpc.ankr.com/polygon", "ankr"),
-            ],
-        ),
-        rpc(
-            "bsc",
-            "BNB Smart Chain",
-            vec![
-                ep("https://bsc-rpc.publicnode.com", "publicnode"),
-                ep("https://bsc-dataseed.binance.org", "binance"),
-                ep("https://bsc.drpc.org", "drpc"),
-            ],
-        ),
-        rpc(
-            "avalanche",
-            "Avalanche C-Chain",
-            vec![
-                ep("https://avalanche-c-chain-rpc.publicnode.com", "publicnode"),
-                ep("https://api.avax.network/ext/bc/C/rpc", "official"),
-                ep("https://avalanche.drpc.org", "drpc"),
-            ],
-        ),
-    ]
+    crate::exchanges::endpoints::default_rpc_chains()
+        .into_iter()
+        .filter_map(|chain_id| {
+            let endpoints: Vec<Endpoint> = crate::exchanges::endpoints::rpc_pool(chain_id)
+                .iter()
+                .map(|url| ep(url, &region_from_url(url)))
+                .collect();
+            if endpoints.is_empty() {
+                return None;
+            }
+            Some(Venue {
+                id: venue_id_for_chain(chain_id)
+                    .map(str::to_string)
+                    .unwrap_or_else(|| format!("chain_{chain_id}")),
+                label: chain_label(chain_id),
+                category: "blockchain",
+                kind: ProbeKind::Rpc,
+                chain_id: Some(chain_id),
+                endpoints,
+            })
+        })
+        .collect()
+}
+
+/// Human label for an EVM chain id. Falls back to the bare id so a chain added
+/// through `ARB_RPC_CHAINS` still renders rather than disappearing.
+fn chain_label(chain_id: u64) -> String {
+    match chain_id {
+        1 => "Ethereum".to_string(),
+        10 => "Optimism".to_string(),
+        56 => "BNB Smart Chain".to_string(),
+        137 => "Polygon".to_string(),
+        8453 => "Base".to_string(),
+        42161 => "Arbitrum One".to_string(),
+        43114 => "Avalanche C-Chain".to_string(),
+        59144 => "Linea".to_string(),
+        534352 => "Scroll".to_string(),
+        other => format!("Chain {other}"),
+    }
 }
 
 /// Parse `ARB_LATENCY_RPCS` (`Label|url1;url2,Label2|url3`) into RPC venues,
@@ -928,6 +993,10 @@ fn rpc_venues_from_env() -> Vec<Venue> {
                 label: label.to_string(),
                 category: "blockchain",
                 kind: ProbeKind::Rpc,
+                // An operator-named chain carries no id, so its winner is shown
+                // in the dashboard but not adopted by the on-chain adapters -
+                // which is the safe direction for a hand-written override.
+                chain_id: None,
                 endpoints,
             })
         })

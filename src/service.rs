@@ -20,6 +20,10 @@ pub async fn run_from_env() -> Result<()> {
     stablecoin_screener.spawn();
     let volatile_screener = crate::stablecoin_screener::VolatileScreener::from_env();
     volatile_screener.spawn();
+    // Public-data perp-spread scanner. Needs no profile or credentials, so it
+    // serves the dashboard table whether or not any bot is running.
+    let perp_spread_screener = crate::perp_spread_screener::PerpSpreadScreener::from_env();
+    perp_spread_screener.spawn();
 
     // Two layers of safety against double-trading across replicas:
     //   1. ARB_RUN_PROFILES — operator intent (per Dokploy service)
@@ -37,6 +41,10 @@ pub async fn run_from_env() -> Result<()> {
         match pg.try_become_leader(BOT_LEADER_LOCK_KEY).await? {
             Some(handle) => {
                 tracing::info!("acquired trading leader lock — starting profile workers");
+                // Race exchange/RPC endpoints once *before* constructing any
+                // trading adapter, so the first profile workers already adopt
+                // the fastest reachable hosts. Bounded by the probe timeouts.
+                crate::latency::prime_endpoints().await;
                 manager.start_active_profiles().await?;
                 spawn_leader_keepalive(handle);
 
@@ -125,6 +133,7 @@ pub async fn run_from_env() -> Result<()> {
         latency,
         stablecoin_screener,
         volatile_screener,
+        perp_spread_screener,
     };
 
     serve(state, &bind_addr).await
