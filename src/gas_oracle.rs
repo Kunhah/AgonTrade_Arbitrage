@@ -368,6 +368,7 @@ pub fn spawn_gas_refresher(
     tokio::spawn(async move {
         let client = build_low_latency_client();
         let mut ticker = tokio::time::interval(interval);
+        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         loop {
             ticker.tick().await;
 

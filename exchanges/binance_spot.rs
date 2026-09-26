@@ -664,12 +664,14 @@ impl Exchange for BinanceSpotExchange {
         let timeframe = timeframe.to_string();
 
         tokio::spawn(async move {
+            let mut pacer = ReconnectPacer::new();
             loop {
                 if signal_sender.receiver_count() == 0 {
                     return;
                 }
                 match connect_with_retry_binance(&ws_url).await {
                     Ok((ws_stream, _)) => {
+                        let connected_at = tokio::time::Instant::now();
                         println!("Connected to Binance Spot WebSocket: {}", stream_name);
                         let (mut write, mut read) = ws_stream.split();
 
@@ -735,10 +737,11 @@ impl Exchange for BinanceSpotExchange {
                         }
 
                         println!("🔄 Reconnecting Binance Spot WebSocket...");
+                        pacer.session_ended(connected_at).await;
                     }
                     Err(e) => {
                         println!("Failed to connect to Binance Spot WebSocket: {}", e);
-                        tokio::time::sleep(tokio::time::Duration::from_secs(5)).await;
+                        pacer.connect_failed().await;
                     }
                 }
             }
@@ -776,12 +779,14 @@ impl Exchange for BinanceSpotExchange {
         let symbol = symbol.to_string();
 
         tokio::spawn(async move {
+            let mut pacer = ReconnectPacer::new();
             loop {
                 if signal_sender.receiver_count() == 0 {
                     return;
                 }
                 match connect_with_retry_binance(&ws_url).await {
                     Ok((ws_stream, _)) => {
+                        let connected_at = tokio::time::Instant::now();
                         let (mut write, mut read) = ws_stream.split();
                         let mut last_ping = tokio::time::Instant::now();
                         let mut last_send_at =
@@ -837,8 +842,9 @@ impl Exchange for BinanceSpotExchange {
                                 }
                             }
                         }
+                        pacer.session_ended(connected_at).await;
                     }
-                    Err(_) => tokio::time::sleep(tokio::time::Duration::from_secs(2)).await,
+                    Err(_) => pacer.connect_failed().await,
                 }
             }
         });

@@ -5,15 +5,54 @@ use epochalquant_arbitrage::{
 };
 use tracing_subscriber::EnvFilter;
 
-#[tokio::main]
-async fn main() -> Result<()> {
+// Use jemalloc rather than glibc malloc.
+//
+// This process churns threads hard - Tokio's blocking pool, where every DNS
+// lookup for an outbound connect runs, was measured oscillating between 15 and
+// 130 threads - and glibc responds by minting a 64 MB arena per thread and
+// never handing the memory back. Measured on a 16 GB host: 213 arenas holding
+// ~12 GB, plus a main heap grown to 10.2 GB, for a live set of a few hundred
+// MB. The total sat flat at ~21.8 GB, which is the signature of allocator
+// retention rather than a leak: the memory is written once, freed, and kept.
+// It drove the host into swap thrash (load 30+, memory fully stalled ~70% of
+// the time) and took every other service on the box down with it.
+//
+// `MALLOC_ARENA_MAX` / `GLIBC_TUNABLES=glibc.malloc.arena_max` is the usual
+// answer and does work in a standalone test against this same image, but it
+// did *not* hold in this process - 213 arenas with the tunable verifiably set
+// in /proc/1/environ. Rather than keep chasing why, switch allocators.
+//
+// The decay settings are the point of the change, not an incidental tuning:
+// jemalloc's defaults keep dirty pages for 10 s and muzzy pages indefinitely,
+// so a background thread plus short decay is what actually returns pages to
+// the OS after a burst.
+#[cfg(not(target_env = "msvc"))]
+#[global_allocator]
+static GLOBAL: tikv_jemallocator::Jemalloc = tikv_jemallocator::Jemalloc;
+
+#[cfg(not(target_env = "msvc"))]
+#[allow(non_upper_case_globals)]
+#[unsafe(export_name = "malloc_conf")]
+pub static malloc_conf: &[u8] = b"background_thread:true,dirty_decay_ms:5000,muzzy_decay_ms:5000\0";
+
+/// Runtime sized from the container's CPU quota rather than the host core
+/// count — see `epochalquant_arbitrage::cpu_budget`. `#[tokio::main]` cannot
+/// express that, so the runtime is built by hand and `run` holds what used to
+/// be `main`'s body.
+fn main() -> Result<()> {
+    // Tracing first, so the runtime builder's sizing decision is logged.
     tracing_subscriber::fmt()
         .with_env_filter(
-            EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("epochalquant_arbitrage=info")),
+            EnvFilter::try_from_default_env()
+                .unwrap_or_else(|_| EnvFilter::new("epochalquant_arbitrage=info")),
         )
         .with_target(false)
         .compact()
         .init();
+    epochalquant_arbitrage::cpu_budget::build()?.block_on(run())
+}
+
+async fn run() -> Result<()> {
 
     match std::env::var("ARB_RUN_MODE")
         .unwrap_or_else(|_| "service".to_string())
@@ -64,18 +103,20 @@ async fn main() -> Result<()> {
         // Read-only standalone discovery. Useful for validating public venue
         // coverage before running the full service; needs no DB or API keys.
         "screen-stablecoins" => {
-            let snapshot = epochalquant_arbitrage::stablecoin_screener::StablecoinScreener::from_env()
-                .screen_once()
-                .await;
+            let snapshot =
+                epochalquant_arbitrage::stablecoin_screener::StablecoinScreener::from_env()
+                    .screen_once()
+                    .await;
             println!("{}", serde_json::to_string_pretty(&snapshot)?);
             Ok(())
         }
         // Read-only cross-exchange volatile spot discovery. Requires no DB,
         // API keys, balances, or trading profile and never places an order.
         "screen-volatile" => {
-            let snapshot = epochalquant_arbitrage::stablecoin_screener::VolatileScreener::from_env()
-                .screen_once()
-                .await;
+            let snapshot =
+                epochalquant_arbitrage::stablecoin_screener::VolatileScreener::from_env()
+                    .screen_once()
+                    .await;
             println!("{}", serde_json::to_string_pretty(&snapshot)?);
             Ok(())
         }
@@ -84,9 +125,10 @@ async fn main() -> Result<()> {
         // baseline starts cold and warming it is the whole discipline - so use
         // this to confirm venue reachability and see the raw spreads.
         "screen-perp-spread" => {
-            let snapshot = epochalquant_arbitrage::perp_spread_screener::PerpSpreadScreener::from_env()
-                .screen_once()
-                .await;
+            let snapshot =
+                epochalquant_arbitrage::perp_spread_screener::PerpSpreadScreener::from_env()
+                    .screen_once()
+                    .await;
             println!("{}", serde_json::to_string_pretty(&snapshot)?);
             Ok(())
         }

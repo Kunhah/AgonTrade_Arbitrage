@@ -107,6 +107,85 @@ fn jittered_backoff(base_delay_ms: u64, retry_count: u32) -> Duration {
     Duration::from_millis(half + jitter)
 }
 
+/// A session shorter than this is treated as a failed connection rather than a
+/// healthy one that happened to end: the socket came up, produced little or
+/// nothing, and dropped. Reconnecting to it deserves backoff, not an immediate
+/// retry.
+const WS_HEALTHY_SESSION: Duration = Duration::from_secs(60);
+
+/// Floor on the gap between one session ending and the next connect. Even a
+/// perfectly healthy socket that drops gets this much pause, so a venue that
+/// cycles connections can never be reconnected in a tight loop.
+const WS_RECONNECT_FLOOR_MS: u64 = 1_000;
+
+/// Paces a self-reconnecting socket loop.
+///
+/// Every one of these loops used to back off *only* when `connect_async`
+/// itself returned an error. A connection that was accepted and then dropped -
+/// which is what a venue does when it rejects a subscription, rate-limits, or
+/// idles you out - fell through to the top of the loop and reconnected with no
+/// delay at all. The retry counter inside `connect_with_retry` never engaged
+/// either, because from its point of view every attempt *succeeded*. The
+/// result was a hot reconnect loop that logged "WebSocket connected" a few
+/// dozen times a minute forever, and it was invisible in the logs precisely
+/// because the connects were succeeding.
+///
+/// That storm is also what fed the process's memory growth: each connect runs
+/// a DNS lookup on Tokio's blocking pool, whose threads are created and
+/// retired on demand, and glibc mints a fresh never-returned 64 MB malloc
+/// arena per new thread. The reconnect rate was the throttle on an arena leak.
+///
+/// So: back off on *dropped sessions*, not just on failed connects. A session
+/// that lasted at least `WS_HEALTHY_SESSION` resets the escalation - it was a
+/// working socket, and an ordinary drop shouldn't be penalised - but still
+/// takes the floor delay.
+pub struct ReconnectPacer {
+    /// Consecutive sessions that ended before they proved healthy.
+    consecutive_failures: u32,
+}
+
+impl Default for ReconnectPacer {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl ReconnectPacer {
+    pub fn new() -> Self {
+        Self {
+            consecutive_failures: 0,
+        }
+    }
+
+    /// Await the delay owed after a session that was established at
+    /// `connected_at` has ended, for whatever reason.
+    pub async fn session_ended(&mut self, connected_at: TokioInstant) {
+        if TokioInstant::now().duration_since(connected_at) >= WS_HEALTHY_SESSION {
+            self.consecutive_failures = 0;
+        } else {
+            self.consecutive_failures = self.consecutive_failures.saturating_add(1);
+        }
+        self.sleep_for_current_level().await;
+    }
+
+    /// Await the delay owed after `connect_with_retry` gave up entirely.
+    pub async fn connect_failed(&mut self) {
+        self.consecutive_failures = self.consecutive_failures.saturating_add(1);
+        self.sleep_for_current_level().await;
+    }
+
+    async fn sleep_for_current_level(&self) {
+        // `jittered_backoff` is exponential from the *first* retry, so a single
+        // isolated drop would otherwise wait 0.5-1s anyway; the floor keeps a
+        // healthy reconnect prompt while still never being instant.
+        let delay = jittered_backoff(
+            WS_RECONNECT_FLOOR_MS,
+            self.consecutive_failures.saturating_sub(1).min(6),
+        );
+        sleep(delay).await;
+    }
+}
+
 impl WebSocketManager {
     pub fn new(url: String) -> Self {
         Self {
@@ -324,12 +403,14 @@ pub fn start_binance_combined_book_ticker(
         let exchange_type = exchange_type.clone();
 
         tokio::spawn(async move {
+            let mut pacer = ReconnectPacer::new();
             loop {
                 if sender.receiver_count() == 0 {
                     return;
                 }
                 match connect_with_retry_binance(&url).await {
                     Ok((ws_stream, _)) => {
+                        let connected_at = TokioInstant::now();
                         let (mut write, mut read) = ws_stream.split();
                         let mut last_ping = TokioInstant::now();
                         let mut last_send_at = TokioInstant::now() - Duration::from_secs(1);
@@ -385,8 +466,9 @@ pub fn start_binance_combined_book_ticker(
                                 }
                             }
                         }
+                        pacer.session_ended(connected_at).await;
                     }
-                    Err(_) => sleep(Duration::from_secs(2)).await,
+                    Err(_) => pacer.connect_failed().await,
                 }
             }
         });
@@ -460,12 +542,14 @@ pub fn start_combined_json_quotes(
 ) {
     tokio::spawn(async move {
         let interval = keep_alive.interval();
+        let mut pacer = ReconnectPacer::new();
         loop {
             if signal_sender.receiver_count() == 0 {
                 return;
             }
             match connect_with_retry(&url).await {
                 Ok((ws_stream, _)) => {
+                    let connected_at = TokioInstant::now();
                     let (mut write, mut read) = ws_stream.split();
 
                     let mut subscribe_failed = false;
@@ -480,7 +564,7 @@ pub fn start_combined_json_quotes(
                         }
                     }
                     if subscribe_failed {
-                        sleep(Duration::from_secs(2)).await;
+                        pacer.session_ended(connected_at).await;
                         continue;
                     }
 
@@ -524,8 +608,170 @@ pub fn start_combined_json_quotes(
                             }
                         }
                     }
+                    pacer.session_ended(connected_at).await;
                 }
-                Err(_) => sleep(Duration::from_secs(2)).await,
+                Err(_) => pacer.connect_failed().await,
+            }
+        }
+    });
+}
+
+/// How a venue frames its quote stream on the wire.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FrameCodec {
+    /// JSON in text frames.
+    Text,
+    /// JSON gzip-compressed into binary frames (HTX, BingX). Their pings arrive
+    /// compressed too, so a driver that only reads text frames never sees the
+    /// ping, never answers it, and is dropped by the venue every few seconds.
+    Gzip,
+}
+
+impl FrameCodec {
+    fn decode(self, message: &Message) -> Option<String> {
+        use std::io::Read;
+        match message {
+            Message::Text(text) => Some(text.to_string()),
+            Message::Binary(bytes) => match self {
+                FrameCodec::Gzip => {
+                    let mut out = String::new();
+                    flate2::read::GzDecoder::new(&bytes[..])
+                        .read_to_string(&mut out)
+                        .ok()
+                        .map(|_| out)
+                }
+                FrameCodec::Text => std::str::from_utf8(bytes).ok().map(str::to_string),
+            },
+            _ => None,
+        }
+    }
+}
+
+/// One connection's worth of venue-specific stream state.
+///
+/// [`start_combined_json_quotes`] covers venues whose every message is a
+/// self-contained quote. Some are not, and a stateless `fn(&Value)` cannot
+/// serve them:
+///   * Bitfinex names the pair only in the subscribe acknowledgement; every
+///     later update carries just a numeric channel id.
+///   * Gemini streams book *changes*, so the top of book exists only as a book
+///     the client maintains.
+///   * HTX, BingX and Crypto.com ping at the application level and drop a
+///     client that doesn't echo a reply built from the ping itself.
+///
+/// A session is created fresh for every connection, because channel ids and
+/// books rebuilt from a snapshot die with the socket that issued them.
+pub trait QuoteStreamSession: Send + 'static {
+    /// Handle one decoded frame. Push anything the venue expects back (an
+    /// application-level pong, a heartbeat acknowledgement) onto `replies`, and
+    /// return the quotes the frame carried, if any.
+    fn on_frame(&mut self, frame: &str, replies: &mut Vec<String>) -> Vec<ParsedQuote>;
+}
+
+/// Connection parameters for [`start_quote_stream`].
+pub struct QuoteStreamSpec {
+    pub url: String,
+    /// Sent as text frames right after connecting (after `subscribe_delay`).
+    pub subscribe: Vec<String>,
+    /// Crypto.com rate-limits requests sent in the first second of a
+    /// connection, so its subscribe has to wait; zero everywhere else.
+    pub subscribe_delay: Duration,
+    pub keep_alive: WsKeepAlive,
+    pub codec: FrameCodec,
+    pub exchange_type: ExchangeType,
+}
+
+/// Stateful counterpart of [`start_combined_json_quotes`]: one self-reconnecting
+/// connection, paced by [`ReconnectPacer`], whose frames are decoded per
+/// `spec.codec` and interpreted by a fresh [`QuoteStreamSession`] per
+/// connection.
+pub fn start_quote_stream<S, F>(
+    spec: QuoteStreamSpec,
+    new_session: F,
+    signal_sender: broadcast::Sender<QuoteSignal>,
+) where
+    S: QuoteStreamSession,
+    F: Fn() -> S + Send + 'static,
+{
+    tokio::spawn(async move {
+        let interval = spec.keep_alive.interval();
+        let mut pacer = ReconnectPacer::new();
+        loop {
+            if signal_sender.receiver_count() == 0 {
+                return;
+            }
+            match connect_with_retry(&spec.url).await {
+                Ok((ws_stream, _)) => {
+                    let connected_at = TokioInstant::now();
+                    let (mut write, mut read) = ws_stream.split();
+                    let mut session = new_session();
+
+                    if !spec.subscribe_delay.is_zero() {
+                        sleep(spec.subscribe_delay).await;
+                    }
+                    let mut subscribe_failed = false;
+                    for msg in &spec.subscribe {
+                        if write
+                            .send(Message::Text(msg.clone().into()))
+                            .await
+                            .is_err()
+                        {
+                            subscribe_failed = true;
+                            break;
+                        }
+                    }
+                    if subscribe_failed {
+                        pacer.session_ended(connected_at).await;
+                        continue;
+                    }
+
+                    let mut replies: Vec<String> = Vec::new();
+                    let mut last_ping = TokioInstant::now();
+                    'session: loop {
+                        tokio::select! {
+                            msg = read.next() => {
+                                let frame = match msg {
+                                    Some(Ok(Message::Ping(payload))) => {
+                                        if write.send(Message::Pong(payload)).await.is_err() {
+                                            break 'session;
+                                        }
+                                        continue;
+                                    }
+                                    Some(Ok(Message::Close(_))) | Some(Err(_)) | None => break 'session,
+                                    Some(Ok(message)) => message,
+                                };
+                                let Some(text) = spec.codec.decode(&frame) else { continue };
+                                for q in session.on_frame(&text, &mut replies) {
+                                    let signal = QuoteSignal {
+                                        symbol: q.symbol,
+                                        bid_price: q.bid_price,
+                                        ask_price: q.ask_price,
+                                        bid_size: q.bid_size,
+                                        ask_size: q.ask_size,
+                                        timestamp: chrono::Utc::now(),
+                                        exchange_type: spec.exchange_type.clone(),
+                                    };
+                                    if signal_sender.send(signal).is_err() {
+                                        return;
+                                    }
+                                }
+                                for reply in replies.drain(..) {
+                                    if write.send(Message::Text(reply.into())).await.is_err() {
+                                        break 'session;
+                                    }
+                                }
+                            }
+                            _ = sleep_until(last_ping + interval) => {
+                                if spec.keep_alive.send(&mut write).await.is_err() {
+                                    break 'session;
+                                }
+                                last_ping = TokioInstant::now();
+                            }
+                        }
+                    }
+                    pacer.session_ended(connected_at).await;
+                }
+                Err(_) => pacer.connect_failed().await,
             }
         }
     });
@@ -615,5 +861,78 @@ pub fn parse_kraken_ohlc(msg: &Value) -> Result<Kline> {
         })
     } else {
         anyhow::bail!("No OHLC data in message");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The bug this guards: a socket that connects and is immediately dropped
+    /// used to reconnect with *zero* delay, forever. Whatever else the pacer
+    /// does, it must never hand back an instant retry.
+    #[tokio::test(start_paused = true)]
+    async fn a_dropped_session_is_never_retried_instantly() {
+        let mut pacer = ReconnectPacer::new();
+        let connected_at = TokioInstant::now();
+        // A session that died the moment it opened.
+        let before = TokioInstant::now();
+        pacer.session_ended(connected_at).await;
+        assert!(TokioInstant::now().duration_since(before) > Duration::ZERO);
+    }
+
+    /// Repeated short sessions - the reconnect-storm signature - have to
+    /// escalate, so a venue that keeps closing on us is backed off rather than
+    /// hammered at a fixed rate.
+    #[tokio::test(start_paused = true)]
+    async fn repeated_short_sessions_escalate() {
+        let mut pacer = ReconnectPacer::new();
+
+        let first_start = TokioInstant::now();
+        pacer.session_ended(TokioInstant::now()).await;
+        let first = TokioInstant::now().duration_since(first_start);
+
+        // Drive the escalation well past the first step.
+        for _ in 0..8 {
+            pacer.session_ended(TokioInstant::now()).await;
+        }
+
+        let last_start = TokioInstant::now();
+        pacer.session_ended(TokioInstant::now()).await;
+        let last = TokioInstant::now().duration_since(last_start);
+
+        assert!(
+            last > first,
+            "escalation stalled: first={first:?} last={last:?}"
+        );
+        // Capped, not unbounded.
+        assert!(
+            last <= Duration::from_secs(60),
+            "delay exceeded cap: {last:?}"
+        );
+    }
+
+    /// A socket that ran healthily for a long time and then dropped is an
+    /// ordinary event, not a failure - it must not inherit the escalation
+    /// earned by earlier bad sessions.
+    #[tokio::test(start_paused = true)]
+    async fn a_healthy_session_resets_the_escalation() {
+        let mut pacer = ReconnectPacer::new();
+        for _ in 0..8 {
+            pacer.session_ended(TokioInstant::now()).await;
+        }
+
+        // Now a session that stayed up comfortably past the healthy threshold.
+        let connected_at = TokioInstant::now();
+        tokio::time::sleep(WS_HEALTHY_SESSION + Duration::from_secs(1)).await;
+
+        let start = TokioInstant::now();
+        pacer.session_ended(connected_at).await;
+        let delay = TokioInstant::now().duration_since(start);
+
+        assert!(
+            delay <= Duration::from_millis(WS_RECONNECT_FLOOR_MS),
+            "healthy drop was penalised: {delay:?}"
+        );
     }
 }

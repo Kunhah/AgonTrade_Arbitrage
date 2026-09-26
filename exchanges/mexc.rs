@@ -13,6 +13,7 @@ use std::str::FromStr;
 use std::time::Duration;
 use tokio::sync::broadcast;
 use tokio_tungstenite::tungstenite::Message;
+use tracing::warn;
 use uuid::Uuid;
 
 /// Minimal protobuf wire-format decoder for MEXC's V3 push messages.
@@ -259,6 +260,36 @@ fn mexc_ws_interval(timeframe: &str) -> &'static str {
         "1w" => "Week1",
         "1M" => "Month1",
         _ => "Min1",
+    }
+}
+
+/// Surface a rejected WS subscription instead of silently dropping it.
+///
+/// MEXC answers `SUBSCRIPTION` with a JSON text frame carrying a `code`: 0 for
+/// accepted, non-zero for rejected. Every one of these loops used to match
+/// `Message::Text(_) => {}` and throw the frame away, so a rejected
+/// subscription was indistinguishable from an accepted one - the socket
+/// connected, produced no data, and got closed by the server, and the loop
+/// reconnected forever with nothing in the logs but a stream of successful
+/// "WebSocket connected" lines. Logging the rejection is what makes that
+/// failure mode diagnosable.
+///
+/// Rate-limited by the caller's own reconnect pacing; acks are one per
+/// connection, not per message.
+fn log_mexc_subscription_ack(text: &str) {
+    let Ok(value) = serde_json::from_str::<Value>(text) else {
+        return;
+    };
+    // PONG frames and data-less keepalives carry no `code`; ignore them.
+    let Some(code) = value.get("code").and_then(|c| c.as_i64()) else {
+        return;
+    };
+    if code != 0 {
+        warn!(
+            code,
+            response = %text,
+            "MEXC rejected a WebSocket subscription; this socket will receive no data"
+        );
     }
 }
 
@@ -701,12 +732,14 @@ impl Exchange for MexcExchange {
         let ws_url = "wss://wbs-api.mexc.com/ws".to_string();
 
         tokio::spawn(async move {
+            let mut pacer = ReconnectPacer::new();
             loop {
                 if signal_sender.receiver_count() == 0 {
                     return;
                 }
                 match connect_with_retry(&ws_url).await {
                     Ok((ws_stream, _)) => {
+                        let connected_at = tokio::time::Instant::now();
                         println!("Connected to MEXC WebSocket: {}", channel);
                         let (mut write, mut read) = ws_stream.split();
 
@@ -716,6 +749,7 @@ impl Exchange for MexcExchange {
                             .await
                             .is_err()
                         {
+                            pacer.session_ended(connected_at).await;
                             continue;
                         }
 
@@ -774,9 +808,11 @@ impl Exchange for MexcExchange {
                                                 return;
                                             }
                                         }
-                                        Some(Ok(Message::Text(_))) => {
-                                            // Subscribe ack / pong arrive as JSON text frames -
-                                            // nothing to do, the protobuf path handles real data.
+                                        Some(Ok(Message::Text(text))) => {
+                                            // Subscribe acks and pongs arrive as JSON text
+                                            // frames. A *rejected* subscription arrives the
+                                            // same way, so this can't be discarded wholesale.
+                                            log_mexc_subscription_ack(&text);
                                         }
                                         Some(Ok(Message::Ping(payload))) => {
                                             let _ = write.send(Message::Pong(payload)).await;
@@ -788,8 +824,9 @@ impl Exchange for MexcExchange {
                             }
                         }
                         println!("🔄 Reconnecting MEXC kline WebSocket...");
+                        pacer.session_ended(connected_at).await;
                     }
-                    Err(_) => tokio::time::sleep(Duration::from_secs(2)).await,
+                    Err(_) => pacer.connect_failed().await,
                 }
             }
         });
@@ -821,12 +858,14 @@ impl Exchange for MexcExchange {
             let ws_url = "wss://wbs-api.mexc.com/ws".to_string();
 
             tokio::spawn(async move {
+                let mut pacer = ReconnectPacer::new();
                 loop {
                     if signal_sender.receiver_count() == 0 {
                         return;
                     }
                     match connect_with_retry(&ws_url).await {
                         Ok((ws_stream, _)) => {
+                            let connected_at = tokio::time::Instant::now();
                             let (mut write, mut read) = ws_stream.split();
 
                             let sub = json!({"method": "SUBSCRIPTION", "params": channels.clone()});
@@ -835,6 +874,7 @@ impl Exchange for MexcExchange {
                                 .await
                                 .is_err()
                             {
+                                pacer.session_ended(connected_at).await;
                                 continue;
                             }
 
@@ -877,7 +917,9 @@ impl Exchange for MexcExchange {
                                                     return;
                                                 }
                                             }
-                                            Some(Ok(Message::Text(_))) => {}
+                                            Some(Ok(Message::Text(text))) => {
+                                                log_mexc_subscription_ack(&text);
+                                            }
                                             Some(Ok(Message::Ping(payload))) => {
                                                 let _ = write.send(Message::Pong(payload)).await;
                                             }
@@ -887,8 +929,9 @@ impl Exchange for MexcExchange {
                                     }
                                 }
                             }
+                            pacer.session_ended(connected_at).await;
                         }
-                        Err(_) => tokio::time::sleep(Duration::from_secs(2)).await,
+                        Err(_) => pacer.connect_failed().await,
                     }
                 }
             });
@@ -908,12 +951,14 @@ impl Exchange for MexcExchange {
         let ws_url = "wss://wbs-api.mexc.com/ws".to_string();
 
         tokio::spawn(async move {
+            let mut pacer = ReconnectPacer::new();
             loop {
                 if signal_sender.receiver_count() == 0 {
                     return;
                 }
                 match connect_with_retry(&ws_url).await {
                     Ok((ws_stream, _)) => {
+                        let connected_at = tokio::time::Instant::now();
                         let (mut write, mut read) = ws_stream.split();
 
                         let sub = json!({"method": "SUBSCRIPTION", "params": [channel.clone()]});
@@ -922,6 +967,7 @@ impl Exchange for MexcExchange {
                             .await
                             .is_err()
                         {
+                            pacer.session_ended(connected_at).await;
                             continue;
                         }
 
@@ -962,7 +1008,9 @@ impl Exchange for MexcExchange {
                                                 return;
                                             }
                                         }
-                                        Some(Ok(Message::Text(_))) => {}
+                                        Some(Ok(Message::Text(text))) => {
+                                            log_mexc_subscription_ack(&text);
+                                        }
                                         Some(Ok(Message::Ping(payload))) => {
                                             let _ = write.send(Message::Pong(payload)).await;
                                         }
@@ -972,8 +1020,9 @@ impl Exchange for MexcExchange {
                                 }
                             }
                         }
+                        pacer.session_ended(connected_at).await;
                     }
-                    Err(_) => tokio::time::sleep(Duration::from_secs(2)).await,
+                    Err(_) => pacer.connect_failed().await,
                 }
             }
         });

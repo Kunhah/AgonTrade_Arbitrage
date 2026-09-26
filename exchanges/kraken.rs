@@ -103,6 +103,17 @@ impl Exchange for KrakenExchange {
         ExchangeType::Kraken
     }
 
+    /// Kraken's listing, in the `BTC/USDT` form the rest of the bot uses.
+    ///
+    /// `result` is keyed by Kraken's internal pair name (`XXBTZUSD`,
+    /// `SOLUSD`), which matches nothing the caller configures. Each entry also
+    /// carries `wsname` - `XBT/USDT`, `SOL/USDT` - which is the WS v2 form and
+    /// exactly what venue configs bind. Returning the keys instead meant the
+    /// startup listing matched none of the configured pairs, so the "not even
+    /// its own BTC/ETH symbol" guard concluded symbol-format mismatch and kept
+    /// all 120 pairs; every one then failed per-pair with `EQuery:Unknown asset
+    /// pair`. Kraken lists far fewer USDT alt markets than the big venues, so
+    /// the pruning this enables is the point, not a loss.
     async fn get_symbols(&self) -> ExchangeResult<Vec<String>> {
         let url = format!("{}/0/public/AssetPairs", self.base_url);
         let response: Value = self.client.get(&url).send().await?.json().await?;
@@ -110,7 +121,22 @@ impl Exchange for KrakenExchange {
 
         let symbols = response["result"]
             .as_object()
-            .map(|map| map.keys().cloned().collect())
+            .map(|map| {
+                map.iter()
+                    .filter_map(|(key, entry)| {
+                        let name = entry
+                            .get("wsname")
+                            .and_then(Value::as_str)
+                            .map(str::to_string)
+                            .unwrap_or_else(|| key.clone());
+                        // Kraken still spells Bitcoin XBT; callers say BTC.
+                        Some(match name.strip_prefix("XBT/") {
+                            Some(quote) => format!("BTC/{quote}"),
+                            None => name,
+                        })
+                    })
+                    .collect()
+            })
             .unwrap_or_default();
 
         Ok(symbols)
@@ -527,12 +553,14 @@ impl Exchange for KrakenExchange {
         let timeframe = timeframe.to_string();
 
         tokio::spawn(async move {
+            let mut pacer = ReconnectPacer::new();
             loop {
                 if signal_sender.receiver_count() == 0 {
                     return;
                 }
                 match connect_with_retry(ws_url).await {
                     Ok((ws_stream, _)) => {
+                        let connected_at = tokio::time::Instant::now();
                         println!("Connected to Kraken WebSocket v2");
                         let (mut write, mut read) = ws_stream.split();
 
@@ -550,6 +578,7 @@ impl Exchange for KrakenExchange {
                             .await
                         {
                             println!("Failed to subscribe: {}", e);
+                            pacer.session_ended(connected_at).await;
                             continue;
                         }
 
@@ -604,10 +633,11 @@ impl Exchange for KrakenExchange {
                         }
 
                         println!("🔄 Reconnecting Kraken WebSocket...");
+                        pacer.session_ended(connected_at).await;
                     }
                     Err(e) => {
                         println!("Failed to connect to Kraken WebSocket: {}", e);
-                        tokio::time::sleep(tokio::time::Duration::from_secs(5)).await;
+                        pacer.connect_failed().await;
                     }
                 }
             }
@@ -670,12 +700,14 @@ impl Exchange for KrakenExchange {
         let symbol = symbol.to_string();
 
         tokio::spawn(async move {
+            let mut pacer = ReconnectPacer::new();
             loop {
                 if signal_sender.receiver_count() == 0 {
                     return;
                 }
                 match connect_with_retry(ws_url).await {
                     Ok((ws_stream, _)) => {
+                        let connected_at = tokio::time::Instant::now();
                         let (mut write, mut read) = ws_stream.split();
                         let subscribe_msg = json!({
                             "method": "subscribe",
@@ -690,6 +722,7 @@ impl Exchange for KrakenExchange {
                             .await
                             .is_err()
                         {
+                            pacer.session_ended(connected_at).await;
                             continue;
                         }
 
@@ -700,9 +733,11 @@ impl Exchange for KrakenExchange {
                                         let Some(data) =
                                             json_msg.get("data").and_then(|value| value.as_array())
                                         else {
+                                            pacer.session_ended(connected_at).await;
                                             continue;
                                         };
                                         let Some(entry) = data.first() else {
+                                            pacer.session_ended(connected_at).await;
                                             continue;
                                         };
 
@@ -748,8 +783,9 @@ impl Exchange for KrakenExchange {
                                 _ => {}
                             }
                         }
+                        pacer.session_ended(connected_at).await;
                     }
-                    Err(_) => tokio::time::sleep(tokio::time::Duration::from_secs(2)).await,
+                    Err(_) => pacer.connect_failed().await,
                 }
             }
         });

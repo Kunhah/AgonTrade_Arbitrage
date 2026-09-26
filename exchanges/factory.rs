@@ -1,11 +1,15 @@
 use crate::exchanges::{
     binance_futures::BinanceFuturesExchange, binance_spot::BinanceSpotExchange,
-    bybit::BybitExchange, bybit_futures::BybitFuturesExchange, coinbase::CoinbaseExchange,
-    coinex::CoinExExchange, coinw::CoinWExchange, gmx_v2::GmxV2Exchange, kraken::KrakenExchange,
+    bingx::BingXExchange, bitfinex::BitfinexExchange, bitget::BitgetExchange,
+    bitmart::BitMartExchange, bitstamp::BitstampExchange, bybit::BybitExchange,
+    bybit_futures::BybitFuturesExchange, coinbase::CoinbaseExchange, coinex::CoinExExchange,
+    coinw::CoinWExchange, cryptocom::CryptoComExchange, gate::GateExchange,
+    gemini::GeminiExchange, gmx_v2::GmxV2Exchange, htx::HtxExchange, kraken::KrakenExchange,
     kraken_futures::KrakenFuturesExchange, kucoin::KuCoinExchange, mexc::MexcExchange,
     mexc_futures::MexcFuturesExchange, okx::OkxExchange, onchain::OnChainConfig,
     onchain::OnChainDexExchange, pancakeswap::PancakeSwapExchange, polymarket::PolymarketExchange,
-    sushiswap::SushiSwapExchange, traits::*,
+    poloniex::PoloniexExchange, sushiswap::SushiSwapExchange, traits::*,
+    whitebit::WhiteBitExchange, xt::XtExchange,
 };
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
@@ -170,6 +174,41 @@ impl ExchangeFactory {
                 Arc::new(CoinExExchange::new(config.api_key, config.secret_key))
             }
             ExchangeType::CoinW => Arc::new(CoinWExchange::new(config.api_key, config.secret_key)),
+            ExchangeType::Gate => Arc::new(GateExchange::new(config.api_key, config.secret_key)),
+            ExchangeType::Bitget => {
+                let passphrase = config.passphrase.ok_or("Passphrase required for Bitget")?;
+                Arc::new(BitgetExchange::new(
+                    config.api_key,
+                    config.secret_key,
+                    passphrase,
+                ))
+            }
+            ExchangeType::HTX => Arc::new(HtxExchange::new(config.api_key, config.secret_key)),
+            ExchangeType::Bitfinex => {
+                Arc::new(BitfinexExchange::new(config.api_key, config.secret_key))
+            }
+            ExchangeType::Bitstamp => {
+                Arc::new(BitstampExchange::new(config.api_key, config.secret_key))
+            }
+            ExchangeType::Gemini => {
+                Arc::new(GeminiExchange::new(config.api_key, config.secret_key))
+            }
+            ExchangeType::CryptoCom => {
+                Arc::new(CryptoComExchange::new(config.api_key, config.secret_key))
+            }
+            ExchangeType::BingX => Arc::new(BingXExchange::new(config.api_key, config.secret_key)),
+            ExchangeType::BitMart => {
+                // BitMart calls it the key's "memo"; it is signed like a passphrase.
+                let memo = config.passphrase.ok_or("API memo required for BitMart")?;
+                Arc::new(BitMartExchange::new(config.api_key, config.secret_key, memo))
+            }
+            ExchangeType::Poloniex => {
+                Arc::new(PoloniexExchange::new(config.api_key, config.secret_key))
+            }
+            ExchangeType::XT => Arc::new(XtExchange::new(config.api_key, config.secret_key)),
+            ExchangeType::WhiteBIT => {
+                Arc::new(WhiteBitExchange::new(config.api_key, config.secret_key))
+            }
             ExchangeType::GmxV2 => {
                 // GMX V2 signs on the user's wallet - no api_key/secret needed,
                 // just the target chain.
@@ -221,6 +260,18 @@ impl ExchangeFactory {
             ExchangeType::KuCoin,
             ExchangeType::CoinEx,
             ExchangeType::CoinW,
+            ExchangeType::Gate,
+            ExchangeType::Bitget,
+            ExchangeType::HTX,
+            ExchangeType::Bitfinex,
+            ExchangeType::Bitstamp,
+            ExchangeType::Gemini,
+            ExchangeType::CryptoCom,
+            ExchangeType::BingX,
+            ExchangeType::BitMart,
+            ExchangeType::Poloniex,
+            ExchangeType::XT,
+            ExchangeType::WhiteBIT,
             ExchangeType::PancakeSwap,
             ExchangeType::SushiSwap,
             ExchangeType::GmxV2,
@@ -367,6 +418,36 @@ impl ExchangeFactory {
                 futures: false,
                 leverage: false,
                 can_convert: true,
+            },
+            // The long-tail spot venues share one shape: full REST trading,
+            // REST klines, and a combined quote stream. None wires a kline
+            // stream (candles are polled), and none is a derivative venue.
+            ExchangeType::Gate
+            | ExchangeType::Bitget
+            | ExchangeType::HTX
+            | ExchangeType::Bitfinex
+            | ExchangeType::Bitstamp
+            | ExchangeType::Gemini
+            | ExchangeType::CryptoCom
+            | ExchangeType::BingX
+            | ExchangeType::BitMart
+            | ExchangeType::Poloniex
+            | ExchangeType::XT
+            | ExchangeType::WhiteBIT => ExchangeCapabilities {
+                place_order: true,
+                cancel_order: true,
+                get_order: true,
+                get_balances: true,
+                get_positions: false,
+                klines: true,
+                kline_websocket: false,
+                quote_websocket: true,
+                futures: false,
+                leverage: false,
+                // The default sweep is a market SELL, which every one of these
+                // accepts in base units - except Gemini, which has no market
+                // orders at all.
+                can_convert: !matches!(exchange_type, ExchangeType::Gemini),
             },
             ExchangeType::PancakeSwap | ExchangeType::SushiSwap => ExchangeCapabilities {
                 place_order: true,
@@ -529,10 +610,23 @@ impl ExchangeFactory {
             ExchangeType::KuCoin
             | ExchangeType::OKX
             | ExchangeType::BloFin
+            | ExchangeType::BingX
             | ExchangeType::Coinbase => {
                 format!("{base}-{quote}")
             }
-            ExchangeType::CoinW => format!("{base}_{quote}"),
+            ExchangeType::CoinW
+            | ExchangeType::Gate
+            | ExchangeType::CryptoCom
+            | ExchangeType::BitMart
+            | ExchangeType::Poloniex
+            | ExchangeType::WhiteBIT => format!("{base}_{quote}"),
+            ExchangeType::Bitget => format!("{base}{quote}"),
+            ExchangeType::HTX | ExchangeType::Bitstamp | ExchangeType::Gemini => {
+                format!("{base}{quote}").to_lowercase()
+            }
+            ExchangeType::XT => format!("{base}_{quote}").to_lowercase(),
+            // `tBTCUST`: Bitfinex's own currency codes, colon for long tickers.
+            ExchangeType::Bitfinex => crate::exchanges::bitfinex::bitfinex_symbol(&base, &quote),
             ExchangeType::Kraken | ExchangeType::KrakenFutures => format!("{base}/{quote}"),
             ExchangeType::PancakeSwap
             | ExchangeType::SushiSwap
@@ -583,7 +677,12 @@ impl ExchangeFactory {
 
                 if matches!(
                     config.exchange_type,
-                    ExchangeType::Coinbase | ExchangeType::OKX | ExchangeType::KuCoin
+                    ExchangeType::Coinbase
+                        | ExchangeType::OKX
+                        | ExchangeType::KuCoin
+                        | ExchangeType::Bitget
+                        | ExchangeType::BitMart
+                        | ExchangeType::BloFin
                 ) {
                     if config.passphrase.is_none() || config.passphrase.as_ref().unwrap().is_empty()
                     {

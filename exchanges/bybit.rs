@@ -176,6 +176,66 @@ fn bybit_order_status(text: &str) -> OrderStatus {
     }
 }
 
+/// One `orderbook.1.<symbol>` push: `data.s` is the pair, `data.b` / `data.a`
+/// the best level as `[[price, size]]`. Level 1 arrives as a snapshot on every
+/// change; a push missing either side is skipped rather than guessed at.
+fn parse_orderbook_l1(value: &Value) -> Option<ParsedQuote> {
+    if !value.get("topic")?.as_str()?.starts_with("orderbook.1.") {
+        return None;
+    }
+    let data = value.get("data")?;
+    let (bid_price, bid_size) =
+        *crate::exchanges::http_client::parse_level_pairs(data.get("b")?).first()?;
+    let (ask_price, ask_size) =
+        *crate::exchanges::http_client::parse_level_pairs(data.get("a")?).first()?;
+    Some(ParsedQuote {
+        symbol: data.get("s")?.as_str()?.to_string(),
+        bid_price,
+        ask_price,
+        bid_size,
+        ask_size,
+    })
+}
+
+#[cfg(test)]
+mod orderbook_l1_tests {
+    use super::*;
+    use rust_decimal_macros::dec;
+
+    #[test]
+    fn level_one_push_parses_from_a_live_frame() {
+        // Captured from wss://stream.bybit.com/v5/public/spot, 2026-09-11.
+        let frame: Value = serde_json::from_str(
+            r#"{"topic": "orderbook.1.ETHUSDT", "ts": 1789154799674, "type": "snapshot", "data": {"s": "ETHUSDT", "b": [["2547.49", "3.15425"]], "a": [["2547.5", "0.67115"]], "u": 53357424, "seq": 181170597557}, "cts": 1789154799672}"#,
+        )
+        .unwrap();
+        let quote = parse_orderbook_l1(&frame).unwrap();
+        assert_eq!(quote.symbol, "ETHUSDT");
+        assert_eq!(quote.bid_price, dec!(2547.49));
+        assert_eq!(quote.ask_price, dec!(2547.5));
+        assert_eq!(quote.ask_size, dec!(0.67115));
+    }
+
+    #[test]
+    fn spot_ticker_push_is_not_mistaken_for_a_quote() {
+        // The spot ticker carries no bid/ask; it must not produce a quote.
+        let frame: Value = serde_json::from_str(
+            r#"{"topic": "tickers.BTCUSDT", "type": "snapshot", "data": {"symbol": "BTCUSDT", "lastPrice": "77272.3"}}"#,
+        )
+        .unwrap();
+        assert!(parse_orderbook_l1(&frame).is_none());
+    }
+
+    #[test]
+    fn a_push_missing_one_side_is_skipped() {
+        let frame: Value = serde_json::from_str(
+            r#"{"topic": "orderbook.1.ETHUSDT", "data": {"s": "ETHUSDT", "b": [["2547.49", "3"]], "a": []}}"#,
+        )
+        .unwrap();
+        assert!(parse_orderbook_l1(&frame).is_none());
+    }
+}
+
 #[async_trait]
 impl Exchange for BybitExchange {
     fn get_type(&self) -> ExchangeType {
@@ -442,6 +502,7 @@ impl Exchange for BybitExchange {
         let interval_ms = Self::interval_millis(&timeframe);
 
         tokio::spawn(async move {
+            let mut pacer = ReconnectPacer::new();
             loop {
                 // Exit if the parent dropped its receiver - keeps orphaned
                 // retry loops from hammering the API forever after the
@@ -451,6 +512,7 @@ impl Exchange for BybitExchange {
                 }
                 match connect_with_retry(ws_url).await {
                     Ok((stream, _)) => {
+                        let connected_at = tokio::time::Instant::now();
                         println!("Connected to Bybit WebSocket: {}", topic);
                         let (mut write, mut read) = stream.split();
                         let payload = json!({"op":"subscribe","args":[topic]});
@@ -459,6 +521,7 @@ impl Exchange for BybitExchange {
                             .await
                             .is_err()
                         {
+                            pacer.session_ended(connected_at).await;
                             continue;
                         }
 
@@ -524,8 +587,9 @@ impl Exchange for BybitExchange {
                             }
                         }
                         println!("🔄 Reconnecting Bybit WebSocket...");
+                        pacer.session_ended(connected_at).await;
                     }
-                    Err(_) => tokio::time::sleep(Duration::from_secs(5)).await,
+                    Err(_) => pacer.connect_failed().await,
                 }
             }
         });
@@ -541,37 +605,20 @@ impl Exchange for BybitExchange {
         if symbols.is_empty() {
             return Ok(false);
         }
-        // Bybit's spot ticker push carries `symbol` in `data`, so one
-        // connection subscribed to every `tickers.<symbol>` routes cleanly.
-        fn parse(value: &Value) -> Option<ParsedQuote> {
-            let data = value.get("data")?;
-            Some(ParsedQuote {
-                symbol: data.get("symbol")?.as_str()?.to_string(),
-                bid_price: data.get("bid1Price")?.as_str()?.parse().ok()?,
-                ask_price: data.get("ask1Price")?.as_str()?.parse().ok()?,
-                bid_size: data
-                    .get("bid1Size")
-                    .and_then(|v| v.as_str())
-                    .and_then(|s| s.parse().ok())
-                    .unwrap_or(Decimal::ONE),
-                ask_size: data
-                    .get("ask1Size")
-                    .and_then(|v| v.as_str())
-                    .and_then(|s| s.parse().ok())
-                    .unwrap_or(Decimal::ONE),
-            })
-        }
-        // Bybit caps the number of args per subscribe request, so chunk the
-        // topics across several subscribe messages on the one connection.
+        // Level-1 order book, not `tickers`: Bybit's *spot* ticker push carries
+        // last price and 24h stats but no bid/ask at all (`bid1Price` exists
+        // only on linear/inverse), so a ticker parser that requires them
+        // discards every frame and the venue silently runs on REST polling
+        // alone. `orderbook.1` pushes the best bid and ask with sizes on every
+        // change and names the pair in `data.s`.
+        //
+        // One topic per subscribe message: Bybit rejects a *whole* request if
+        // any one topic in it is invalid, so a single delisted pair in a
+        // 10-topic batch silently blanked the other nine (measured: 8 of 12
+        // batches rejected for a 120-pair universe).
         let subscribe: Vec<Value> = symbols
-            .chunks(10)
-            .map(|chunk| {
-                let args: Vec<Value> = chunk
-                    .iter()
-                    .map(|s| json!(format!("tickers.{s}")))
-                    .collect();
-                json!({"op": "subscribe", "args": args})
-            })
+            .iter()
+            .map(|s| json!({"op": "subscribe", "args": [format!("orderbook.1.{s}")]}))
             .collect();
         start_combined_json_quotes(
             "wss://stream.bybit.com/v5/public/spot".to_string(),
@@ -581,89 +628,24 @@ impl Exchange for BybitExchange {
                 interval: Duration::from_secs(20),
             },
             ExchangeType::Bybit,
-            parse,
+            parse_orderbook_l1,
             signal_sender,
         );
         Ok(true)
     }
 
+    /// Same stream as the batch form, for one symbol. This used to be its own
+    /// loop reading `tickers` - which on spot carries no bid/ask, so it never
+    /// produced a quote - and reconnecting with no backoff when a session
+    /// dropped. Delegating keeps both fixes in one place.
     async fn start_quote_websocket(
         &self,
         symbol: &str,
         signal_sender: broadcast::Sender<QuoteSignal>,
     ) -> ExchangeResult<()> {
-        let ws_url = "wss://stream.bybit.com/v5/public/spot";
-        let topic = format!("tickers.{}", symbol);
-        let symbol = symbol.to_string();
-
-        tokio::spawn(async move {
-            loop {
-                if signal_sender.receiver_count() == 0 {
-                    return;
-                }
-                match tokio_tungstenite::connect_async(ws_url).await {
-                    Ok((stream, _)) => {
-                        let (mut write, mut read) = stream.split();
-                        let payload = json!({"op":"subscribe","args":[topic]});
-                        if write
-                            .send(Message::Text(payload.to_string().into()))
-                            .await
-                            .is_err()
-                        {
-                            continue;
-                        }
-
-                        while let Some(message) = read.next().await {
-                            match message {
-                                Ok(Message::Text(text)) => {
-                                    if let Ok(json_msg) = serde_json::from_str::<Value>(&text) {
-                                        let Some(data) = json_msg.get("data") else {
-                                            continue;
-                                        };
-                                        let bid =
-                                            data["bid1Price"].as_str().and_then(|v| v.parse().ok());
-                                        let ask =
-                                            data["ask1Price"].as_str().and_then(|v| v.parse().ok());
-                                        let bid_size = data["bid1Size"]
-                                            .as_str()
-                                            .and_then(|v| v.parse().ok())
-                                            .unwrap_or(Decimal::ONE);
-                                        let ask_size = data["ask1Size"]
-                                            .as_str()
-                                            .and_then(|v| v.parse().ok())
-                                            .unwrap_or(Decimal::ONE);
-                                        if let (Some(bid_price), Some(ask_price)) = (bid, ask) {
-                                            // send returns Err only when there are no live receivers, i.e. the parent
-                                            // dropped quote_rx and this task should exit. Without the check every parent
-                                            // restart leaks the old socket until the FD table is exhausted.
-                                            if signal_sender
-                                                .send(QuoteSignal {
-                                                    symbol: symbol.clone(),
-                                                    bid_price,
-                                                    ask_price,
-                                                    bid_size,
-                                                    ask_size,
-                                                    timestamp: chrono::Utc::now(),
-                                                    exchange_type: ExchangeType::Bybit,
-                                                })
-                                                .is_err()
-                                            {
-                                                return;
-                                            }
-                                        }
-                                    }
-                                }
-                                Ok(Message::Close(_)) | Err(_) => break,
-                                _ => {}
-                            }
-                        }
-                    }
-                    Err(_) => tokio::time::sleep(tokio::time::Duration::from_secs(2)).await,
-                }
-            }
-        });
-
-        Ok(())
+        self.start_quote_websocket_batch(&[symbol.to_string()], signal_sender)
+            .await
+            .map(|_| ())
     }
 
     async fn stop_kline_websocket(&self, _bot_id: Uuid) -> ExchangeResult<()> {

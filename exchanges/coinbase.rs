@@ -424,24 +424,32 @@ impl Exchange for CoinbaseExchange {
 
         let response: Value = self.client.get(&url).send().await?.json().await?;
 
-        let klines = response
+        // Rows are `[time, low, high, open, close, volume]` as bare JSON
+        // *numbers*, newest first. They used to be parsed as strings with
+        // `unwrap()`, which panicked on the first row - Coinbase klines never
+        // worked, and a caller that touched them took the task down with it.
+        let rows = response
             .as_array()
-            .unwrap()
+            .ok_or_else(|| format!("Coinbase candles: unexpected response {response}"))?;
+        let read = |value: Option<&Value>| value.and_then(crate::exchanges::http_client::json_decimal);
+        let mut klines: Vec<Kline> = rows
             .iter()
             .take(limit.unwrap_or(500) as usize)
-            .map(|candle| {
-                let c = candle.as_array().unwrap();
-                Kline {
-                    open_time: c[0].as_i64().unwrap() * 1000,
-                    low: c[1].as_str().unwrap().parse().unwrap(),
-                    high: c[2].as_str().unwrap().parse().unwrap(),
-                    open: c[3].as_str().unwrap().parse().unwrap(),
-                    close: c[4].as_str().unwrap().parse().unwrap(),
-                    volume: c[5].as_str().unwrap().parse().unwrap(),
-                    close_time: (c[0].as_i64().unwrap() + granularity) * 1000,
-                }
+            .filter_map(|candle| {
+                let c = candle.as_array()?;
+                let open_time = c.first()?.as_i64()?;
+                Some(Kline {
+                    open_time: open_time * 1000,
+                    low: read(c.get(1))?,
+                    high: read(c.get(2))?,
+                    open: read(c.get(3))?,
+                    close: read(c.get(4))?,
+                    volume: read(c.get(5))?,
+                    close_time: (open_time + granularity) * 1000,
+                })
             })
             .collect();
+        klines.sort_by_key(|k| k.open_time);
 
         Ok(klines)
     }
@@ -464,12 +472,14 @@ impl Exchange for CoinbaseExchange {
         let timeframe = timeframe.to_string();
 
         tokio::spawn(async move {
+            let mut pacer = ReconnectPacer::new();
             loop {
                 if signal_sender.receiver_count() == 0 {
                     return;
                 }
                 match connect_with_retry(ws_url).await {
                     Ok((ws_stream, _)) => {
+                        let connected_at = tokio::time::Instant::now();
                         println!("Connected to Coinbase WebSocket");
                         let (mut write, mut read) = ws_stream.split();
 
@@ -487,6 +497,7 @@ impl Exchange for CoinbaseExchange {
                             .await
                         {
                             println!("Failed to subscribe: {}", e);
+                            pacer.session_ended(connected_at).await;
                             continue;
                         }
 
@@ -539,10 +550,11 @@ impl Exchange for CoinbaseExchange {
                         }
 
                         println!("🔄 Reconnecting Coinbase WebSocket...");
+                        pacer.session_ended(connected_at).await;
                     }
                     Err(e) => {
                         println!("Failed to connect to Coinbase WebSocket: {}", e);
-                        tokio::time::sleep(tokio::time::Duration::from_secs(5)).await;
+                        pacer.connect_failed().await;
                     }
                 }
             }
@@ -605,12 +617,14 @@ impl Exchange for CoinbaseExchange {
         let symbol = symbol.to_string();
 
         tokio::spawn(async move {
+            let mut pacer = ReconnectPacer::new();
             loop {
                 if signal_sender.receiver_count() == 0 {
                     return;
                 }
                 match connect_with_retry(ws_url).await {
                     Ok((ws_stream, _)) => {
+                        let connected_at = tokio::time::Instant::now();
                         let (mut write, mut read) = ws_stream.split();
 
                         let subscribe_msg = json!({
@@ -624,6 +638,7 @@ impl Exchange for CoinbaseExchange {
                             .await
                             .is_err()
                         {
+                            pacer.session_ended(connected_at).await;
                             continue;
                         }
 
@@ -668,8 +683,9 @@ impl Exchange for CoinbaseExchange {
                                 _ => {}
                             }
                         }
+                        pacer.session_ended(connected_at).await;
                     }
-                    Err(_) => tokio::time::sleep(tokio::time::Duration::from_secs(2)).await,
+                    Err(_) => pacer.connect_failed().await,
                 }
             }
         });

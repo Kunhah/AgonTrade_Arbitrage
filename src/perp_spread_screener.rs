@@ -159,7 +159,7 @@ pub struct PerpSpreadScreenerConfig {
 impl Default for PerpSpreadScreenerConfig {
     fn default() -> Self {
         Self {
-            enabled: true,
+            enabled: false,
             // Slower than the bot-side detector: this feeds a table a human
             // reads, and each cycle sweeps the whole universe.
             interval: Duration::from_secs(60),
@@ -285,6 +285,7 @@ impl PerpSpreadScreener {
             loop {
                 ticker.tick().await;
                 let snapshot = worker.run_cycle().await;
+                crate::telemetry::record_scanner_run("perp_spread");
                 if snapshot.status != "ok" {
                     warn!(status = %snapshot.status, "perp-spread screen completed with errors");
                 }

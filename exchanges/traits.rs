@@ -283,6 +283,30 @@ pub enum ExchangeType {
     KuCoin,
     CoinEx,
     CoinW,
+    /// Gate (gate.io) spot, API v4.
+    Gate,
+    /// Bitget spot, API v2.
+    Bitget,
+    /// HTX (formerly Huobi) spot.
+    HTX,
+    /// Bitfinex spot ("exchange" wallet). Lists USDT as `UST`.
+    Bitfinex,
+    /// Bitstamp spot, API v2.
+    Bitstamp,
+    /// Gemini spot. Limit orders only - Gemini has no market order type.
+    Gemini,
+    /// Crypto.com Exchange spot, API v1.
+    CryptoCom,
+    /// BingX spot.
+    BingX,
+    /// BitMart spot.
+    BitMart,
+    /// Poloniex spot, API v3.
+    Poloniex,
+    /// XT.com spot, API v4.
+    XT,
+    /// WhiteBIT spot, API v4.
+    WhiteBIT,
     PancakeSwap,
     SushiSwap,
     OnChain,

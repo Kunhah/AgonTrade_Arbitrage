@@ -7,11 +7,12 @@
 //! flagged instead of being presented as risk-free arbitrage.
 
 use std::collections::{HashMap, HashSet};
-use std::sync::Arc;
-use std::time::Duration;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use chrono::{DateTime, Utc};
 use futures_util::future::join_all;
+use once_cell::sync::Lazy;
 use reqwest::Client;
 use rust_decimal::Decimal;
 use rust_decimal::prelude::{FromPrimitive, ToPrimitive};
@@ -25,8 +26,18 @@ use tracing::{info, warn};
 use crate::exchanges::endpoints::resolve_base_url;
 use crate::exchanges::http_client::apply_egress_policy;
 use crate::exchanges::traits::ExchangeType;
+use crate::telemetry;
 
 const DEFAULT_CATALOG_URL: &str = "https://stablecoins.llama.fi/stablecoins?includePrices=true";
+
+static PUBLIC_JSON_CACHE: Lazy<Mutex<HashMap<String, CachedPublicJson>>> =
+    Lazy::new(|| Mutex::new(HashMap::new()));
+
+#[derive(Clone)]
+struct CachedPublicJson {
+    fetched_at: Instant,
+    value: Arc<Value>,
+}
 
 #[derive(Debug, Clone)]
 struct Config {
@@ -72,7 +83,7 @@ struct Config {
 impl Config {
     fn from_env() -> Self {
         Self {
-            enabled: bool_env("STABLECOIN_SCREENER_ENABLED", true),
+            enabled: bool_env("STABLECOIN_SCREENER_ENABLED", false),
             interval: Duration::from_secs(u64_env("STABLECOIN_SCREENER_INTERVAL_SECS", 60).max(10)),
             min_discount_bps: decimal_env("STABLECOIN_SCREENER_MIN_DISCOUNT_BPS", dec!(25)),
             min_top_notional_usd: decimal_env(
@@ -315,8 +326,15 @@ impl VolatileConfig {
             }
         };
         Self {
-            enabled: bool_env("VOLATILE_SCREENER_ENABLED", true),
-            interval: Duration::from_secs(u64_env("VOLATILE_SCREENER_INTERVAL_SECS", 30).max(10)),
+            enabled: bool_env("VOLATILE_SCREENER_ENABLED", false),
+            // This is a dashboard discovery scan, not an execution feed. Each
+            // cycle downloads full ticker universes from five exchanges, so a
+            // 30-second default can dominate the VPS transfer budget without
+            // improving order execution. Operators that need a faster manual
+            // refresh can still set the env var explicitly.
+            interval: Duration::from_secs(
+                u64_env("VOLATILE_SCREENER_INTERVAL_SECS", 300).clamp(30, 3_600),
+            ),
             min_net_edge_bps: decimal_env("VOLATILE_SCREENER_MIN_NET_EDGE_BPS", dec!(15)),
             max_gross_edge_bps: decimal_env("VOLATILE_SCREENER_MAX_GROSS_EDGE_BPS", dec!(500)),
             min_top_notional_usd: decimal_env("VOLATILE_SCREENER_MIN_TOP_NOTIONAL_USD", dec!(250)),
@@ -500,6 +518,7 @@ impl StablecoinScreener {
             loop {
                 ticker.tick().await;
                 let snapshot = worker.run_cycle().await;
+                telemetry::record_scanner_run("stablecoin");
                 if snapshot.status != "ok" {
                     warn!(status = %snapshot.status, "stablecoin screen completed with errors");
                 }
@@ -687,6 +706,7 @@ impl VolatileScreener {
             loop {
                 ticker.tick().await;
                 let snapshot = worker.run_cycle().await;
+                telemetry::record_scanner_run("volatile");
                 if snapshot.status != "ok" {
                     warn!(status = %snapshot.status, "volatile screen completed with errors");
                 }
@@ -847,8 +867,8 @@ async fn fetch_catalog(
     extras: &HashSet<String>,
     include_fiat_usd: bool,
 ) -> anyhow::Result<HashMap<String, StableAsset>> {
-    let response = client.get(url).send().await?.error_for_status()?;
-    let body: Value = response.json().await?;
+    let ttl = Duration::from_secs(u64_env("STABLECOIN_CATALOG_CACHE_SECS", 300).clamp(30, 3600));
+    let body = get_json_cached(client, url.to_string(), ttl).await?;
     let entries = body
         .get("peggedAssets")
         .and_then(Value::as_array)
@@ -987,6 +1007,55 @@ async fn get_json(client: &Client, url: String) -> anyhow::Result<Value> {
     }
 }
 
+async fn get_json_cached(
+    client: &Client,
+    url: String,
+    ttl: Duration,
+) -> anyhow::Result<Arc<Value>> {
+    if let Some(value) = PUBLIC_JSON_CACHE
+        .lock()
+        .expect("public JSON cache poisoned")
+        .get(&url)
+        .filter(|entry| entry.fetched_at.elapsed() < ttl)
+        .map(|entry| entry.value.clone())
+    {
+        telemetry::record_cache_hit();
+        return Ok(value);
+    }
+    telemetry::record_cache_miss();
+
+    let value = Arc::new(get_json(client, url.clone()).await?);
+    let mut cache = PUBLIC_JSON_CACHE
+        .lock()
+        .expect("public JSON cache poisoned");
+    cache.insert(
+        url,
+        CachedPublicJson {
+            fetched_at: Instant::now(),
+            value: Arc::clone(&value),
+        },
+    );
+    cache.retain(|_, entry| entry.fetched_at.elapsed() < Duration::from_secs(86_400));
+    Ok(value)
+}
+
+fn metadata_cache_ttl() -> Duration {
+    Duration::from_secs(u64_env("STABLECOIN_METADATA_CACHE_SECS", 21_600).clamp(300, 86_400))
+}
+
+/// Host portion of `url`, used as the per-venue telemetry key. These screeners
+/// address venues by base URL rather than by `ExchangeType`, so the host is the
+/// only label available at the point the bytes are actually counted.
+fn request_host(url: &str) -> String {
+    url.split("://")
+        .nth(1)
+        .unwrap_or(url)
+        .split('/')
+        .next()
+        .unwrap_or(url)
+        .to_string()
+}
+
 /// True when the request never got an answer: connect, DNS, TLS or timeout.
 fn is_transport_error(error: &anyhow::Error) -> bool {
     error
@@ -996,18 +1065,21 @@ fn is_transport_error(error: &anyhow::Error) -> bool {
 }
 
 async fn get_json_once(client: &Client, url: &str) -> anyhow::Result<Value> {
+    let venue = request_host(url);
+    telemetry::record_request(&venue);
     let response = client.get(url).send().await?;
     let status = response.status();
-    let body = response.text().await?;
+    let body = response.bytes().await?;
+    telemetry::record_bytes_in(&venue, body.len() as u64);
     anyhow::ensure!(
         status.is_success(),
         "{url} returned HTTP {status}: {}",
-        body.chars().take(240).collect::<String>()
+        String::from_utf8_lossy(&body[..body.len().min(240)])
     );
-    serde_json::from_str(&body).map_err(|error| {
+    serde_json::from_slice(&body).map_err(|error| {
         anyhow::anyhow!(
             "{url} returned invalid JSON ({error}): {}",
-            body.chars().take(240).collect::<String>()
+            String::from_utf8_lossy(&body[..body.len().min(240)])
         )
     })
 }
@@ -1368,7 +1440,11 @@ async fn fetch_okx_daily_bars(
 async fn fetch_binance(client: &Client, config: &Config) -> anyhow::Result<Vec<VenueQuote>> {
     let base = resolve_base_url(ExchangeType::BinanceSpot, "https://api.binance.com");
     let (info, tickers, volumes) = tokio::join!(
-        get_json(client, format!("{base}/api/v3/exchangeInfo")),
+        get_json_cached(
+            client,
+            format!("{base}/api/v3/exchangeInfo"),
+            metadata_cache_ttl()
+        ),
         get_json(client, format!("{base}/api/v3/ticker/bookTicker")),
         get_json(client, format!("{base}/api/v3/ticker/24hr")),
     );
@@ -1410,7 +1486,11 @@ async fn fetch_binance(client: &Client, config: &Config) -> anyhow::Result<Vec<V
 async fn fetch_mexc(client: &Client, config: &Config) -> anyhow::Result<Vec<VenueQuote>> {
     let base = resolve_base_url(ExchangeType::MEXC, "https://api.mexc.com");
     let (info, tickers, volumes) = tokio::join!(
-        get_json(client, format!("{base}/api/v3/exchangeInfo")),
+        get_json_cached(
+            client,
+            format!("{base}/api/v3/exchangeInfo"),
+            metadata_cache_ttl()
+        ),
         get_json(client, format!("{base}/api/v3/ticker/bookTicker")),
         get_json(client, format!("{base}/api/v3/ticker/24hr")),
     );
@@ -1540,9 +1620,10 @@ fn parse_quote_volume_map(value: &Value) -> HashMap<String, Decimal> {
 async fn fetch_bybit(client: &Client, config: &Config) -> anyhow::Result<Vec<VenueQuote>> {
     let base = resolve_base_url(ExchangeType::Bybit, "https://api.bybit.com");
     let (info, tickers) = tokio::try_join!(
-        get_json(
+        get_json_cached(
             client,
-            format!("{base}/v5/market/instruments-info?category=spot")
+            format!("{base}/v5/market/instruments-info?category=spot"),
+            metadata_cache_ttl(),
         ),
         get_json(client, format!("{base}/v5/market/tickers?category=spot")),
     )?;
@@ -1591,9 +1672,10 @@ async fn fetch_bybit(client: &Client, config: &Config) -> anyhow::Result<Vec<Ven
 async fn fetch_okx(client: &Client, config: &Config) -> anyhow::Result<Vec<VenueQuote>> {
     let base = resolve_base_url(ExchangeType::OKX, "https://www.okx.com");
     let (info, tickers) = tokio::try_join!(
-        get_json(
+        get_json_cached(
             client,
-            format!("{base}/api/v5/public/instruments?instType=SPOT")
+            format!("{base}/api/v5/public/instruments?instType=SPOT"),
+            metadata_cache_ttl(),
         ),
         get_json(
             client,
@@ -1646,7 +1728,11 @@ async fn fetch_gate(client: &Client, config: &Config) -> anyhow::Result<Vec<Venu
     let base = std::env::var("STABLECOIN_SCREENER_GATE_BASE_URL")
         .unwrap_or_else(|_| "https://api.gateio.ws/api/v4".to_string());
     let (info, tickers) = tokio::try_join!(
-        get_json(client, format!("{base}/spot/currency_pairs")),
+        get_json_cached(
+            client,
+            format!("{base}/spot/currency_pairs"),
+            metadata_cache_ttl()
+        ),
         get_json(client, format!("{base}/spot/tickers")),
     )?;
     let metadata = info
@@ -1748,7 +1834,11 @@ async fn fetch_kucoin(client: &Client, config: &Config) -> anyhow::Result<Vec<Ve
 async fn fetch_kraken(client: &Client, config: &Config) -> anyhow::Result<Vec<VenueQuote>> {
     let base = resolve_base_url(ExchangeType::Kraken, "https://api.kraken.com");
     let (info, tickers) = tokio::try_join!(
-        get_json(client, format!("{base}/0/public/AssetPairs")),
+        get_json_cached(
+            client,
+            format!("{base}/0/public/AssetPairs"),
+            metadata_cache_ttl()
+        ),
         get_json(client, format!("{base}/0/public/Ticker")),
     )?;
     let metadata = info["result"]
@@ -1808,7 +1898,11 @@ async fn fetch_kraken(client: &Client, config: &Config) -> anyhow::Result<Vec<Ve
 async fn fetch_coinex(client: &Client, config: &Config) -> anyhow::Result<Vec<VenueQuote>> {
     let base = resolve_base_url(ExchangeType::CoinEx, "https://api.coinex.com");
     let (info, tickers) = tokio::try_join!(
-        get_json(client, format!("{base}/v2/spot/market")),
+        get_json_cached(
+            client,
+            format!("{base}/v2/spot/market"),
+            metadata_cache_ttl()
+        ),
         get_json(client, format!("{base}/v1/market/ticker/all")),
     )?;
     let metadata = info["data"]

@@ -30,7 +30,7 @@ once_cell = "1.21"
 parking_lot = "0.12"
 rand = "0.8"
 redis = { version = "0.27", default-features = false, features = ["tokio-comp", "tokio-rustls-comp", "connection-manager", "aio", "script"] }
-reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls", "gzip", "brotli", "deflate", "zstd"] }
 rlp = "0.5"
 rust_decimal = { version = "1.39", features = ["serde-with-str"] }
 rust_decimal_macros = "1.39"
@@ -47,5 +47,32 @@ tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
 uuid = { version = "1", features = ["v4", "serde"] }
 
+# glibc's allocator does not give this workload's memory back. Measured on a
+# 16 GB host: 10.2 GB retained in the main heap plus ~12 GB across 213 per-thread
+# arenas, for a process whose live set is a few hundred MB - and capping arenas
+# via MALLOC_ARENA_MAX/GLIBC_TUNABLES did not hold (the cap works in a standalone
+# test but not in this process). jemalloc, with decay tuned to actually return
+# dirty pages, sidesteps the whole arena-retention problem.
+[target.'cfg(not(target_env = "msvc"))'.dependencies]
+tikv-jemallocator = "0.6"
+
+# The release profile the deployment actually runs under. Without this block
+# cargo's defaults apply: `lto = false` and `codegen-units = 16`, which stop the
+# optimizer at crate-object boundaries. That matters more here than it would in
+# most services, because the hot path is almost entirely small functions crossing
+# those boundaries — `rust_decimal` arithmetic, `serde_json` field access, and the
+# per-quote parsing each venue module does on every frame. Cross-crate inlining is
+# what collapses them.
+[profile.release]
+lto = "thin"
+codegen-units = 1
+opt-level = 3
+# Symbols are for a debugger we do not attach in production; stripping them keeps
+# the image and the resident mapping smaller.
+strip = "symbols"
+
 [dev-dependencies]
 rand = "0.8"
+# `test-util` gives the pacer tests a paused clock, so they assert the backoff
+# schedule without actually sleeping through a minute of it.
+tokio = { version = "1.47", features = ["macros", "rt-multi-thread", "test-util", "time"] }

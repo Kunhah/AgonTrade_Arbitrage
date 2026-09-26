@@ -7,15 +7,14 @@
 //! enough — we actively try to *reduce* it:
 //!
 //!   1. **Endpoint racing.** Every venue/chain carries several candidate
-//!      endpoints (regional mirrors, alternate RPC providers). We probe all of
-//!      them continuously and **auto-select the fastest healthy one** per venue,
-//!      with hysteresis so the choice doesn't flap between near-ties. Other code
+//!      endpoints (regional mirrors, alternate RPC providers). We race all of
+//!      them once, then periodically check the winner against one rotating
+//!      challenger and **auto-select the fastest healthy one** per venue, with
+//!      hysteresis so the choice doesn't flap between near-ties. Other code
 //!      consults [`LatencyMonitor::best_url`] to route through the winner.
-//!   2. **Connection keep-warm.** Probing reuses the shared low-latency client's
-//!      per-host pool, so the sweep keeps a hot TLS socket open to exactly the
-//!      hosts the trading path dials — the first real request after an idle gap
-//!      skips the TLS handshake (~1 RTT saved). The sweep cadence is held below
-//!      the pool's idle timeout so sockets never go cold.
+//!   2. **Efficient connection revalidation.** Probing reuses the shared
+//!      low-latency client's per-host pool, while the selected endpoint is kept
+//!      fresh without continuously generating traffic to every alternate.
 //!   3. **Low-latency transport.** The shared reqwest client ([`build_low_latency_client`])
 //!      is tuned for TCP_NODELAY, TCP keep-alive, and HTTP/2 keep-alive.
 //!
@@ -40,11 +39,13 @@ use crate::exchanges::http_client::build_low_latency_client;
 
 /// How many recent samples we keep per endpoint for the rolling stats.
 const MAX_SAMPLES: usize = 30;
-/// Default seconds between full sweeps of the catalog. Kept well under the
-/// shared client's 90s pool-idle timeout so probed sockets stay warm.
-const DEFAULT_INTERVAL_SECS: u64 = 20;
-/// Floor so a misconfigured env var can't hammer every venue.
-const MIN_INTERVAL_SECS: u64 = 5;
+/// Default seconds between background checks. A live market-data feed already
+/// keeps the selected venue warm; continuously re-probing every alternative is
+/// pure egress and can dwarf the traffic needed for trading itself.
+const DEFAULT_INTERVAL_SECS: u64 = 300;
+/// Floor so a misconfigured env var cannot turn the monitor into a request
+/// storm. Operators can still request a faster (but bounded) revalidation.
+const MIN_INTERVAL_SECS: u64 = 60;
 /// A challenger endpoint must be at least this much faster (p50 ratio) than the
 /// currently-selected one before we switch — prevents flapping between ties.
 const SWITCH_IMPROVEMENT: f64 = 0.85;
@@ -177,6 +178,10 @@ pub struct LatencyMonitor {
     store: Arc<RwLock<HashMap<String, VecDeque<Sample>>>>,
     /// venue id -> currently selected endpoint url.
     selected: Arc<RwLock<HashMap<String, String>>>,
+    /// venue id -> next alternate candidate to revalidate. Once a venue has a
+    /// winner, each background cycle probes only that winner plus one rotating
+    /// challenger instead of racing the entire endpoint catalog.
+    next_challenger: Arc<RwLock<HashMap<String, usize>>>,
     interval: Duration,
 }
 
@@ -185,7 +190,7 @@ impl LatencyMonitor {
     ///   * `ARB_LATENCY_RPCS` — replace the default RPC set, comma-separated
     ///     `Label|url1;url2;...` entries (multiple `;`-separated URLs race as
     ///     candidates for that chain; id + regions derived from label/host).
-    ///   * `ARB_LATENCY_INTERVAL_SECS` — sweep cadence (default 20, floor 5).
+    ///   * `ARB_LATENCY_INTERVAL_SECS` — sweep cadence (default 300, floor 60).
     pub fn from_env() -> Self {
         let mut venues = default_cex_venues();
         venues.extend(rpc_venues_from_env());
@@ -201,6 +206,7 @@ impl LatencyMonitor {
             client: build_low_latency_client(),
             store: Arc::new(RwLock::new(HashMap::new())),
             selected: Arc::new(RwLock::new(HashMap::new())),
+            next_challenger: Arc::new(RwLock::new(HashMap::new())),
             interval: Duration::from_secs(interval_secs),
         }
     }
@@ -212,13 +218,33 @@ impl LatencyMonitor {
             .unwrap_or(false)
     }
 
-    /// Probe every candidate endpoint once, concurrently, fold the results into
-    /// the rolling window, then recompute the per-venue selections.
+    /// Probe the endpoint set needed for a useful decision, fold the results
+    /// into the rolling window, then recompute selections. The first pass for a
+    /// venue races all candidates; later passes sample the incumbent and only
+    /// one rotating challenger, which bounds background traffic to two probes
+    /// per venue per interval.
     pub async fn measure_once(&self) {
         let mut set: JoinSet<(String, Sample)> = JoinSet::new();
         let mut rpc_urls: std::collections::HashSet<String> = std::collections::HashSet::new();
-        for venue in self.venues.iter() {
-            for endpoint in &venue.endpoints {
+        let scheduled = {
+            let selected = self.selected.read().await.clone();
+            let mut next_challenger = self.next_challenger.write().await;
+            self.venues
+                .iter()
+                .map(|venue| {
+                    (
+                        venue,
+                        scheduled_endpoints(
+                            venue,
+                            selected.get(&venue.id).map(String::as_str),
+                            next_challenger.entry(venue.id.clone()).or_insert(0),
+                        ),
+                    )
+                })
+                .collect::<Vec<_>>()
+        };
+        for (venue, endpoints) in scheduled {
+            for endpoint in endpoints {
                 if venue.kind == ProbeKind::Rpc {
                     rpc_urls.insert(endpoint.url.clone());
                 }
@@ -373,6 +399,44 @@ impl LatencyMonitor {
             }
         });
     }
+}
+
+/// Build the bounded background probe plan for one logical venue. Before an
+/// endpoint has won we need one full race to make an informed choice. Once it
+/// has, keep validating that endpoint and rotate through exactly one alternate
+/// per pass so a large fallback pool cannot multiply background traffic.
+fn scheduled_endpoints<'a>(
+    venue: &'a Venue,
+    selected_url: Option<&str>,
+    next_challenger: &mut usize,
+) -> Vec<&'a Endpoint> {
+    let Some(selected_url) = selected_url else {
+        return venue.endpoints.iter().collect();
+    };
+    let Some(selected_index) = venue
+        .endpoints
+        .iter()
+        .position(|endpoint| endpoint.url == selected_url)
+    else {
+        // Configuration changed since the last pass; take one full race and
+        // let selection self-heal instead of silently measuring nothing.
+        return venue.endpoints.iter().collect();
+    };
+
+    let mut plan = vec![&venue.endpoints[selected_index]];
+    if venue.endpoints.len() < 2 {
+        return plan;
+    }
+
+    for _ in 0..venue.endpoints.len() {
+        let candidate_index = *next_challenger % venue.endpoints.len();
+        *next_challenger = (candidate_index + 1) % venue.endpoints.len();
+        if candidate_index != selected_index {
+            plan.push(&venue.endpoints[candidate_index]);
+            break;
+        }
+    }
+    plan
 }
 
 /// Probe one endpoint and time the round trip to the first response.
@@ -708,6 +772,18 @@ fn exchange_type_for_venue(venue_id: &str) -> Option<crate::exchanges::traits::E
         "kucoin" => ExchangeType::KuCoin,
         "coinex" => ExchangeType::CoinEx,
         "coinw" => ExchangeType::CoinW,
+        "gate" => ExchangeType::Gate,
+        "bitget" => ExchangeType::Bitget,
+        "htx" => ExchangeType::HTX,
+        "bitfinex" => ExchangeType::Bitfinex,
+        "bitstamp" => ExchangeType::Bitstamp,
+        "gemini" => ExchangeType::Gemini,
+        "cryptocom" => ExchangeType::CryptoCom,
+        "bingx" => ExchangeType::BingX,
+        "bitmart" => ExchangeType::BitMart,
+        "poloniex" => ExchangeType::Poloniex,
+        "xt" => ExchangeType::XT,
+        "whitebit" => ExchangeType::WhiteBIT,
         _ => return None,
     })
 }
@@ -909,6 +985,94 @@ fn default_cex_venues() -> Vec<Venue> {
             vec![ep_cex(
                 "https://api.coinw.com",
                 "/api/v1/public?command=returnTicker",
+                "global",
+            )],
+        ),
+        cex(
+            "gate",
+            "Gate",
+            vec![ep_cex("https://api.gateio.ws", "/api/v4/spot/time", "global")],
+        ),
+        cex(
+            "bitget",
+            "Bitget",
+            vec![ep_cex("https://api.bitget.com", "/api/v2/public/time", "global")],
+        ),
+        cex(
+            "htx",
+            "HTX",
+            vec![
+                ep_cex("https://api.huobi.pro", "/v1/common/timestamp", "global"),
+                ep_cex("https://api-aws.huobi.pro", "/v1/common/timestamp", "aws"),
+            ],
+        ),
+        cex(
+            "bitfinex",
+            "Bitfinex",
+            vec![ep_cex(
+                "https://api-pub.bitfinex.com",
+                "/v2/platform/status",
+                "global",
+            )],
+        ),
+        cex(
+            "bitstamp",
+            "Bitstamp",
+            vec![ep_cex(
+                "https://www.bitstamp.net",
+                "/api/v2/ticker/btcusd/",
+                "global",
+            )],
+        ),
+        cex(
+            "gemini",
+            "Gemini",
+            vec![ep_cex("https://api.gemini.com", "/v1/pubticker/btcusd", "global")],
+        ),
+        cex(
+            "cryptocom",
+            "Crypto.com",
+            vec![ep_cex(
+                "https://api.crypto.com/exchange/v1",
+                "/public/get-tickers?instrument_name=BTC_USDT",
+                "global",
+            )],
+        ),
+        cex(
+            "bingx",
+            "BingX",
+            vec![ep_cex(
+                "https://open-api.bingx.com",
+                "/openApi/spot/v1/server/time",
+                "global",
+            )],
+        ),
+        cex(
+            "bitmart",
+            "BitMart",
+            vec![ep_cex("https://api-cloud.bitmart.com", "/system/time", "global")],
+        ),
+        cex(
+            "poloniex",
+            "Poloniex",
+            vec![ep_cex("https://api.poloniex.com", "/timestamp", "global")],
+        ),
+        cex(
+            "xt",
+            "XT",
+            vec![ep_cex("https://sapi.xt.com", "/v4/public/time", "global")],
+        ),
+        cex(
+            "whitebit",
+            "WhiteBIT",
+            vec![ep_cex("https://whitebit.com", "/api/v4/public/time", "global")],
+        ),
+        cex(
+            "blofin",
+            "BloFin",
+            vec![ep_cex(
+                "https://openapi.blofin.com",
+                "/api/v1/market/tickers?instId=BTC-USDT",
                 "global",
             )],
         ),
@@ -1137,6 +1301,49 @@ mod tests {
         let store = HashMap::new();
         let pick = select_endpoint(&endpoints, &store, None);
         assert_eq!(pick.as_deref(), Some("a"));
+    }
+
+    #[test]
+    fn background_probe_plan_keeps_incumbent_and_rotates_one_challenger() {
+        let venue = Venue {
+            id: "test".to_string(),
+            label: "Test".to_string(),
+            category: "exchange",
+            kind: ProbeKind::Cex,
+            chain_id: None,
+            endpoints: vec![ep("a", "a"), ep("b", "b"), ep("c", "c")],
+        };
+        let mut next = 0;
+
+        let first: Vec<_> = scheduled_endpoints(&venue, Some("a"), &mut next)
+            .into_iter()
+            .map(|endpoint| endpoint.url.as_str())
+            .collect();
+        let second: Vec<_> = scheduled_endpoints(&venue, Some("a"), &mut next)
+            .into_iter()
+            .map(|endpoint| endpoint.url.as_str())
+            .collect();
+
+        assert_eq!(first, ["a", "b"]);
+        assert_eq!(second, ["a", "c"]);
+    }
+
+    #[test]
+    fn first_probe_plan_races_all_candidates() {
+        let venue = Venue {
+            id: "test".to_string(),
+            label: "Test".to_string(),
+            category: "exchange",
+            kind: ProbeKind::Cex,
+            chain_id: None,
+            endpoints: vec![ep("a", "a"), ep("b", "b"), ep("c", "c")],
+        };
+        let mut next = 0;
+        let plan: Vec<_> = scheduled_endpoints(&venue, None, &mut next)
+            .into_iter()
+            .map(|endpoint| endpoint.url.as_str())
+            .collect();
+        assert_eq!(plan, ["a", "b", "c"]);
     }
 
     #[test]

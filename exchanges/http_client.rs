@@ -123,6 +123,68 @@ pub fn fmt_decimal_wire(value: Decimal) -> String {
     value.normalize().to_string()
 }
 
+/// Turn a response into JSON, or into an error that says what actually came
+/// back.
+///
+/// `response.json()` never looks at the status line, so an HTTP error *page* -
+/// a WAF block, a rate-limit notice, a maintenance splash - fails as
+/// "error decoding response body", which is indistinguishable from a schema
+/// change or a truncated read. The status code and the first line of the body
+/// name the real cause immediately.
+pub async fn json_or_status(response: reqwest::Response) -> ExchangeResult<Value> {
+    let status = response.status();
+    let host = response.url().host_str().unwrap_or("venue").to_string();
+    let body = response.text().await?;
+    match serde_json::from_str::<Value>(&body) {
+        Ok(value) if status.is_success() => Ok(value),
+        // Valid JSON, but the venue is telling us no - pass its own words on.
+        Ok(value) => Err(format!("{host} returned HTTP {}: {value}", status.as_u16()).into()),
+        Err(_) => {
+            let snippet: String = body
+                .chars()
+                .map(|c| if c.is_control() { ' ' } else { c })
+                .collect::<String>()
+                .split_whitespace()
+                .collect::<Vec<_>>()
+                .join(" ")
+                .chars()
+                .take(160)
+                .collect();
+            Err(format!(
+                "{host} returned HTTP {} with a non-JSON body (an error page, not data): {snippet}",
+                status.as_u16()
+            )
+            .into())
+        }
+    }
+}
+
+/// Read a decimal that a venue may send either as a JSON string (`"77015.64"`)
+/// or a bare number (`77015.64`, `6.5E-5` - HTX and BingX do both, sometimes in
+/// one payload). Numbers go through their textual form, so a price printed as
+/// `0.1` stays exactly `0.1` instead of the nearest binary float. `None` for
+/// anything else, including an unparseable string.
+pub fn json_decimal(value: &Value) -> Option<Decimal> {
+    let text = match value {
+        Value::String(raw) => raw.trim().to_string(),
+        Value::Number(number) => number.to_string(),
+        _ => return None,
+    };
+    text.parse::<Decimal>()
+        .or_else(|_| Decimal::from_scientific(&text))
+        .ok()
+}
+
+/// [`json_decimal`] of `value[key]`, or zero when absent/unparseable. For
+/// fields where "missing" and "zero" mean the same thing (balances, fills);
+/// use `json_decimal` directly where the distinction matters.
+pub fn decimal_field(value: &Value, key: &str) -> Decimal {
+    value
+        .get(key)
+        .and_then(json_decimal)
+        .unwrap_or(Decimal::ZERO)
+}
+
 /// Parse a JSON array of order-book levels shaped like
 /// `[["price","qty", ...], ...]` into `(price, qty)` decimal pairs. This is
 /// the common wire shape across Binance (`depth`), Bybit (`orderbook`),

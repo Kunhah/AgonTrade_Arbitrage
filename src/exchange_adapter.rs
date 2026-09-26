@@ -8,6 +8,7 @@ use crate::exchanges::traits::{
     AccountBalance, Exchange, MarketData, OrderRequest as ExchangeOrderRequest, OrderSide,
     OrderStatus, OrderType, QuoteSignal, TimeInForce,
 };
+use crate::quote_feed;
 use crate::venue::Venue;
 use crate::venue_filters::SymbolFilters;
 use anyhow::{Result, anyhow};
@@ -39,6 +40,21 @@ const WS_STALE_QUOTE_TIMEOUT: Duration = Duration::from_secs(30);
 /// within this window; the coarser `WS_STALE_QUOTE_TIMEOUT` watchdog remains
 /// the backstop for a whole-stream stall.
 const WS_QUOTE_FRESH: Duration = Duration::from_secs(10);
+
+/// Aborts its tasks when dropped.
+///
+/// Tokio detaches a task whose `JoinHandle` is dropped, so plain handles would
+/// leave the fan-in tasks - and with them this adapter's claim on the shared
+/// feeds - running after the websocket path returns.
+struct AbortOnDrop(Vec<tokio::task::JoinHandle<()>>);
+
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        for task in &self.0 {
+            task.abort();
+        }
+    }
+}
 
 pub struct ExchangeVenueAdapter {
     id: ExchangeId,
@@ -158,36 +174,40 @@ impl ExchangeVenueAdapter {
             .map(|symbol| self.exchange_symbol(symbol).map(str::to_string))
             .collect::<Result<_>>()?;
 
-        // Prefer one combined stream for the whole universe where the venue
-        // supports it (Binance); fall back to one socket per symbol.
-        let mut started = 0usize;
-        match self
-            .exchange
-            .start_quote_websocket_batch(&exchange_symbols, quote_tx.clone())
+        // Go through the shared registry rather than opening sockets directly.
+        // Connection choice (one combined stream where the venue supports it,
+        // otherwise one per symbol) now lives there, so a second profile on the
+        // same venue/symbol attaches to the running stream instead of opening a
+        // duplicate. Still all-or-nothing: a partially covered universe returns
+        // Err and REST polling carries the venue, exactly as before.
+        let subscriptions = quote_feed::subscribe_top_of_book(&self.exchange, &exchange_symbols)
             .await
-        {
-            Ok(true) => {
-                started = self.symbols.len();
-            }
-            _ => {
-                for exchange_symbol in &exchange_symbols {
-                    if self
-                        .exchange
-                        .start_quote_websocket(exchange_symbol, quote_tx.clone())
-                        .await
-                        .is_ok()
-                    {
-                        started += 1;
-                    }
-                }
-            }
-        }
+            .map_err(|error| anyhow!("quote websocket unavailable: {error}"))?;
 
-        if started != self.symbols.len() {
-            return Err(anyhow!(
-                "quote websocket unavailable for one or more symbols"
-            ));
-        }
+        // Fan the shared per-symbol feeds into this adapter's single channel.
+        // The tasks own the subscriptions, so aborting them on the way out is
+        // what releases this adapter's claim on the shared streams.
+        let _fan_in = AbortOnDrop(
+            subscriptions
+                .into_iter()
+                .map(|mut subscription| {
+                    let quote_tx = quote_tx.clone();
+                    tokio::spawn(async move {
+                        loop {
+                            match subscription.recv().await {
+                                Ok(signal) => {
+                                    if quote_tx.send(signal).is_err() {
+                                        return;
+                                    }
+                                }
+                                Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                                Err(broadcast::error::RecvError::Closed) => return,
+                            }
+                        }
+                    })
+                })
+                .collect(),
+        );
 
         // A successful spawn doesn't mean the inner task connected. Bail out on
         // prolonged silence so the caller can fall back to REST polling.
@@ -250,10 +270,6 @@ impl ExchangeVenueAdapter {
         let mut ticker = interval(self.poll_every);
         ticker.set_missed_tick_behavior(MissedTickBehavior::Skip);
 
-        // Binance can fetch the whole universe in one array-form bookTicker;
-        // everyone else needs a call per symbol. Static per venue, so decide once.
-        let use_batch = self.exchange.supports_batch_quotes();
-
         // Back off when every symbol fails for many consecutive ticks (exchange
         // down, network partition) instead of burning the pool. Reset on success.
         let mut consecutive_failed_ticks: u32 = 0;
@@ -277,79 +293,33 @@ impl ExchangeVenueAdapter {
             ticker.tick().await;
 
             // Gather this tick's per-symbol outcome, skipping retired symbols.
-            // Batch venues issue one request; the rest issue one per symbol.
+            // Always use the symbol-scoped REST endpoint here. Binance's batch
+            // endpoint returns every listed market (~424 KB at the time this was
+            // fixed), even when only one configured symbol lost WS coverage. A
+            // stale or unlisted symbol therefore caused that full payload to be
+            // downloaded every 200-300 ms, indefinitely. Batch endpoints remain
+            // available to low-frequency universe screeners; a quote fallback is
+            // narrow by definition and must stay narrow on the wire.
             let mut outcomes: Vec<(Symbol, std::result::Result<MarketData, String>)> = Vec::new();
 
-            if use_batch {
-                // Skip the REST batch entirely when every symbol already has a fresh WS
-                // quote. Keeps Binance request weight near zero on the healthy path.
-                let need_rest = self
-                    .symbols
-                    .iter()
-                    .any(|symbol| !is_retired(&health, symbol) && !self.ws_quote_is_fresh(symbol));
-                if !need_rest {
+            for symbol in &self.symbols {
+                if is_retired(&health, symbol) {
                     continue;
                 }
-                match self.exchange.get_market_data_batch(&[]).await {
-                    Ok(map) => {
-                        for symbol in &self.symbols {
-                            if is_retired(&health, symbol) {
-                                continue;
-                            }
-                            // WS already covers this one; don't republish from REST.
-                            if self.ws_quote_is_fresh(symbol) {
-                                continue;
-                            }
-                            let outcome = match self.exchange_symbol(symbol) {
-                                Ok(ex) => match map.get(ex) {
-                                    Some(market) => Ok(market.clone()),
-                                    None => Err(format!(
-                                        "symbol {ex} absent from batch bookTicker (not listed?)"
-                                    )),
-                                },
-                                Err(error) => Err(error.to_string()),
-                            };
-                            outcomes.push((symbol.clone(), outcome));
-                        }
-                    }
-                    Err(error) => {
-                        // Whole batch failed - mark every non-retired symbol as
-                        // failed so the outage path below handles it uniformly.
-                        let error = error.to_string();
-                        for symbol in &self.symbols {
-                            if is_retired(&health, symbol) {
-                                continue;
-                            }
-                            // A symbol the WS is still covering isn't failing
-                            // just because the REST batch did - don't fold it
-                            // into the outage/backoff bookkeeping.
-                            if self.ws_quote_is_fresh(symbol) {
-                                continue;
-                            }
-                            outcomes.push((symbol.clone(), Err(error.clone())));
-                        }
-                    }
+                // WS overlay is actively covering this symbol - skip the
+                // per-symbol REST call and let the stream carry it.
+                if self.ws_quote_is_fresh(symbol) {
+                    continue;
                 }
-            } else {
-                for symbol in &self.symbols {
-                    if is_retired(&health, symbol) {
-                        continue;
-                    }
-                    // WS overlay is actively covering this symbol - skip the
-                    // per-symbol REST call and let the stream carry it.
-                    if self.ws_quote_is_fresh(symbol) {
-                        continue;
-                    }
-                    let outcome = match self.exchange_symbol(symbol) {
-                        Ok(ex) => self
-                            .exchange
-                            .get_market_data(ex)
-                            .await
-                            .map_err(|error| error.to_string()),
-                        Err(error) => Err(error.to_string()),
-                    };
-                    outcomes.push((symbol.clone(), outcome));
-                }
+                let outcome = match self.exchange_symbol(symbol) {
+                    Ok(ex) => self
+                        .exchange
+                        .get_market_data(ex)
+                        .await
+                        .map_err(|error| error.to_string()),
+                    Err(error) => Err(error.to_string()),
+                };
+                outcomes.push((symbol.clone(), outcome));
             }
 
             // Nothing left to poll (every symbol retired). Idle on the tick.

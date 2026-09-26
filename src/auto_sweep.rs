@@ -406,6 +406,17 @@ pub fn default_taker_fee_bps(exchange_type: &ExchangeType) -> Decimal {
         ExchangeType::MEXC => Decimal::new(5, 0),
         ExchangeType::CoinEx | ExchangeType::CoinW => Decimal::new(20, 0),
         ExchangeType::Kraken | ExchangeType::KrakenFutures => Decimal::new(26, 0),
+        // Tier-0 retail spot takers without token discounts. Gate's pair
+        // metadata publishes 0.2%; WhiteBIT's publishes 0.1%.
+        ExchangeType::Gate
+        | ExchangeType::HTX
+        | ExchangeType::Bitfinex
+        | ExchangeType::Poloniex
+        | ExchangeType::XT => Decimal::new(20, 0),
+        ExchangeType::Bitget | ExchangeType::BingX | ExchangeType::WhiteBIT => Decimal::new(10, 0),
+        ExchangeType::CryptoCom | ExchangeType::BitMart => Decimal::new(25, 0),
+        // Bitstamp and Gemini ActiveTrader charge 40 bps taker at the base tier.
+        ExchangeType::Bitstamp | ExchangeType::Gemini => Decimal::new(40, 0),
         _ => Decimal::new(10, 0),
     };
     bps
@@ -677,6 +688,18 @@ fn exchange_type_label(exchange_type: &ExchangeType) -> &'static str {
         ExchangeType::KuCoin => "kucoin",
         ExchangeType::CoinEx => "coinex",
         ExchangeType::CoinW => "coinw",
+        ExchangeType::Gate => "gate",
+        ExchangeType::Bitget => "bitget",
+        ExchangeType::HTX => "htx",
+        ExchangeType::Bitfinex => "bitfinex",
+        ExchangeType::Bitstamp => "bitstamp",
+        ExchangeType::Gemini => "gemini",
+        ExchangeType::CryptoCom => "cryptocom",
+        ExchangeType::BingX => "bingx",
+        ExchangeType::BitMart => "bitmart",
+        ExchangeType::Poloniex => "poloniex",
+        ExchangeType::XT => "xt",
+        ExchangeType::WhiteBIT => "whitebit",
         ExchangeType::PancakeSwap => "pancakeswap",
         ExchangeType::SushiSwap => "sushiswap",
         ExchangeType::OnChain => "onchain",

@@ -21,6 +21,7 @@
 
 use crate::exchanges::http_client::build_low_latency_client;
 use crate::exchanges::traits::*;
+use crate::exchanges::websocket_manager::{ReconnectPacer, connect_with_retry};
 use async_trait::async_trait;
 use futures_util::{SinkExt, StreamExt};
 use reqwest::Client;
@@ -177,8 +178,16 @@ impl BloFinExchange {
             return Ok(cached);
         }
 
+        // ~510 instruments in one response; cached for an hour, so a patient
+        // client costs nothing on the hot path but stops a slow first fetch
+        // from failing the 2 s low-latency deadline.
         let url = format!("{}/api/v1/market/instruments", self.base_url);
-        let response: Value = self.client.get(url).send().await?.json().await?;
+        let response: Value = crate::exchanges::http_client::build_patient_client()
+            .get(url)
+            .send()
+            .await?
+            .json()
+            .await?;
         blofin_check_code(&response)?;
         let rows = response["data"]
             .as_array()
@@ -420,7 +429,12 @@ impl Exchange for BloFinExchange {
 
     async fn get_symbols(&self) -> ExchangeResult<Vec<String>> {
         let url = format!("{}/api/v1/market/instruments", self.base_url);
-        let response: Value = self.client.get(url).send().await?.json().await?;
+        let response: Value = crate::exchanges::http_client::build_patient_client()
+            .get(url)
+            .send()
+            .await?
+            .json()
+            .await?;
         blofin_check_code(&response)?;
         Ok(response["data"]
             .as_array()
@@ -787,9 +801,16 @@ impl Exchange for BloFinExchange {
         let interval_ms = Self::interval_millis(&timeframe);
 
         tokio::spawn(async move {
+            // Paced on dropped sessions, not only failed connects: a socket the
+            // venue accepts and then closes would otherwise respin instantly.
+            let mut pacer = ReconnectPacer::new();
             loop {
-                match tokio_tungstenite::connect_async(&ws_url).await {
+                if signal_sender.receiver_count() == 0 {
+                    return;
+                }
+                match connect_with_retry(&ws_url).await {
                     Ok((stream, _)) => {
+                        let connected_at = tokio::time::Instant::now();
                         let (mut write, mut read) = stream.split();
                         let payload = json!({
                             "op": "subscribe",
@@ -800,6 +821,7 @@ impl Exchange for BloFinExchange {
                             .await
                             .is_err()
                         {
+                            pacer.session_ended(connected_at).await;
                             continue;
                         }
 
@@ -848,8 +870,9 @@ impl Exchange for BloFinExchange {
                                 }
                             }
                         }
+                        pacer.session_ended(connected_at).await;
                     }
-                    Err(_) => tokio::time::sleep(Duration::from_secs(5)).await,
+                    Err(_) => pacer.connect_failed().await,
                 }
             }
         });
@@ -869,9 +892,14 @@ impl Exchange for BloFinExchange {
         let symbol = symbol.to_string();
 
         tokio::spawn(async move {
+            let mut pacer = ReconnectPacer::new();
             loop {
-                match tokio_tungstenite::connect_async(&ws_url).await {
+                if signal_sender.receiver_count() == 0 {
+                    return;
+                }
+                match connect_with_retry(&ws_url).await {
                     Ok((stream, _)) => {
+                        let connected_at = tokio::time::Instant::now();
                         let (mut write, mut read) = stream.split();
                         let payload = json!({
                             "op": "subscribe",
@@ -882,6 +910,7 @@ impl Exchange for BloFinExchange {
                             .await
                             .is_err()
                         {
+                            pacer.session_ended(connected_at).await;
                             continue;
                         }
 
@@ -912,7 +941,7 @@ impl Exchange for BloFinExchange {
                                             if bid_price <= Decimal::ZERO || ask_price <= Decimal::ZERO {
                                                 continue;
                                             }
-                                            let _ = signal_sender.send(QuoteSignal {
+                                            if signal_sender.send(QuoteSignal {
                                                 symbol: symbol.clone(),
                                                 bid_price,
                                                 ask_price,
@@ -929,7 +958,11 @@ impl Exchange for BloFinExchange {
                                                 ),
                                                 timestamp: chrono::Utc::now(),
                                                 exchange_type: ExchangeType::BloFin,
-                                            });
+                                            }).is_err() {
+                                                // No receivers left: stop rather
+                                                // than stream into the void forever.
+                                                return;
+                                            }
                                         }
                                         Some(Ok(Message::Ping(payload))) => {
                                             if write.send(Message::Pong(payload)).await.is_err() {
@@ -942,8 +975,9 @@ impl Exchange for BloFinExchange {
                                 }
                             }
                         }
+                        pacer.session_ended(connected_at).await;
                     }
-                    Err(_) => tokio::time::sleep(Duration::from_secs(2)).await,
+                    Err(_) => pacer.connect_failed().await,
                 }
             }
         });

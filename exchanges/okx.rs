@@ -719,12 +719,14 @@ impl Exchange for OkxExchange {
         let interval_ms = Self::interval_millis(&timeframe);
 
         tokio::spawn(async move {
+            let mut pacer = ReconnectPacer::new();
             loop {
                 if signal_sender.receiver_count() == 0 {
                     return;
                 }
                 match connect_with_retry(ws_url).await {
                     Ok((stream, _)) => {
+                        let connected_at = tokio::time::Instant::now();
                         println!("Connected to OKX kline WebSocket: {}", channel);
                         let (mut write, mut read) = stream.split();
                         let payload = json!({
@@ -736,6 +738,7 @@ impl Exchange for OkxExchange {
                             .await
                             .is_err()
                         {
+                            pacer.session_ended(connected_at).await;
                             continue;
                         }
 
@@ -802,8 +805,9 @@ impl Exchange for OkxExchange {
                             }
                         }
                         println!("🔄 Reconnecting OKX kline WebSocket...");
+                        pacer.session_ended(connected_at).await;
                     }
-                    Err(_) => tokio::time::sleep(Duration::from_secs(5)).await,
+                    Err(_) => pacer.connect_failed().await,
                 }
             }
         });

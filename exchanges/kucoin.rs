@@ -477,12 +477,14 @@ impl Exchange for KuCoinExchange {
         let timeframe = timeframe.to_string();
 
         tokio::spawn(async move {
+            let mut pacer = ReconnectPacer::new();
             loop {
                 if signal_sender.receiver_count() == 0 {
                     return;
                 }
                 match connect_with_retry(&ws_url).await {
                     Ok((ws_stream, _)) => {
+                        let connected_at = tokio::time::Instant::now();
                         println!("Connected to KuCoin WebSocket: {}", topic);
                         let (mut write, mut read) = ws_stream.split();
 
@@ -497,6 +499,7 @@ impl Exchange for KuCoinExchange {
                         if let Err(e) = write.send(Message::Text(sub_msg.to_string().into())).await
                         {
                             println!("KuCoin subscribe failed: {}", e);
+                            pacer.session_ended(connected_at).await;
                             continue;
                         }
 
@@ -585,10 +588,11 @@ impl Exchange for KuCoinExchange {
                             }
                         }
                         println!("🔄 Reconnecting KuCoin WebSocket...");
+                        pacer.session_ended(connected_at).await;
                     }
                     Err(e) => {
                         println!("KuCoin WebSocket connection failed: {}", e);
-                        tokio::time::sleep(Duration::from_secs(5)).await;
+                        pacer.connect_failed().await;
                     }
                 }
             }
@@ -678,12 +682,14 @@ impl Exchange for KuCoinExchange {
         let symbol = symbol.to_string();
 
         tokio::spawn(async move {
+            let mut pacer = ReconnectPacer::new();
             loop {
                 if signal_sender.receiver_count() == 0 {
                     return;
                 }
                 match connect_with_retry(&ws_url).await {
                     Ok((ws_stream, _)) => {
+                        let connected_at = tokio::time::Instant::now();
                         let (mut write, mut read) = ws_stream.split();
                         let sub_msg = json!({
                             "id": connect_id,
@@ -698,6 +704,7 @@ impl Exchange for KuCoinExchange {
                             .await
                             .is_err()
                         {
+                            pacer.session_ended(connected_at).await;
                             continue;
                         }
 
@@ -760,8 +767,9 @@ impl Exchange for KuCoinExchange {
                                 }
                             }
                         }
+                        pacer.session_ended(connected_at).await;
                     }
-                    Err(_) => tokio::time::sleep(Duration::from_secs(2)).await,
+                    Err(_) => pacer.connect_failed().await,
                 }
             }
         });

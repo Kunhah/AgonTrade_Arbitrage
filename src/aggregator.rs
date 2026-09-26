@@ -315,6 +315,31 @@ fn same_book_requote(
 /// outlier against). Tune if real venues legitimately diverge more.
 const MAX_VENUE_DEVIATION_BPS: Decimal = dec!(30);
 
+/// How stale a venue's mid may be and still count toward the *fallback*
+/// consensus, and how far a venue may sit from that looser consensus before its
+/// leg is excluded.
+///
+/// [`MAX_VENUE_DEVIATION_BPS`] is judged against venues quoting inside the
+/// profile's trade-freshness window, which on a 120-pair alt run is 500 ms. A
+/// thin alt rarely has three venues tick inside any 500 ms, so on exactly the
+/// pairs where bad data is most likely the gate computes no consensus and
+/// disables itself - and the next gate up is [`MAX_PAIR_PRICE_RATIO`] at 50%,
+/// which is a ticker-collision test, not a feed test. Everything between 0.3%
+/// and 50% went unjudged, which is where the expensive mistakes live: MEXC
+/// quoted EGLD/USDT ~313 bps under eight other venues for minutes (the
+/// signature of suspended withdrawals, not edge) and HTX quoted the same pair
+/// 1,935 bps *over* the pack from a market nobody trades. A 15-minute paper run
+/// booked eight "profitable" trades on the pair, every one of them fiction.
+///
+/// So when the tight consensus is unavailable, fall back to one built from mids
+/// up to [`CONSENSUS_FALLBACK_WINDOW`] old - plenty fresh to answer "is this
+/// venue even quoting the same asset" - and judge against a threshold far
+/// looser than the tight gate's, so a genuine fast-move dislocation still
+/// trades. Venues that honestly disagree cluster inside a few tens of bps even
+/// through a shock; nothing legitimate sits 3% off the pack for minutes.
+const CONSENSUS_FALLBACK_WINDOW: Duration = Duration::from_secs(10);
+const MAX_VENUE_DEVIATION_FALLBACK_BPS: Decimal = dec!(150);
+
 /// Median of a slice of decimals (upper-middle for even counts). Caller ensures
 /// non-empty. Sorts a local copy - fine for the handful of venues per symbol.
 fn median(values: &[Decimal]) -> Decimal {
@@ -545,6 +570,9 @@ struct AggregatedBook {
     /// most once per tick. Cell is sound because the book is single-threaded
     /// (owned by the aggregator, touched only on the main loop).
     consensus_cache: std::cell::Cell<Option<(Duration, Option<Decimal>)>>,
+    /// Same memo for the looser [`CONSENSUS_FALLBACK_WINDOW`] consensus. Kept
+    /// separate so alternating tight/fallback lookups don't evict each other.
+    fallback_consensus_cache: std::cell::Cell<Option<Option<Decimal>>>,
 }
 
 #[derive(Debug, Clone)]
@@ -3370,6 +3398,7 @@ impl AggregatedBook {
     fn upsert(&mut self, exchange: ExchangeId, mut level: QuoteLevel, range_bucket: Duration) {
         // The book is changing, so any cached cross-venue consensus is stale.
         self.consensus_cache.set(None);
+        self.fallback_consensus_cache.set(None);
         // Pull out the ticks before moving `level` into the quotes map so we
         // don't have to clone the QuoteLevel just to keep the BTreeSet
         // indexes in sync - this runs on every quote tick.
@@ -3532,12 +3561,6 @@ impl AggregatedBook {
     /// because the feed still re-prices every tick. Excludes the venue's leg
     /// from both the taker and maker paths. No-op when there's no consensus.
     fn is_outlier_venue(&self, exchange: &ExchangeId, max_quote_age: Duration) -> bool {
-        let Some(consensus) = self.consensus_mid(max_quote_age) else {
-            return false;
-        };
-        if consensus <= Decimal::ZERO {
-            return false;
-        }
         let Some(level) = self.quotes.get(exchange) else {
             return false;
         };
@@ -3545,10 +3568,51 @@ impl AggregatedBook {
             return false;
         }
         let mid = (level.quote.best_bid + level.quote.best_ask) / dec!(2);
-        move_bps(consensus, mid) > MAX_VENUE_DEVIATION_BPS
+
+        // Tight gate first: venues quoting inside the profile's own freshness
+        // window, judged strictly.
+        if let Some(consensus) = self.consensus_mid(max_quote_age) {
+            if consensus > Decimal::ZERO {
+                return move_bps(consensus, mid) > MAX_VENUE_DEVIATION_BPS;
+            }
+        }
+
+        // No tight consensus (a thin pair, where three venues rarely tick
+        // inside the same window). Judge against the looser one instead.
+        match self.fallback_consensus_mid() {
+            Some(consensus) if consensus > Decimal::ZERO => {
+                move_bps(consensus, mid) > MAX_VENUE_DEVIATION_FALLBACK_BPS
+            }
+            _ => false,
+        }
+    }
+
+    /// Consensus mid over a window wide enough that thin pairs still have one.
+    ///
+    /// Same median-of-mids as [`Self::consensus_mid`], but admitting quotes up
+    /// to [`CONSENSUS_FALLBACK_WINDOW`] old. Only ever compared against
+    /// [`MAX_VENUE_DEVIATION_FALLBACK_BPS`], so a mid that has drifted a little
+    /// while sitting in the window cannot exclude an honest venue.
+    fn fallback_consensus_mid(&self) -> Option<Decimal> {
+        if let Some(cached) = self.fallback_consensus_cache.get() {
+            return cached;
+        }
+        let mids: Vec<Decimal> = self
+            .quotes
+            .values()
+            .filter(|l| {
+                l.quote.observed_at.elapsed() <= CONSENSUS_FALLBACK_WINDOW
+                    && l.bid_ticks > 0
+                    && l.ask_ticks > 0
+                    && !l.is_derivative
+            })
+            .map(|l| (l.quote.best_bid + l.quote.best_ask) / dec!(2))
+            .collect();
+        let result = (mids.len() >= 3).then(|| median(&mids));
+        self.fallback_consensus_cache.set(Some(result));
+        result
     }
 }
-
 fn best_candidate(
     candidates: impl Iterator<Item = Option<ArbOpportunity>>,
 ) -> Option<ArbOpportunity> {
@@ -4938,6 +5002,122 @@ mod tests {
         }]);
         aggregator.cooldown = Duration::ZERO;
         aggregator
+    }
+
+    /// Aggregator whose trade-freshness window is short enough that a brief
+    /// sleep ages every quote out of it, leaving the fallback consensus as the
+    /// only judge - the thin-alt situation, reproduced deterministically.
+    fn thin_pair_aggregator(symbol: &Symbol) -> Aggregator {
+        let mut aggregator = Aggregator::new(vec![SymbolConfig {
+            symbol: symbol.clone(),
+            min_edge_bps: dec!(5),
+            max_quote_age: Duration::from_millis(200),
+            price_scale: 3,
+            // EGLD trades near $4, so a 1-unit trade is a $4 notional and the
+            // sizing floor refuses it before any gate is consulted.
+            trade_size: dec!(25),
+            slippage_tolerance_bps: dec!(0),
+            trade_notional_usd: None,
+            quantity_scale: 4,
+        }]);
+        aggregator.cooldown = Duration::ZERO;
+        aggregator
+    }
+
+    #[test]
+    fn persistent_offset_venue_is_excluded_when_only_two_venues_are_fresh() {
+        // The EGLD/USDT case from a live paper run: MEXC quoted ~313 bps under
+        // eight other venues for minutes (suspended withdrawals, not edge) and
+        // the bot booked eight "profitable" trades against it. The tight gate
+        // never saw it - three venues rarely tick inside the same 500 ms on a
+        // thin alt, so it had no consensus and disabled itself.
+        let symbol = Symbol::new("EGLD/USDT");
+        let mut aggregator = thin_pair_aggregator(&symbol);
+        let scoring = outlier_scoring();
+        let mut fees = HashMap::new();
+        for venue in ["bybit", "gate", "whitebit", "mexc"] {
+            fees.insert(ExchangeId::new(venue), 10);
+        }
+
+        for venue in ["bybit", "gate", "whitebit"] {
+            aggregator.on_market_event(
+                make_event(venue, &symbol, dec!(4.335), dec!(4.340), dec!(1000)),
+                &fees,
+                &HashMap::new(),
+                &scoring,
+            );
+        }
+
+        // Age those three out of the trade-freshness window (but not out of the
+        // fallback window), so only the two venues that tick next are fresh.
+        std::thread::sleep(Duration::from_millis(250));
+
+        assert!(
+            aggregator
+                .on_market_event(
+                    make_event("mexc", &symbol, dec!(4.200), dec!(4.208), dec!(1000)),
+                    &fees,
+                    &HashMap::new(),
+                    &scoring,
+                )
+                .is_none(),
+            "a venue 313 bps under the pack must not anchor an edge, even with \
+             no consensus inside the freshness window"
+        );
+
+        assert!(
+            aggregator
+                .on_market_event(
+                    make_event("bybit", &symbol, dec!(4.335), dec!(4.340), dec!(1000)),
+                    &fees,
+                    &HashMap::new(),
+                    &scoring,
+                )
+                .is_none(),
+            "nor may an honest venue pair against that venue's cheap ask"
+        );
+    }
+
+    #[test]
+    fn real_dislocation_still_trades_when_only_two_venues_are_fresh() {
+        // Guard against over-suppression: the fallback gate is deliberately
+        // loose (150 bps), so a genuine ~60 bps dislocation - too wide for the
+        // tight gate, nowhere near bad data - must still trade.
+        let symbol = Symbol::new("EGLD/USDT");
+        let mut aggregator = thin_pair_aggregator(&symbol);
+        let scoring = outlier_scoring();
+        let mut fees = HashMap::new();
+        for venue in ["bybit", "gate", "whitebit", "mexc"] {
+            fees.insert(ExchangeId::new(venue), 5);
+        }
+
+        for venue in ["bybit", "gate", "whitebit"] {
+            aggregator.on_market_event(
+                make_event(venue, &symbol, dec!(4.335), dec!(4.340), dec!(1000)),
+                &fees,
+                &HashMap::new(),
+                &scoring,
+            );
+        }
+        std::thread::sleep(Duration::from_millis(250));
+
+        aggregator.on_market_event(
+            make_event("mexc", &symbol, dec!(4.300), dec!(4.305), dec!(1000)),
+            &fees,
+            &HashMap::new(),
+            &scoring,
+        );
+        let opportunity = aggregator.on_market_event(
+            make_event("bybit", &symbol, dec!(4.335), dec!(4.340), dec!(1000)),
+            &fees,
+            &HashMap::new(),
+            &scoring,
+        );
+        assert!(
+            opportunity.is_some(),
+            "a ~60 bps cross-venue dislocation must still trade under the \
+             fallback gate"
+        );
     }
 
     #[test]

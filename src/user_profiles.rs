@@ -991,6 +991,18 @@ pub fn exchange_type_name(exchange_type: &ExchangeType) -> &'static str {
         ExchangeType::KuCoin => "KuCoin",
         ExchangeType::CoinEx => "CoinEx",
         ExchangeType::CoinW => "CoinW",
+        ExchangeType::Gate => "Gate",
+        ExchangeType::Bitget => "Bitget",
+        ExchangeType::HTX => "HTX",
+        ExchangeType::Bitfinex => "Bitfinex",
+        ExchangeType::Bitstamp => "Bitstamp",
+        ExchangeType::Gemini => "Gemini",
+        ExchangeType::CryptoCom => "CryptoCom",
+        ExchangeType::BingX => "BingX",
+        ExchangeType::BitMart => "BitMart",
+        ExchangeType::Poloniex => "Poloniex",
+        ExchangeType::XT => "XT",
+        ExchangeType::WhiteBIT => "WhiteBIT",
         ExchangeType::PancakeSwap => "PancakeSwap",
         ExchangeType::SushiSwap => "SushiSwap",
         ExchangeType::OnChain => "OnChain",
@@ -1010,9 +1022,9 @@ pub fn exchange_type_name(exchange_type: &ExchangeType) -> &'static str {
 /// connects through the standard Vault flow would list here but fail to parse -
 /// so this maps every known Vault slug (and the canonical name itself) onto the
 /// `ExchangeType` variant, falling back to the input unchanged when unknown
-/// (e.g. Bitget, which the arbitrage engine doesn't support). A slug that lands
-/// in the fallback fails later in `parse_exchange_type`, so every supported
-/// venue must be listed here.
+/// (e.g. Deribit, which the arbitrage engine doesn't support). A slug that
+/// lands in the fallback fails later in `parse_exchange_type`, so every
+/// supported venue must be listed here.
 pub fn canonical_exchange_type(raw: &str) -> String {
     let key = raw.trim().to_ascii_lowercase().replace(['-', ' '], "_");
     let canonical = match key.as_str() {
@@ -1030,6 +1042,18 @@ pub fn canonical_exchange_type(raw: &str) -> String {
         "kucoin" => "KuCoin",
         "coinex" => "CoinEx",
         "coinw" => "CoinW",
+        "gate" | "gateio" | "gate_io" => "Gate",
+        "bitget" | "bitget_spot" => "Bitget",
+        "htx" | "huobi" => "HTX",
+        "bitfinex" => "Bitfinex",
+        "bitstamp" => "Bitstamp",
+        "gemini" => "Gemini",
+        "cryptocom" | "crypto_com" | "crypto.com" => "CryptoCom",
+        "bingx" => "BingX",
+        "bitmart" => "BitMart",
+        "poloniex" => "Poloniex",
+        "xt" | "xt_com" | "xt.com" => "XT",
+        "whitebit" => "WhiteBIT",
         "pancakeswap" => "PancakeSwap",
         "sushiswap" => "SushiSwap",
         "onchain" | "on_chain" => "OnChain",
@@ -1056,6 +1080,18 @@ pub fn parse_exchange_type(value: &str) -> Result<ExchangeType> {
         "KuCoin" => Ok(ExchangeType::KuCoin),
         "CoinEx" => Ok(ExchangeType::CoinEx),
         "CoinW" => Ok(ExchangeType::CoinW),
+        "Gate" => Ok(ExchangeType::Gate),
+        "Bitget" => Ok(ExchangeType::Bitget),
+        "HTX" => Ok(ExchangeType::HTX),
+        "Bitfinex" => Ok(ExchangeType::Bitfinex),
+        "Bitstamp" => Ok(ExchangeType::Bitstamp),
+        "Gemini" => Ok(ExchangeType::Gemini),
+        "CryptoCom" => Ok(ExchangeType::CryptoCom),
+        "BingX" => Ok(ExchangeType::BingX),
+        "BitMart" => Ok(ExchangeType::BitMart),
+        "Poloniex" => Ok(ExchangeType::Poloniex),
+        "XT" => Ok(ExchangeType::XT),
+        "WhiteBIT" => Ok(ExchangeType::WhiteBIT),
         "PancakeSwap" => Ok(ExchangeType::PancakeSwap),
         "SushiSwap" => Ok(ExchangeType::SushiSwap),
         "OnChain" => Ok(ExchangeType::OnChain),

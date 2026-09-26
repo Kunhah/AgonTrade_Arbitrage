@@ -713,12 +713,14 @@ impl Exchange for BybitFuturesExchange {
         let interval_ms = Self::interval_millis(&timeframe);
 
         tokio::spawn(async move {
+            let mut pacer = ReconnectPacer::new();
             loop {
                 if signal_sender.receiver_count() == 0 {
                     return;
                 }
                 match connect_with_retry(BYBIT_LINEAR_WS).await {
                     Ok((stream, _)) => {
+                        let connected_at = tokio::time::Instant::now();
                         let (mut write, mut read) = stream.split();
                         let payload = json!({"op":"subscribe","args":[topic]});
                         if write
@@ -726,6 +728,7 @@ impl Exchange for BybitFuturesExchange {
                             .await
                             .is_err()
                         {
+                            pacer.session_ended(connected_at).await;
                             continue;
                         }
 
@@ -785,8 +788,9 @@ impl Exchange for BybitFuturesExchange {
                                 }
                             }
                         }
+                        pacer.session_ended(connected_at).await;
                     }
-                    Err(_) => tokio::time::sleep(Duration::from_secs(5)).await,
+                    Err(_) => pacer.connect_failed().await,
                 }
             }
         });

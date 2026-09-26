@@ -18,6 +18,7 @@
 //! module existed.
 
 use crate::domain::{ExchangeId, OrderBookSnapshot, Symbol};
+use crate::shared_poll::SharedTtlCache;
 use crate::venue::Venue;
 use std::collections::HashMap;
 use std::sync::{Arc, RwLock};
@@ -88,6 +89,13 @@ impl DepthCache {
     }
 }
 
+/// Order-book snapshots shared across every profile's depth refresher, so this
+/// per-profile worker costs one set of requests process-wide rather than one
+/// set per profile. See [`crate::shared_poll`].
+static SHARED: std::sync::LazyLock<
+    SharedTtlCache<(ExchangeId, Symbol), Option<OrderBookSnapshot>>,
+> = std::sync::LazyLock::new(SharedTtlCache::new);
+
 /// Spawn the refresher. Polls every `(venue, symbol)` pair the venue actually
 /// lists, once per `interval`, forever.
 ///
@@ -132,7 +140,20 @@ pub fn spawn_refresher(
                     .cloned()
                     .collect();
                 for symbol in listed {
-                    if let Some(snapshot) = venue.order_book(&symbol, DEPTH_LEVELS).await {
+                    // Shared across profiles: an order book is a global fact
+                    // about a market, so N profiles polling the same venue and
+                    // symbol cost one request per interval, not N. TTL sits just
+                    // under the refresh interval so sharing suppresses only a
+                    // redundant fetch, never delays a scheduled refresh.
+                    let key = (venue.id().clone(), symbol.clone());
+                    let snapshot = SHARED
+                        .get_or_fetch(
+                            key,
+                            interval.mul_f32(0.9),
+                            venue.order_book(&symbol, DEPTH_LEVELS),
+                        )
+                        .await;
+                    if let Some(snapshot) = snapshot {
                         cache.insert(snapshot);
                     }
                 }

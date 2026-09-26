@@ -4,7 +4,7 @@ use crate::exchanges::traits::{
     OrderResponse, OrderSide, OrderStatus, OrderType, Position, QuoteSignal, TimeInForce,
     WebSocketSignal,
 };
-use crate::exchanges::websocket_manager::connect_with_retry;
+use crate::exchanges::websocket_manager::{ReconnectPacer, connect_with_retry};
 use async_trait::async_trait;
 use flate2::read::DeflateDecoder;
 use futures_util::{SinkExt, StreamExt};
@@ -18,19 +18,63 @@ use tokio::sync::broadcast;
 use tokio_tungstenite::tungstenite::Message;
 use uuid::Uuid;
 
-/// CoinEx V2 push frames arrive as Binary with a raw-deflate (no zlib header)
-/// payload. Text frames carry uncompressed JSON. This helper returns the
-/// decoded JSON string regardless of frame type so the parser only has one
-/// path to maintain.
+/// CoinEx V2 push frames arrive as Binary. They are **gzip** (magic `1f 8b`,
+/// measured live 2026-09-11), not the raw deflate this used to assume: raw
+/// deflate fails on the gzip header, every frame decoded to `None`, and the
+/// CoinEx quote stream silently produced nothing while REST polling carried
+/// the venue. Gzip is tried first, raw deflate kept as a fallback in case the
+/// venue switches back; text frames carry plain JSON.
 fn coinex_decode_frame(msg: &Message) -> Option<String> {
     match msg {
         Message::Text(text) => Some(text.to_string()),
         Message::Binary(bytes) => {
-            let mut decoder = DeflateDecoder::new(&bytes[..]);
             let mut out = String::new();
-            decoder.read_to_string(&mut out).ok().map(|_| out)
+            if bytes.starts_with(&[0x1f, 0x8b]) {
+                flate2::read::GzDecoder::new(&bytes[..])
+                    .read_to_string(&mut out)
+                    .ok()
+                    .map(|_| out)
+            } else {
+                DeflateDecoder::new(&bytes[..])
+                    .read_to_string(&mut out)
+                    .ok()
+                    .map(|_| out)
+            }
         }
         _ => None,
+    }
+}
+
+#[cfg(test)]
+mod frame_decode_tests {
+    use super::*;
+    use std::io::Write;
+
+    fn compressed(payload: &str, gzip: bool) -> Message {
+        let bytes = if gzip {
+            let mut encoder =
+                flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+            encoder.write_all(payload.as_bytes()).unwrap();
+            encoder.finish().unwrap()
+        } else {
+            let mut encoder =
+                flate2::write::DeflateEncoder::new(Vec::new(), flate2::Compression::default());
+            encoder.write_all(payload.as_bytes()).unwrap();
+            encoder.finish().unwrap()
+        };
+        Message::Binary(bytes.into())
+    }
+
+    #[test]
+    fn gzip_frames_decode() {
+        let payload = r#"{"method":"bbo.update","data":{"market":"BTCUSDT"}}"#;
+        assert_eq!(coinex_decode_frame(&compressed(payload, true)).as_deref(), Some(payload));
+    }
+
+    #[test]
+    fn raw_deflate_frames_still_decode() {
+        let payload = r#"{"method":"bbo.update"}"#;
+        assert_eq!(coinex_decode_frame(&compressed(payload, false)).as_deref(), Some(payload));
     }
 }
 
@@ -421,12 +465,14 @@ impl Exchange for CoinExExchange {
         let ws_url = "wss://socket.coinex.com/v2/spot".to_string();
 
         tokio::spawn(async move {
+            let mut pacer = ReconnectPacer::new();
             loop {
                 if signal_sender.receiver_count() == 0 {
                     return;
                 }
                 match connect_with_retry(&ws_url).await {
                     Ok((ws_stream, _)) => {
+                        let connected_at = tokio::time::Instant::now();
                         println!("Connected to CoinEx WebSocket (kline {})", symbol);
                         let (mut write, mut read) = ws_stream.split();
 
@@ -440,6 +486,7 @@ impl Exchange for CoinExExchange {
                             .await
                             .is_err()
                         {
+                            pacer.session_ended(connected_at).await;
                             continue;
                         }
 
@@ -505,8 +552,9 @@ impl Exchange for CoinExExchange {
                             }
                         }
                         println!("🔄 Reconnecting CoinEx kline WebSocket...");
+                        pacer.session_ended(connected_at).await;
                     }
-                    Err(_) => tokio::time::sleep(Duration::from_secs(2)).await,
+                    Err(_) => pacer.connect_failed().await,
                 }
             }
         });
@@ -531,12 +579,14 @@ impl Exchange for CoinExExchange {
         let ws_url = "wss://socket.coinex.com/v2/spot".to_string();
 
         tokio::spawn(async move {
+            let mut pacer = ReconnectPacer::new();
             loop {
                 if signal_sender.receiver_count() == 0 {
                     return;
                 }
                 match connect_with_retry(&ws_url).await {
                     Ok((ws_stream, _)) => {
+                        let connected_at = tokio::time::Instant::now();
                         let (mut write, mut read) = ws_stream.split();
                         let sub = json!({
                             "method": "bbo.subscribe",
@@ -548,6 +598,7 @@ impl Exchange for CoinExExchange {
                             .await
                             .is_err()
                         {
+                            pacer.session_ended(connected_at).await;
                             continue;
                         }
 
@@ -594,8 +645,9 @@ impl Exchange for CoinExExchange {
                                 }
                             }
                         }
+                        pacer.session_ended(connected_at).await;
                     }
-                    Err(_) => tokio::time::sleep(Duration::from_secs(2)).await,
+                    Err(_) => pacer.connect_failed().await,
                 }
             }
         });
@@ -613,12 +665,14 @@ impl Exchange for CoinExExchange {
         let ws_url = "wss://socket.coinex.com/v2/spot".to_string();
 
         tokio::spawn(async move {
+            let mut pacer = ReconnectPacer::new();
             loop {
                 if signal_sender.receiver_count() == 0 {
                     return;
                 }
                 match connect_with_retry(&ws_url).await {
                     Ok((ws_stream, _)) => {
+                        let connected_at = tokio::time::Instant::now();
                         let (mut write, mut read) = ws_stream.split();
                         let sub = json!({
                             "method": "bbo.subscribe",
@@ -630,6 +684,7 @@ impl Exchange for CoinExExchange {
                             .await
                             .is_err()
                         {
+                            pacer.session_ended(connected_at).await;
                             continue;
                         }
 
@@ -674,8 +729,9 @@ impl Exchange for CoinExExchange {
                                 }
                             }
                         }
+                        pacer.session_ended(connected_at).await;
                     }
-                    Err(_) => tokio::time::sleep(Duration::from_secs(2)).await,
+                    Err(_) => pacer.connect_failed().await,
                 }
             }
         });

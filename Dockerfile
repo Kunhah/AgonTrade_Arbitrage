@@ -35,6 +35,15 @@ WORKDIR /app
 ENV ARB_RUN_MODE=service
 ENV ARB_API_BIND=0.0.0.0:8090
 ENV RUST_LOG=epochalquant_arbitrage=info
+# Belt-and-braces only: the binary sets jemalloc as its global allocator (see
+# src/main.rs), so glibc's per-thread arena behaviour no longer governs this
+# process's memory. Kept because it costs nothing and still applies to glibc
+# allocations inside linked C libraries. Do not rely on it: measured on this
+# process the cap did NOT hold - 213 arenas holding ~12 GB with the tunable
+# verifiably set in /proc/1/environ - which is why the allocator was replaced
+# rather than tuned.
+ENV GLIBC_TUNABLES=glibc.malloc.arena_max=2
+ENV MALLOC_ARENA_MAX=2
 
 COPY --from=builder /usr/local/bin/epochalquant_arbitrage /usr/local/bin/epochalquant_arbitrage
 

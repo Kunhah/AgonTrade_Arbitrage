@@ -28,14 +28,7 @@ pub async fn run_from_env() -> Result<()> {
     // Two layers of safety against double-trading across replicas:
     //   1. ARB_RUN_PROFILES — operator intent (per Dokploy service)
     //   2. Postgres advisory lock — hard guarantee even if (1) is misset
-    let wants_to_trade = std::env::var("ARB_RUN_PROFILES")
-        .map(|value| {
-            !matches!(
-                value.trim().to_ascii_lowercase().as_str(),
-                "0" | "false" | "no"
-            )
-        })
-        .unwrap_or(true);
+    let wants_to_trade = profiles_enabled(std::env::var("ARB_RUN_PROFILES").ok().as_deref());
 
     if wants_to_trade {
         match pg.try_become_leader(BOT_LEADER_LOCK_KEY).await? {
@@ -104,6 +97,7 @@ pub async fn run_from_env() -> Result<()> {
         let pg = pg.clone();
         tokio::spawn(async move {
             let mut interval = tokio::time::interval(Duration::from_secs(6 * 3600));
+            interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
             loop {
                 interval.tick().await;
                 if let Err(error) = pg.ensure_recent_partitions().await {
@@ -139,6 +133,16 @@ pub async fn run_from_env() -> Result<()> {
     serve(state, &bind_addr).await
 }
 
+/// Profile workers own long-lived market-data streams. Treat the absence of an
+/// explicit operator choice as API-only mode: a missing/trimmed Dokploy value
+/// must never silently start every active profile after a deploy.
+pub fn profiles_enabled(value: Option<&str>) -> bool {
+    matches!(
+        value.map(str::trim).map(str::to_ascii_lowercase).as_deref(),
+        Some("1" | "true" | "yes")
+    )
+}
+
 /// Pings the leader connection periodically. If it ever fails (network
 /// blip, Postgres restart, lock revoked), abort the process so Docker
 /// restarts us and we either re-acquire or correctly hand off to a peer.
@@ -156,4 +160,26 @@ fn spawn_leader_keepalive(mut handle: LeaderHandle) {
             }
         }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::profiles_enabled;
+
+    #[test]
+    fn profile_workers_are_explicitly_opt_in() {
+        for value in [
+            None,
+            Some(""),
+            Some("false"),
+            Some("0"),
+            Some("no"),
+            Some("junk"),
+        ] {
+            assert!(!profiles_enabled(value), "{value:?} must remain API-only");
+        }
+        for value in [Some("1"), Some("true"), Some(" YES ")] {
+            assert!(profiles_enabled(value), "{value:?} must opt in");
+        }
+    }
 }

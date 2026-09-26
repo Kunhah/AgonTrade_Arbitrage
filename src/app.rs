@@ -20,7 +20,7 @@ use rust_decimal::prelude::ToPrimitive;
 use rust_decimal_macros::dec;
 use serde_json::json;
 use std::collections::{HashMap, HashSet};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 use tokio::sync::{mpsc, watch};
 use tokio::time::{MissedTickBehavior, interval};
@@ -82,6 +82,16 @@ async fn run_inner(
     listen_for_ctrl_c: bool,
     sinks: PersistenceSinks,
 ) -> Result<()> {
+    // Profile workers are spawned quickly by the multi-tenant manager, but each
+    // one performs a burst of DNS, TLS, venue metadata and balance work before
+    // reaching its steady-state loop. Merely sleeping between spawns does not
+    // bound that work: slow bootstraps overlap until every active profile is in
+    // flight. Keep the expensive phase process-wide and bounded while leaving
+    // already-running profiles fully concurrent.
+    let startup_permit = profile_startup_semaphore()
+        .acquire()
+        .await
+        .expect("profile startup semaphore never closes");
     // Shadow / paper mode: real live market data in, simulated fills out, zero
     // real orders. Enabled per-profile via the dashboard "paper trade" toggle
     // (`config.paper_trading`) or globally via the `ARB_SHADOW` env override.
@@ -97,7 +107,7 @@ async fn run_inner(
     let (opp_tx, opp_rx) = mpsc::channel::<ArbOpportunity>(256);
     let (feedback_tx, mut feedback_rx) = mpsc::channel(512);
 
-    spawn_market_data_tasks(&exchanges, &market_tx);
+    let market_tasks = spawn_market_data_tasks(&exchanges, &market_tx);
     drop(market_tx);
 
     // Funding-rate poller for cash-and-carry. Walks every venue each minute; spot
@@ -417,6 +427,11 @@ async fn run_inner(
         shutdown_rx.clone(),
     );
 
+    // Everything that fans out during profile initialization is complete.
+    // Admit the next waiting profile before entering this worker's long-lived
+    // event loop.
+    drop(startup_permit);
+
     // Proof of life. Everything else the operator can see - trades, near-misses,
     // opportunities - is downstream of a quote arriving, so when no quotes
     // arrive the dashboard is empty in exactly the same way as a bot that
@@ -535,6 +550,10 @@ async fn run_inner(
     }
 
     drop(opp_tx);
+    // These tasks used to be detached. Most eventually noticed the receiver
+    // disappearing, but a quiet socket/reconnect path could survive a profile
+    // stop and keep consuming CPU, memory and file descriptors indefinitely.
+    market_tasks.abort_all();
     execution_task.await?;
     reconcile_task.abort();
     held_task.abort();
@@ -1102,16 +1121,56 @@ fn build_maker_fee_map(exchanges: &[Arc<dyn Venue>]) -> HashMap<ExchangeId, i64>
         .collect()
 }
 
-fn spawn_market_data_tasks(exchanges: &[Arc<dyn Venue>], market_tx: &mpsc::Sender<MarketEvent>) {
-    for exchange in exchanges {
-        let tx = market_tx.clone();
-        let adapter = exchange.clone();
-        tokio::spawn(async move {
-            if let Err(error) = adapter.stream_quotes(tx).await {
-                error!(exchange = %adapter.id(), ?error, "market-data stream stopped");
-            }
-        });
+fn spawn_market_data_tasks(
+    exchanges: &[Arc<dyn Venue>],
+    market_tx: &mpsc::Sender<MarketEvent>,
+) -> MarketTasks {
+    MarketTasks(
+        exchanges
+            .iter()
+            .map(|exchange| {
+                let tx = market_tx.clone();
+                let adapter = exchange.clone();
+                tokio::spawn(async move {
+                    if let Err(error) = adapter.stream_quotes(tx).await {
+                        error!(exchange = %adapter.id(), ?error, "market-data stream stopped");
+                    }
+                })
+            })
+            .collect(),
+    )
+}
+
+/// Tokio detaches a task when its `JoinHandle` is dropped. Profile startup has
+/// several fallible awaits after market streams begin, so plain handles would
+/// leak on every early return as well as on an explicit profile stop.
+struct MarketTasks(Vec<tokio::task::JoinHandle<()>>);
+
+impl MarketTasks {
+    fn abort_all(&self) {
+        for task in &self.0 {
+            task.abort();
+        }
     }
+}
+
+impl Drop for MarketTasks {
+    fn drop(&mut self) {
+        self.abort_all();
+    }
+}
+
+fn profile_startup_semaphore() -> &'static tokio::sync::Semaphore {
+    static SEMAPHORE: OnceLock<tokio::sync::Semaphore> = OnceLock::new();
+    SEMAPHORE.get_or_init(|| {
+        let permits = std::env::var("ARB_PROFILE_START_CONCURRENCY")
+            .ok()
+            .and_then(|value| value.parse::<usize>().ok())
+            .unwrap_or(2)
+            .clamp(1, 8);
+        info!(permits, "profile startup concurrency configured");
+        tokio::sync::Semaphore::new(permits)
+    })
 }
 
 async fn snapshot_initial_balances(

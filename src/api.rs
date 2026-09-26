@@ -20,12 +20,14 @@ use crate::database::{
 };
 use crate::latency::LatencyMonitor;
 use crate::perp_spread_screener::PerpSpreadScreener;
+use crate::quote_feed;
 use crate::runtime::UserBotManager;
 use crate::security::{
     AuthService, AuthenticatedUser, RateLimit, RateLimiter, UserEntitlement, UserTier,
     auth_middleware,
 };
 use crate::stablecoin_screener::{StablecoinScreener, VolatileScreener};
+use crate::telemetry;
 use crate::user_profiles::{
     ArbitrageProfileResponse, CreateArbitrageProfileRequest, CreateExchangeAccountRequest,
     DecryptedExchangeAccountResponse, ExchangeAccountResponse, RotateCredentialsRequest,
@@ -80,6 +82,7 @@ pub async fn serve(state: ApiState, bind_addr: &str) -> Result<()> {
         .route("/dex/plan", post(plan_dex_venues))
         .route("/entitlement", get(get_entitlement))
         .route("/metrics", get(get_metrics))
+        .route("/observability", get(get_observability))
         .route("/trades", get(list_trades))
         .route(
             "/prediction/opportunities",
@@ -1140,6 +1143,42 @@ async fn list_carry_positions(
 /// (instant spread trades + cash-and-carry funding), win rate, profit factor,
 /// drawdown, monthly/annual returns, and return-on-capital. JSON shape mirrors
 /// the trading-bot service's metrics so the dashboard can combine them.
+/// `GET /api/v1/observability` — where this service's network cost is going.
+///
+/// The traffic incident that motivated these counters was diagnosed by
+/// packet-counting on the host, which could say the container pulled tens of GB
+/// but not which venue, subsystem, or duplicated stream produced it. This
+/// endpoint answers that from inside the process: how many shared feeds are
+/// running, how many duplicate connections the registry avoided opening, how
+/// many requests and bytes each venue accounted for, how often the metadata
+/// caches are actually hitting, and how many scanner cycles have run.
+async fn get_observability(
+    State(state): State<ApiState>,
+    Extension(user): Extension<AuthenticatedUser>,
+) -> ApiResponse<Value> {
+    enforce_limit(&state, &user, "observability", 60).await?;
+
+    let counters = telemetry::snapshot(quote_feed::active_feeds());
+    let (latency_venues, latency_endpoints) = state.latency.catalog_summary();
+
+    Ok(Json(json!({
+        "feeds": counters.feeds,
+        "caches": counters.caches,
+        "venues": counters.venues,
+        "scanner_runs": counters.scanner_runs,
+        // Which expensive subsystems are actually running. Reading this next to
+        // the counters is how an operator confirms a deployment is in the
+        // intended production-safe posture rather than inferring it from env.
+        "workers": {
+            "profiles_enabled": crate::service::profiles_enabled(
+                std::env::var("ARB_RUN_PROFILES").ok().as_deref(),
+            ),
+            "latency_monitor_enabled": !LatencyMonitor::is_disabled(),
+            "latency_catalog": { "venues": latency_venues, "endpoints": latency_endpoints },
+        },
+    })))
+}
+
 async fn get_metrics(
     State(state): State<ApiState>,
     Extension(user): Extension<AuthenticatedUser>,

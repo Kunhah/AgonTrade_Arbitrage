@@ -1,3 +1,7 @@
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
 use anyhow::{Context, Result};
 use chrono::{DateTime, Utc};
 use redis::AsyncCommands;
@@ -184,17 +188,91 @@ pub struct Totals {
 #[derive(Clone)]
 pub struct RedisStateClient {
     conn: ConnectionManager,
-    quote_ttl_secs: i64,
     list_cap: isize,
+    /// Latest quote per `user_id -> "exchange:symbol"`, waiting for the next
+    /// flush. See [`RedisStateClient::record_quote`].
+    quote_buffer: QuoteBuffer,
 }
 
+/// Pending quote snapshots, newest-wins per field.
+type QuoteBuffer = Arc<Mutex<HashMap<String, HashMap<String, String>>>>;
+
+/// How long a user's quote hash survives without a flush. Five flush-refreshed
+/// minutes: long enough that a brief stall doesn't blank the dashboard, short
+/// enough that a stopped bot's namespace clears itself out.
 const QUOTE_TTL_DEFAULT: i64 = 60;
+
+/// How often buffered quotes are written to Redis.
+///
+/// The quote hash is a *snapshot* the dashboard polls, not a feed anyone
+/// replays, so writing it once per interval loses nothing a viewer could see -
+/// each entry still carries its own `observed_at`. Writing it per tick cost two
+/// round trips inside the market-event hot path, which on a 120-pair, 13-venue
+/// bot meant thousands of commands a second into the same handful of keys:
+/// measured at 6.7k ops/s with three bots running, about 40% of a core on the
+/// Valkey side and the same again on the bot's, plus two round trips of added
+/// latency before the strategy ever saw the tick.
+const QUOTE_FLUSH_INTERVAL: Duration = Duration::from_millis(250);
 const LIST_CAP_DEFAULT: isize = 100;
 /// Near-misses are kept per-profile and at a higher cap than other lists: it's
 /// a debugging surface the operator scrolls through to understand why a pair
 /// isn't trading, so more history is useful and the volume is bounded by the
 /// per-symbol record throttle anyway.
 const NEAR_MISS_CAP: isize = 500;
+
+/// Drain the quote buffer into Redis on a fixed interval.
+///
+/// One `HSET` carries every pair that changed since the last flush, and the
+/// TTL is refreshed once per user per flush rather than once per tick. A failed
+/// flush is logged and skipped: the next tick re-populates the buffer from live
+/// quotes, so there is nothing worth retrying.
+fn spawn_quote_flusher(conn: ConnectionManager, buffer: QuoteBuffer, ttl_secs: i64) {
+    tokio::spawn(async move {
+        let mut ticker = tokio::time::interval(QUOTE_FLUSH_INTERVAL);
+        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        loop {
+            ticker.tick().await;
+            let pending: Vec<(String, Vec<(String, String)>)> = {
+                let mut guard = buffer
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                guard
+                    .drain()
+                    .map(|(user_id, fields)| (user_id, fields.into_iter().collect()))
+                    .collect()
+            };
+
+            for (user_id, fields) in pending {
+                if fields.is_empty() {
+                    continue;
+                }
+                let key = format!("state:{user_id}:quotes");
+                let mut conn = conn.clone();
+                let flush = async {
+                    // Explicit HSET rather than `hset_multiple`, which the
+                    // client encodes as the deprecated HMSET.
+                    let mut set = redis::cmd("HSET");
+                    set.arg(&key);
+                    for (field, value) in &fields {
+                        set.arg(field).arg(value);
+                    }
+                    let _: () = set.query_async(&mut conn).await?;
+                    // Refresh TTL so a stale per-user namespace cleans itself up.
+                    let _: () = conn.expire(&key, ttl_secs).await?;
+                    Ok::<(), redis::RedisError>(())
+                };
+                if let Err(error) = flush.await {
+                    tracing::warn!(
+                        %user_id,
+                        pairs = fields.len(),
+                        ?error,
+                        "failed to flush quote snapshot to Redis; dashboard quotes will lag"
+                    );
+                }
+            }
+        }
+    });
+}
 
 impl RedisStateClient {
     pub async fn from_env() -> Result<Self> {
@@ -204,15 +282,28 @@ impl RedisStateClient {
         let conn = ConnectionManager::new(client)
             .await
             .context("failed to connect to Redis")?;
+        let quote_buffer: QuoteBuffer = Arc::new(Mutex::new(HashMap::new()));
+        spawn_quote_flusher(
+            conn.clone(),
+            Arc::clone(&quote_buffer),
+            QUOTE_TTL_DEFAULT * 5,
+        );
         Ok(Self {
             conn,
-            quote_ttl_secs: QUOTE_TTL_DEFAULT,
             list_cap: LIST_CAP_DEFAULT,
+            quote_buffer,
         })
     }
 
+    /// Buffer one quote for the dashboard snapshot.
+    ///
+    /// This runs on every market event, so it does no I/O: it overwrites the
+    /// pending entry for this exchange/symbol and returns. The background
+    /// flusher started in [`Self::from_env`] writes each user's accumulated
+    /// quotes in a single `HSET` every [`QUOTE_FLUSH_INTERVAL`]. A tick that
+    /// is superseded before the next flush is simply never written - the
+    /// dashboard only ever renders the latest quote per pair anyway.
     pub async fn record_quote(&self, user_id: &str, quote: &Quote) -> Result<()> {
-        let mut conn = self.conn.clone();
         let entry = QuoteEntry {
             exchange: quote.exchange.0.clone(),
             symbol: quote.symbol.0.clone(),
@@ -220,17 +311,16 @@ impl RedisStateClient {
             best_ask: quote.best_ask,
             observed_at: Utc::now(),
         };
-        let key = format!("state:{user_id}:quotes");
         let field = format!("{}:{}", entry.exchange, entry.symbol);
-        let _: () = conn
-            .hset(&key, &field, serde_json::to_string(&entry)?)
-            .await
-            .context("redis hset quote")?;
-        // Refresh TTL so a stale per-user namespace cleans itself up.
-        let _: () = conn
-            .expire(&key, self.quote_ttl_secs * 5)
-            .await
-            .context("redis expire quote hash")?;
+        let encoded = serde_json::to_string(&entry)?;
+        let mut buffer = self
+            .quote_buffer
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        buffer
+            .entry(user_id.to_string())
+            .or_default()
+            .insert(field, encoded);
         Ok(())
     }
 

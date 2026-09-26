@@ -589,12 +589,14 @@ impl Exchange for KrakenFuturesExchange {
         .to_string();
 
         tokio::spawn(async move {
+            let mut pacer = ReconnectPacer::new();
             loop {
                 if signal_sender.receiver_count() == 0 {
                     return;
                 }
                 match connect_with_retry(ws_url).await {
                     Ok((ws_stream, _)) => {
+                        let connected_at = tokio::time::Instant::now();
                         let (mut write, mut read) = ws_stream.split();
 
                         // Send the subscribe frame once per (re)connection.
@@ -604,6 +606,7 @@ impl Exchange for KrakenFuturesExchange {
                             .is_err()
                         {
                             tokio::time::sleep(tokio::time::Duration::from_secs(2)).await;
+                            pacer.session_ended(connected_at).await;
                             continue;
                         }
 
@@ -685,9 +688,10 @@ impl Exchange for KrakenFuturesExchange {
                                 }
                             }
                         }
+                        pacer.session_ended(connected_at).await;
                     }
                     Err(_) => {
-                        tokio::time::sleep(tokio::time::Duration::from_secs(2)).await;
+                        pacer.connect_failed().await;
                     }
                 }
             }

@@ -2089,7 +2089,12 @@ impl BotConfig {
             }
             let passphrase = matches!(
                 exchange_type,
-                ExchangeType::Coinbase | ExchangeType::OKX | ExchangeType::KuCoin
+                ExchangeType::Coinbase
+                    | ExchangeType::OKX
+                    | ExchangeType::KuCoin
+                    | ExchangeType::Bitget
+                    | ExchangeType::BitMart
+                    | ExchangeType::BloFin
             )
             .then(|| "public".to_string());
 
