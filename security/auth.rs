@@ -13,13 +13,13 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tracing::warn;
 
-/// Claims as issued by the EpochalQuant backend (`EpochalQuant_Bot`). The
+/// Claims as issued by the Agon Trade backend (`AgonTrade_Bot`). The
 /// backend signs Ed25519 (EdDSA) access tokens whose `sub` is the user's UUID.
 /// We keep this permissive (extra fields flattened, `tier`/`token_use` as raw
 /// JSON) so the arbitrage service never has to track the backend's exact enum
 /// representations — it only needs the subject, expiry, and a best-effort tier.
 #[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct EpochalQuantClaims {
+pub struct AgonTradeClaims {
     pub sub: String,
     pub exp: i64,
     #[serde(default)]
@@ -52,7 +52,7 @@ pub struct AuthenticatedUser {
     pub email: Option<String>,
     pub name: Option<String>,
     pub tier: String,
-    pub claims: EpochalQuantClaims,
+    pub claims: AgonTradeClaims,
 }
 
 #[derive(Clone)]
@@ -69,7 +69,7 @@ fn read_pem_env(key: &str) -> Result<String> {
 }
 
 impl AuthService {
-    /// Build the validator from the SAME environment the EpochalQuant backend
+    /// Build the validator from the SAME environment the Agon Trade backend
     /// uses, so a session minted by the backend authenticates here verbatim:
     /// `JWT_PUBLIC_SECRET` (Ed25519 public PEM), `JWT_ISSUER`, `JWT_AUDIENCE`.
     pub fn from_env() -> Result<Self> {
@@ -102,7 +102,7 @@ impl AuthService {
             validation.set_audience(&[audience]);
         }
 
-        let data = decode::<EpochalQuantClaims>(token, &self.decoding_key, &validation)
+        let data = decode::<AgonTradeClaims>(token, &self.decoding_key, &validation)
             .map_err(|error| anyhow!("token validation failed: {error}"))?;
 
         if data.claims.sub.trim().is_empty() {
@@ -138,7 +138,7 @@ impl AuthService {
     }
 }
 
-/// EpochalQuant serializes `UserTier` as a lowercase string ("free", "pro", ...)
+/// Agon Trade serializes `UserTier` as a lowercase string ("free", "pro", ...)
 /// but be liberal: also accept the numeric ladder (0=free .. 6=enterprise).
 fn tier_to_string(tier: Option<&Value>) -> String {
     match tier {
@@ -170,7 +170,7 @@ pub async fn auth_middleware(
                 StatusCode::UNAUTHORIZED,
                 Json(json!({
                     "error": "missing_auth",
-                    "message": "Expected an EpochalQuant Bearer token or access_token session cookie"
+                    "message": "Expected an Agon Trade Bearer token or access_token session cookie"
                 })),
             )
                 .into_response();
@@ -188,7 +188,7 @@ pub async fn auth_middleware(
                 StatusCode::UNAUTHORIZED,
                 Json(json!({
                     "error": "invalid_auth",
-                    "message": "Invalid or expired EpochalQuant session token.",
+                    "message": "Invalid or expired Agon Trade session token.",
                 })),
             )
                 .into_response()
@@ -206,7 +206,7 @@ fn extract_bearer_token(headers: &HeaderMap) -> Option<String> {
     Some(token.trim().to_string())
 }
 
-/// Read the access token from the cookies the EpochalQuant frontend sets
+/// Read the access token from the cookies the Agon Trade frontend sets
 /// (`access_token` / `access_token_public`), matching the backend's
 /// `bearer_or_cookie_access_token` extraction so same-origin browser calls
 /// authenticate without any Authorization header.
@@ -262,8 +262,8 @@ mod tests {
             "username": "trader",
             "tier": "pro",
             "token_use": "access",
-            "iss": "epochalquant",
-            "aud": "epochalquant-users",
+            "iss": "agontrade",
+            "aud": "agontrade-users",
             "exp": current_unix_timestamp() + 3600,
             "iat": current_unix_timestamp(),
             "jti": "test",
@@ -280,8 +280,8 @@ mod tests {
 
         let service = AuthService {
             decoding_key: DecodingKey::from_ed_pem(TEST_PUBLIC_PEM.as_bytes()).unwrap(),
-            issuer: Some("epochalquant".to_string()),
-            audience: Some("epochalquant-users".to_string()),
+            issuer: Some("agontrade".to_string()),
+            audience: Some("agontrade-users".to_string()),
         };
 
         let user = service.validate_token(&token).unwrap();
@@ -303,8 +303,8 @@ mod tests {
     fn test_service() -> AuthService {
         AuthService {
             decoding_key: DecodingKey::from_ed_pem(TEST_PUBLIC_PEM.as_bytes()).unwrap(),
-            issuer: Some("epochalquant".to_string()),
-            audience: Some("epochalquant-users".to_string()),
+            issuer: Some("agontrade".to_string()),
+            audience: Some("agontrade-users".to_string()),
         }
     }
 
@@ -317,8 +317,8 @@ mod tests {
             "sub": "11111111-1111-1111-1111-111111111111",
             "tier": "pro",
             "token_use": "refresh",
-            "iss": "epochalquant",
-            "aud": "epochalquant-users",
+            "iss": "agontrade",
+            "aud": "agontrade-users",
             "exp": current_unix_timestamp() + 30 * 24 * 3600,
             "iat": current_unix_timestamp(),
         }));
@@ -330,8 +330,8 @@ mod tests {
         let token = sign(json!({
             "sub": "11111111-1111-1111-1111-111111111111",
             "tier": "pro",
-            "iss": "epochalquant",
-            "aud": "epochalquant-users",
+            "iss": "agontrade",
+            "aud": "agontrade-users",
             "exp": current_unix_timestamp() + 3600,
             "iat": current_unix_timestamp(),
         }));

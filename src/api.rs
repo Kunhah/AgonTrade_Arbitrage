@@ -62,10 +62,10 @@ pub struct ActivationRequest {
 
 pub async fn serve(state: ApiState, bind_addr: &str) -> Result<()> {
     let protected = Router::new()
-        // Exchange accounts are the user's EpochalQuant Vault credentials —
+        // Exchange accounts are the user's Agon Trade Vault credentials —
         // managed in the main platform and shared with the trading bot — so the
         // arbitrage service only LISTS them (read-only). Create / edit / delete /
-        // rotate / reveal all live in the EpochalQuant Vault, not here.
+        // rotate / reveal all live in the Agon Trade Vault, not here.
         .route("/accounts", get(list_accounts))
         .route("/profiles", get(list_profiles).post(upsert_profile))
         .route("/profiles/:profile_id", delete(delete_profile))
@@ -326,7 +326,7 @@ async fn list_accounts(
 }
 
 // Account mutation/reveal is no longer routed — exchange keys are managed in the
-// EpochalQuant Vault and only listed here. Kept for reference / future re-use.
+// Agon Trade Vault and only listed here. Kept for reference / future re-use.
 #[allow(dead_code)]
 async fn create_account(
     State(state): State<ApiState>,
@@ -1721,7 +1721,7 @@ fn tier_limited(
         Json(ApiErrorBody {
             error: "tier_limit_reached".to_string(),
             message: format!(
-                "Your {} plan allows up to {} {} (you have {}). Upgrade your EpochalQuant plan to add more.",
+                "Your {} plan allows up to {} {} (you have {}). Upgrade your Agon Trade plan to add more.",
                 tier.label(),
                 limit,
                 resource,
@@ -1754,7 +1754,7 @@ fn metadata_is_live(meta: &Value) -> bool {
 }
 
 /// Gate a live (real-money) profile on tier + the durable risk acknowledgement
-/// (set in the main EpochalQuant dashboard, shared via `public.users`).
+/// (set in the main Agon Trade dashboard, shared via `public.users`).
 fn check_live_allowed(
     ent: &UserEntitlement,
 ) -> std::result::Result<(), (StatusCode, Json<ApiErrorBody>)> {
@@ -1766,7 +1766,7 @@ fn check_live_allowed(
     }
     if !ent.risk_acknowledged {
         return Err(tier_forbidden(
-            "Acknowledge the live-trading risk disclosure in your EpochalQuant dashboard before running a live arbitrage bot.",
+            "Acknowledge the live-trading risk disclosure in your Agon Trade dashboard before running a live arbitrage bot.",
         ));
     }
     Ok(())

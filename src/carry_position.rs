@@ -696,7 +696,7 @@ pub fn spawn_carry_manager(
             let now_ms = now_ms();
 
             // 1) Open new carries from the selected portfolio. The selection
-            //    (fused from EpochalQuant_Bot's funding-yield allocator) ranks
+            //    (fused from AgonTrade_Bot's funding-yield allocator) ranks
             //    recommended signals by funding APR, caps the held set, and
             //    splits any configured budget across the top funders.
             let signals =

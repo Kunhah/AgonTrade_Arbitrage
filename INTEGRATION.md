@@ -1,20 +1,20 @@
-# EpochalQuant_Arbitrage
+# AgonTrade_Arbitrage
 
-Standalone Rust microservice (its own Dokploy container) that runs EpochalQuant's
+Standalone Rust microservice (its own Dokploy container) that runs Agon Trade's
 arbitrage strategies: cross-venue spot arbitrage, maker-rebate ("maker-then-hedge")
 arbitrage, and the fused **cash-and-carry** (spot-perp funding) strategy. It was
 incorporated from the former `Arbitrage_Bot` project and rebranded into the
-EpochalQuant stack.
+Agon Trade stack.
 
 ## How it fits the stack
 
 - **Container**: `arbitrage` service in `docker-compose.dokploy.yml`, Axum API on
   `:8090`, `ARB_RUN_MODE=service` (multi-tenant, leader-elected).
-- **Auth**: validates the *same* Ed25519 (EdDSA) session token the EpochalQuant
+- **Auth**: validates the *same* Ed25519 (EdDSA) session token the Agon Trade
   backend issues — `JWT_PUBLIC_SECRET` / `JWT_ISSUER` / `JWT_AUDIENCE`. Reads the
   token from the `Authorization: Bearer` header or the `access_token` cookie. See
   `security/auth.rs`.
-- **Persistence**: the shared EpochalQuant Postgres instance, in a dedicated
+- **Persistence**: the shared Agon Trade Postgres instance, in a dedicated
   `arbitrage` schema (`ARB_PG_SCHEMA`, default `arbitrage`) so its tables never
   collide with the backend's `public` tables. Migrations are embedded and
   idempotent (`database/postgres.rs`). State cache uses Valkey via `REDIS_URL`
@@ -34,7 +34,7 @@ The two prior cash-and-carry implementations were fused into one best-of-both
   amortization and basis penalty, margin/leverage/collateral risk gate, funding
   accrual, and exits on funding flip / APR decay / basis blowout / max hold, with
   restart-safe persistence (`carry_positions` table).
-- **Portfolio allocator** (fused from EpochalQuant_Bot's `funding_yield`):
+- **Portfolio allocator** (fused from AgonTrade_Bot's `funding_yield`):
   `select_carry_portfolio` adds a raw min-funding coin-selection gate, top-funder
   ranking, a held-set cap (`max_symbols`), and equal-share budget deployment
   (`total_budget_usd`).
@@ -78,7 +78,7 @@ distribution without touching the database.
 
 ## Subscription tier limits
 
-The API enforces EpochalQuant subscription tiers (`security/tiers.rs`). The tier
+The API enforces Agon Trade subscription tiers (`security/tiers.rs`). The tier
 is read **authoritatively** from the shared `public.users` row (`tier`,
 `risk_acknowledged`, `enterprise_config`, `tier_expires_at`) via
 `PgClient::lookup_entitlement` — the JWT `tier` claim is only a fail-safe
@@ -102,7 +102,7 @@ Gates (all 403 on breach):
   live profiles require tier + risk ack
 
 Live (real-money) trading additionally requires the durable risk acknowledgement
-the user sets in the main EpochalQuant dashboard (shared `users.risk_acknowledged`).
+the user sets in the main Agon Trade dashboard (shared `users.risk_acknowledged`).
 Enterprise per-org overrides come from `users.enterprise_config`. `GET
 /api/v1/entitlement` returns the tier, caps, and current usage (drives the plan
 banner in the dashboard panel).

@@ -1,7 +1,7 @@
 //! Subscription tier limits for the arbitrage service.
 //!
-//! EpochalQuant gates every paid capability on the user's subscription tier.
-//! This service shares the EpochalQuant Postgres, so the **authoritative** tier
+//! Agon Trade gates every paid capability on the user's subscription tier.
+//! This service shares the Agon Trade Postgres, so the **authoritative** tier
 //! (and the live-trading risk acknowledgement) come from `public.users` — never
 //! from the JWT, which a client could in principle forge. The JWT `tier` claim
 //! is only a fallback when the row can't be read.

@@ -16,9 +16,9 @@
 
 use std::collections::BTreeMap;
 
-use epochalquant_arbitrage::exchanges::bybit_futures::BybitFuturesExchange;
-use epochalquant_arbitrage::exchanges::mexc_futures::MexcFuturesExchange;
-use epochalquant_arbitrage::exchanges::traits::Exchange;
+use agontrade_arbitrage::exchanges::bybit_futures::BybitFuturesExchange;
+use agontrade_arbitrage::exchanges::mexc_futures::MexcFuturesExchange;
+use agontrade_arbitrage::exchanges::traits::Exchange;
 use rust_decimal::Decimal;
 use rust_decimal_macros::dec;
 
