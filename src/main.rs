@@ -53,7 +53,6 @@ fn main() -> Result<()> {
 }
 
 async fn run() -> Result<()> {
-
     match std::env::var("ARB_RUN_MODE")
         .unwrap_or_else(|_| "service".to_string())
         .as_str()
@@ -132,6 +131,58 @@ async fn run() -> Result<()> {
             println!("{}", serde_json::to_string_pretty(&snapshot)?);
             Ok(())
         }
+        // Read-only P2P ad-book discovery across Binance, Bybit and OKX. Needs
+        // no DB or keys. Prints the view for each configured fiat at the
+        // default ticket (P2P_SCREENER_FIATS / P2P_SCREENER_TICKET_USDT).
+        "screen-p2p" => {
+            let screener = epochalquant_arbitrage::p2p_screener::P2pScreener::from_env();
+            let first = screener
+                .screen_once(&epochalquant_arbitrage::p2p_screener::P2pQuery::default())
+                .await;
+            println!("{}", serde_json::to_string_pretty(&first)?);
+            for fiat in screener.config().fiats.iter().skip(1) {
+                let view = screener
+                    .view(&epochalquant_arbitrage::p2p_screener::P2pQuery {
+                        fiat: Some(fiat.clone()),
+                        ..Default::default()
+                    })
+                    .await;
+                println!("{}", serde_json::to_string_pretty(&view)?);
+            }
+            Ok(())
+        }
+        // Read-only funding-rate arbitrage discovery across every perp venue.
+        // Needs no DB or keys; reads a week of funding for the top routes.
+        "screen-funding" => {
+            let view = epochalquant_arbitrage::funding_screener::FundingScreener::from_env()
+                .screen_once(&epochalquant_arbitrage::funding_screener::FundingQuery {
+                    include_unverified: Some(true),
+                    ..Default::default()
+                })
+                .await;
+            println!("{}", serde_json::to_string_pretty(&view)?);
+            Ok(())
+        }
+        // Read-only single-venue triangular loops across the spot venues.
+        "screen-triangular" => {
+            let snapshot =
+                epochalquant_arbitrage::triangular_screener::TriangularScreener::from_env()
+                    .screen_once()
+                    .await;
+            println!("{}", serde_json::to_string_pretty(&snapshot)?);
+            Ok(())
+        }
+        // Read-only DEX-vs-CEX discovery through public DEX aggregators.
+        "screen-dex-cex" => {
+            let snapshot = epochalquant_arbitrage::dex_cex_screener::DexCexScreener::from_env()
+                .screen_once()
+                .await;
+            println!("{}", serde_json::to_string_pretty(&snapshot)?);
+            Ok(())
+        }
+        // Replay a P2P recording (P2P_RECORD_OUT) through the paper engine with
+        // one bot's rules. Needs no DB or network.
+        "backtest-p2p" => epochalquant_arbitrage::p2p_paper::run_backtest_from_env(),
         _ => service::run_from_env().await,
     }
 }

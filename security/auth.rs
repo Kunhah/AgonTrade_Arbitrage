@@ -170,7 +170,7 @@ pub async fn auth_middleware(
                 StatusCode::UNAUTHORIZED,
                 Json(json!({
                     "error": "missing_auth",
-                    "message": "Expected an EpochalQuant Bearer token or access_token session cookie"
+                    "message": "Expected an Agon Trade Bearer token or access_token session cookie"
                 })),
             )
                 .into_response();
@@ -188,7 +188,7 @@ pub async fn auth_middleware(
                 StatusCode::UNAUTHORIZED,
                 Json(json!({
                     "error": "invalid_auth",
-                    "message": "Invalid or expired EpochalQuant session token.",
+                    "message": "Invalid or expired Agon Trade session token.",
                 })),
             )
                 .into_response()

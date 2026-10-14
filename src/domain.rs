@@ -402,6 +402,33 @@ pub fn is_blocking_misconfiguration(reason: &str) -> bool {
     reason.starts_with(MISCONFIGURED_SKIP_PREFIX)
 }
 
+/// Prefix marking an opportunity the bot refused before placing anything:
+/// a risk limit, the kill switch, or the live-mode gate.
+///
+/// Like a misconfiguration, this is evidence about *us*, not the route. A
+/// daily-loss halt rejects every opportunity on every route; scored as
+/// failures, those rejections would bury the routes that were fine and keep
+/// them buried after the halt lifts. Match with [`is_risk_gate_rejection`].
+pub const RISK_GATE_PREFIX: &str = "risk gate:";
+
+/// True when `reason` describes a pre-trade refusal rather than an attempt.
+pub fn is_risk_gate_rejection(reason: &str) -> bool {
+    reason.starts_with(RISK_GATE_PREFIX)
+}
+
+/// Whether a feedback row records an attempt that touched the market. False
+/// for wiring faults and risk-gate refusals, which must not move route
+/// statistics or attempt counters.
+pub fn is_market_evidence(feedback: &ExecutionFeedback) -> bool {
+    !feedback
+        .trade
+        .failure_reason
+        .as_deref()
+        .is_some_and(|reason| {
+            is_blocking_misconfiguration(reason) || is_risk_gate_rejection(reason)
+        })
+}
+
 #[derive(Debug, Clone)]
 pub struct ExecutionFeedback {
     pub path: PathKey,

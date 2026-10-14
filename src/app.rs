@@ -892,8 +892,8 @@ pub fn build_exchanges(config: &BotConfig, shadow: bool) -> Result<Vec<Arc<dyn V
     Ok(exchanges)
 }
 
-/// Background task that publishes the executor's held-positions
-/// snapshot to Redis every few seconds so the dashboard's snapshot
+/// Background task that publishes the executor's held-positions and risk
+/// snapshots to Redis every few seconds so the dashboard's snapshot
 /// reflects current state without the executor needing to push on
 /// every change. Light work - just a `held_positions_snapshot()` call
 /// + one Redis SET - so a frequent cadence is fine.
@@ -912,6 +912,18 @@ fn spawn_held_positions_publisher(
                     let Some(owner) = owner.as_ref() else { continue };
                     let Some(redis) = sinks.redis.as_ref() else { continue };
                     publish_held_positions(&execution, redis, owner).await;
+                    // Same cadence: limits, exposure and halt state move with
+                    // every fill, and the snapshot is one lock and one SET.
+                    if let Err(error) = redis
+                        .record_risk(
+                            &owner.user_id,
+                            &owner.profile_id.to_string(),
+                            &execution.risk_snapshot(),
+                        )
+                        .await
+                    {
+                        warn!(%error, profile_id = %owner.profile_id, "failed to publish risk snapshot");
+                    }
                 }
                 _ = execution.wait_held_journal_change() => {
                     let Some(owner) = owner.as_ref() else { continue };
@@ -1319,22 +1331,42 @@ async fn persist_execution(
                 "error"
             }
             ExecutionStatus::Skipped => "info",
+            // A refusal is the risk controller doing its job, not a fault.
+            ExecutionStatus::Failed
+                if feedback
+                    .trade
+                    .failure_reason
+                    .as_deref()
+                    .is_some_and(crate::domain::is_risk_gate_rejection) =>
+            {
+                "warn"
+            }
             ExecutionStatus::Failed => "error",
         };
+        let message = match feedback
+            .trade
+            .failure_reason
+            .as_deref()
+            .filter(|reason| crate::domain::is_risk_gate_rejection(reason))
+        {
+            Some(reason) => format!(
+                "rejected {} {}\u{2192}{}: {}",
+                feedback.path.symbol,
+                feedback.path.buy_exchange,
+                feedback.path.sell_exchange,
+                reason
+            ),
+            None => format!(
+                "execution {} {} {}\u{2192}{} realized {} bps",
+                status_str,
+                feedback.path.symbol,
+                feedback.path.buy_exchange,
+                feedback.path.sell_exchange,
+                realized
+            ),
+        };
         let _ = redis
-            .record_log(
-                &owner.user_id,
-                Some(&profile_id),
-                level,
-                &format!(
-                    "execution {} {} {}\u{2192}{} realized {} bps",
-                    status_str,
-                    feedback.path.symbol,
-                    feedback.path.buy_exchange,
-                    feedback.path.sell_exchange,
-                    realized
-                ),
-            )
+            .record_log(&owner.user_id, Some(&profile_id), level, &message)
             .await;
     }
     if let (Some(pg), Some(owner)) = (&sinks.pg, owner) {

@@ -60,6 +60,11 @@ pub struct StoredCarryPosition {
     pub accrued_funding_usd: Decimal,
     pub opened_at_ms: i64,
     pub last_accrual_ms: i64,
+    /// 'open' or 'unwinding'.
+    pub status: String,
+    pub close_reason: Option<String>,
+    pub spot_remaining: Decimal,
+    pub perp_remaining: Decimal,
 }
 
 impl StoredCarryPosition {
@@ -85,9 +90,19 @@ impl StoredCarryPosition {
             // settlement-counting accrual then credits only whole funding
             // intervals that actually settled in the gap (at the current rate).
             last_accrual_ms: self.last_accrual_ms,
-            status: CarryPositionStatus::Open,
-            close_reason: None,
+            // An interrupted unwind resumes as Unwinding with its persisted
+            // per-leg residuals, so the retry sends only what's still held
+            // instead of re-closing the full size (which could flip a closed
+            // perp short into a naked long).
+            status: if self.status == "unwinding" {
+                CarryPositionStatus::Unwinding
+            } else {
+                CarryPositionStatus::Open
+            },
+            close_reason: self.close_reason,
             closed_at_ms: None,
+            spot_remaining: self.spot_remaining,
+            perp_remaining: self.perp_remaining,
         }
     }
 }
@@ -490,6 +505,14 @@ impl PgClient {
                 "0014_polymarket_delegations.sql",
                 include_str!("../migrations/0014_polymarket_delegations.sql"),
             ),
+            (
+                "0015_carry_unwind_residuals.sql",
+                include_str!("../migrations/0015_carry_unwind_residuals.sql"),
+            ),
+            (
+                "0016_p2p_paper.sql",
+                include_str!("../migrations/0016_p2p_paper.sql"),
+            ),
         ];
         for (name, sql) in migrations {
             let statements = split_sql_statements(sql);
@@ -611,7 +634,7 @@ impl PgClient {
         .bind(user_uuid)
         .fetch_all(&self.pool)
         .await
-        .context("failed to list EpochalQuant Vault accounts")?;
+        .context("failed to list Agon Trade Vault accounts")?;
 
         let mut out = Vec::with_capacity(rows.len());
         for row in &rows {
@@ -650,7 +673,7 @@ impl PgClient {
         let updated_at_ms: i64 = row.try_get("updated_at_ms")?;
 
         let master = std::env::var("MASTER_ENCRYPTION_KEY")
-            .context("MASTER_ENCRYPTION_KEY is required to use EpochalQuant Vault accounts")?;
+            .context("MASTER_ENCRYPTION_KEY is required to use Agon Trade Vault accounts")?;
         let api_plain = vault_decrypt_user(&self.pool, user_uuid, &api_enc).await?;
         let sec_plain = vault_decrypt_user(&self.pool, user_uuid, &sec_enc).await?;
         let pass_plain = match &pass_enc {
@@ -777,7 +800,7 @@ impl PgClient {
         .bind(account_id)
         .fetch_optional(&self.pool)
         .await
-        .context("failed to fetch EpochalQuant Vault account")?;
+        .context("failed to fetch Agon Trade Vault account")?;
 
         match row {
             Some(row) => Ok(Some(
@@ -1280,6 +1303,199 @@ impl PgClient {
         }))
     }
 
+    // --- P2P paper bots (per-user simulated P2P arbitrage) -----------------
+
+    pub async fn upsert_p2p_paper_bot(&self, bot: &crate::p2p_paper::P2pPaperBot) -> Result<()> {
+        let config =
+            serde_json::to_value(&bot.config).context("failed to serialize p2p bot config")?;
+        sqlx::query(
+            r#"
+            INSERT INTO p2p_paper_bots (bot_id, user_id, name, is_active, config, updated_at)
+            VALUES ($1, $2, $3, $4, $5::jsonb, now())
+            ON CONFLICT (bot_id) DO UPDATE SET
+                name = EXCLUDED.name,
+                is_active = EXCLUDED.is_active,
+                config = EXCLUDED.config,
+                updated_at = now()
+            "#,
+        )
+        .bind(bot.bot_id)
+        .bind(&bot.user_id)
+        .bind(&bot.name)
+        .bind(bot.is_active)
+        .bind(config)
+        .execute(&self.pool)
+        .await
+        .context("failed to upsert p2p paper bot")?;
+        Ok(())
+    }
+
+    pub async fn list_p2p_paper_bots(
+        &self,
+        user_id: &str,
+    ) -> Result<Vec<crate::p2p_paper::P2pPaperBot>> {
+        let rows = sqlx::query(
+            "SELECT bot_id, user_id, name, is_active, config, created_at, updated_at \
+             FROM p2p_paper_bots WHERE user_id = $1 ORDER BY created_at DESC",
+        )
+        .bind(user_id)
+        .fetch_all(&self.pool)
+        .await
+        .context("failed to list p2p paper bots")?;
+        rows.into_iter().map(row_to_p2p_paper_bot).collect()
+    }
+
+    /// Every active P2P paper bot across all users - the runner's work list.
+    pub async fn active_p2p_paper_bots(&self) -> Result<Vec<crate::p2p_paper::P2pPaperBot>> {
+        let rows = sqlx::query(
+            "SELECT bot_id, user_id, name, is_active, config, created_at, updated_at \
+             FROM p2p_paper_bots WHERE is_active = TRUE",
+        )
+        .fetch_all(&self.pool)
+        .await
+        .context("failed to load active p2p paper bots")?;
+        rows.into_iter().map(row_to_p2p_paper_bot).collect()
+    }
+
+    /// One bot scoped to its owner (authorization guard).
+    pub async fn get_p2p_paper_bot(
+        &self,
+        bot_id: Uuid,
+        user_id: &str,
+    ) -> Result<Option<crate::p2p_paper::P2pPaperBot>> {
+        let row = sqlx::query(
+            "SELECT bot_id, user_id, name, is_active, config, created_at, updated_at \
+             FROM p2p_paper_bots WHERE bot_id = $1 AND user_id = $2",
+        )
+        .bind(bot_id)
+        .bind(user_id)
+        .fetch_optional(&self.pool)
+        .await
+        .context("failed to fetch p2p paper bot")?;
+        row.map(row_to_p2p_paper_bot).transpose()
+    }
+
+    pub async fn set_p2p_paper_bot_active(
+        &self,
+        bot_id: Uuid,
+        user_id: &str,
+        is_active: bool,
+    ) -> Result<bool> {
+        let res = sqlx::query(
+            "UPDATE p2p_paper_bots SET is_active = $3, updated_at = now() \
+             WHERE bot_id = $1 AND user_id = $2",
+        )
+        .bind(bot_id)
+        .bind(user_id)
+        .bind(is_active)
+        .execute(&self.pool)
+        .await
+        .context("failed to set p2p paper bot active")?;
+        Ok(res.rows_affected() > 0)
+    }
+
+    /// Delete a bot and, by cascade, its trades (owner-scoped).
+    pub async fn delete_p2p_paper_bot(&self, bot_id: Uuid, user_id: &str) -> Result<bool> {
+        let res = sqlx::query("DELETE FROM p2p_paper_bots WHERE bot_id = $1 AND user_id = $2")
+            .bind(bot_id)
+            .bind(user_id)
+            .execute(&self.pool)
+            .await
+            .context("failed to delete p2p paper bot")?;
+        Ok(res.rows_affected() > 0)
+    }
+
+    /// Clear a bot's trade history so a changed config starts from zero.
+    pub async fn reset_p2p_paper_trades(&self, bot_id: Uuid, user_id: &str) -> Result<u64> {
+        let res = sqlx::query("DELETE FROM p2p_paper_trades WHERE bot_id = $1 AND user_id = $2")
+            .bind(bot_id)
+            .bind(user_id)
+            .execute(&self.pool)
+            .await
+            .context("failed to reset p2p paper trades")?;
+        Ok(res.rows_affected())
+    }
+
+    pub async fn upsert_p2p_paper_trade(
+        &self,
+        bot_id: Uuid,
+        user_id: &str,
+        trade: &crate::p2p_paper::PaperTrade,
+    ) -> Result<()> {
+        let body = serde_json::to_value(trade).context("failed to serialize p2p paper trade")?;
+        sqlx::query(
+            r#"
+            INSERT INTO p2p_paper_trades
+                (trade_id, bot_id, user_id, is_open, pnl_fiat, opened_at, closed_at, trade, updated_at)
+            VALUES ($1, $2, $3, $4, $5, $6, $7, $8::jsonb, now())
+            ON CONFLICT (trade_id) DO UPDATE SET
+                is_open = EXCLUDED.is_open,
+                pnl_fiat = EXCLUDED.pnl_fiat,
+                closed_at = EXCLUDED.closed_at,
+                trade = EXCLUDED.trade,
+                updated_at = now()
+            "#,
+        )
+        .bind(trade.trade_id)
+        .bind(bot_id)
+        .bind(user_id)
+        .bind(trade.is_open())
+        .bind(trade.pnl_fiat)
+        .bind(trade.opened_at)
+        .bind(trade.closed_at)
+        .bind(body)
+        .execute(&self.pool)
+        .await
+        .context("failed to upsert p2p paper trade")?;
+        Ok(())
+    }
+
+    /// A bot's trades still in flight, oldest first - the engine's state.
+    pub async fn open_p2p_paper_trades(
+        &self,
+        bot_id: Uuid,
+    ) -> Result<Vec<crate::p2p_paper::PaperTrade>> {
+        let rows = sqlx::query(
+            "SELECT trade FROM p2p_paper_trades WHERE bot_id = $1 AND is_open = TRUE ORDER BY opened_at",
+        )
+        .bind(bot_id)
+        .fetch_all(&self.pool)
+        .await
+        .context("failed to load open p2p paper trades")?;
+        rows.into_iter()
+            .map(|r| {
+                let body: Value = r.try_get("trade")?;
+                serde_json::from_value(body).context("failed to deserialize p2p paper trade")
+            })
+            .collect()
+    }
+
+    /// A bot's trades, newest first (owner-scoped). `limit` is clamped to
+    /// [1, 2000].
+    pub async fn list_p2p_paper_trades(
+        &self,
+        bot_id: Uuid,
+        user_id: &str,
+        limit: i64,
+    ) -> Result<Vec<crate::p2p_paper::PaperTrade>> {
+        let rows = sqlx::query(
+            "SELECT trade FROM p2p_paper_trades WHERE bot_id = $1 AND user_id = $2 \
+             ORDER BY opened_at DESC LIMIT $3",
+        )
+        .bind(bot_id)
+        .bind(user_id)
+        .bind(limit.clamp(1, 2000))
+        .fetch_all(&self.pool)
+        .await
+        .context("failed to list p2p paper trades")?;
+        rows.into_iter()
+            .map(|r| {
+                let body: Value = r.try_get("trade")?;
+                serde_json::from_value(body).context("failed to deserialize p2p paper trade")
+            })
+            .collect()
+    }
+
     // --- Prediction bots (per-user Polymarket prediction-arb bots) ---------
 
     /// Create or update a prediction bot (upsert by `bot_id`).
@@ -1475,9 +1691,11 @@ impl PgClient {
                 user_id, profile_id, symbol, spot_exchange, perp_exchange,
                 notional_usd, quantity, spot_entry_price, perp_entry_price,
                 leverage, entry_funding_apr_pct, accrued_funding_usd,
-                status, opened_at, last_accrual_at
+                status, opened_at, last_accrual_at, close_reason,
+                spot_remaining, perp_remaining
             ) VALUES (
-                $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, 'open', $13, $14
+                $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15,
+                $16, $17, $18
             )
             RETURNING carry_id
             "#,
@@ -1494,28 +1712,30 @@ impl PgClient {
         .bind(pos.leverage as i32)
         .bind(pos.entry_funding_apr_pct)
         .bind(pos.accrued_funding_usd)
+        .bind(pos.status.as_db_str())
         .bind(opened_at)
         .bind(last_accrual_at)
+        .bind(pos.close_reason.as_deref())
+        .bind(pos.spot_remaining)
+        .bind(pos.perp_remaining)
         .fetch_one(&self.pool)
         .await
         .context("failed to insert carry position")?;
         Ok(row.try_get::<i64, _>("carry_id")?)
     }
 
-    /// Update a carry position's accrued funding and status. When `status` is
-    /// `"closed"`, stamps `closed_at` and records `close_reason`.
+    /// Update a carry position's accrued funding, status, close reason and
+    /// per-leg residuals from its in-memory state. When the status is
+    /// `"closed"`, stamps `closed_at`.
     pub async fn update_carry_position(
         &self,
         user_id: &str,
         profile_id: &str,
         carry_id: i64,
-        accrued_funding_usd: Decimal,
-        last_accrual_ms: i64,
-        status: &str,
-        close_reason: Option<&str>,
+        pos: &crate::carry_position::CarryPosition,
     ) -> Result<()> {
         let last_accrual =
-            DateTime::<Utc>::from_timestamp_millis(last_accrual_ms).unwrap_or_else(Utc::now);
+            DateTime::<Utc>::from_timestamp_millis(pos.last_accrual_ms).unwrap_or_else(Utc::now);
         // Scope by user_id + profile_id (not just the carry_id PK) so a stale or
         // crossed id can never mutate another tenant's row — defense-in-depth
         // matching every other mutation in this file.
@@ -1527,17 +1747,21 @@ impl PgClient {
                 status = $3,
                 close_reason = COALESCE($4, close_reason),
                 closed_at = CASE WHEN $3 = 'closed' THEN now() ELSE closed_at END,
+                spot_remaining = $8,
+                perp_remaining = $9,
                 updated_at = now()
             WHERE carry_id = $5 AND user_id = $6 AND profile_id = $7
             "#,
         )
-        .bind(accrued_funding_usd)
+        .bind(pos.accrued_funding_usd)
         .bind(last_accrual)
-        .bind(status)
-        .bind(close_reason)
+        .bind(pos.status.as_db_str())
+        .bind(pos.close_reason.as_deref())
         .bind(carry_id)
         .bind(user_id)
         .bind(profile_id)
+        .bind(pos.spot_remaining)
+        .bind(pos.perp_remaining)
         .execute(&self.pool)
         .await
         .context("failed to update carry position")?;
@@ -1618,7 +1842,8 @@ impl PgClient {
             .collect()
     }
 
-    /// Load a user/profile's still-open carry positions for restart recovery.
+    /// Load a user/profile's still-live carry positions (open, or mid-unwind
+    /// with residual legs) for restart recovery.
     pub async fn load_open_carry_positions(
         &self,
         user_id: &str,
@@ -1629,9 +1854,12 @@ impl PgClient {
             SELECT carry_id, symbol, spot_exchange, perp_exchange, notional_usd,
                    quantity, spot_entry_price, perp_entry_price, leverage,
                    entry_funding_apr_pct, accrued_funding_usd, opened_at,
-                   COALESCE(last_accrual_at, opened_at) AS last_accrual_at
+                   COALESCE(last_accrual_at, opened_at) AS last_accrual_at,
+                   status, close_reason,
+                   COALESCE(spot_remaining, quantity) AS spot_remaining,
+                   COALESCE(perp_remaining, quantity) AS perp_remaining
             FROM carry_positions
-            WHERE user_id = $1 AND profile_id = $2 AND status = 'open'
+            WHERE user_id = $1 AND profile_id = $2 AND status IN ('open', 'unwinding')
             "#,
         )
         .bind(user_id)
@@ -1660,6 +1888,10 @@ impl PgClient {
                     last_accrual_ms: row
                         .try_get::<DateTime<Utc>, _>("last_accrual_at")?
                         .timestamp_millis(),
+                    status: row.try_get("status")?,
+                    close_reason: row.try_get("close_reason")?,
+                    spot_remaining: row.try_get("spot_remaining")?,
+                    perp_remaining: row.try_get("perp_remaining")?,
                 })
             })
             .collect()
@@ -2173,6 +2405,23 @@ fn row_to_arbitrage_profile(row: sqlx::postgres::PgRow) -> Result<StoredArbitrag
         execution_json: execution.to_string(),
         scoring_json: scoring.to_string(),
         metadata_json: metadata.to_string(),
+        created_at_ms: created.timestamp_millis(),
+        updated_at_ms: updated.timestamp_millis(),
+    })
+}
+
+fn row_to_p2p_paper_bot(row: sqlx::postgres::PgRow) -> Result<crate::p2p_paper::P2pPaperBot> {
+    let config_json: Value = row.try_get("config")?;
+    let config =
+        serde_json::from_value(config_json).context("failed to deserialize p2p bot config")?;
+    let created: DateTime<Utc> = row.try_get("created_at")?;
+    let updated: DateTime<Utc> = row.try_get("updated_at")?;
+    Ok(crate::p2p_paper::P2pPaperBot {
+        bot_id: row.try_get("bot_id")?,
+        user_id: row.try_get("user_id")?,
+        name: row.try_get("name")?,
+        is_active: row.try_get("is_active")?,
+        config,
         created_at_ms: created.timestamp_millis(),
         updated_at_ms: updated.timestamp_millis(),
     })

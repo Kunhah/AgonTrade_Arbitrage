@@ -24,6 +24,23 @@ pub async fn run_from_env() -> Result<()> {
     // serves the dashboard table whether or not any bot is running.
     let perp_spread_screener = crate::perp_spread_screener::PerpSpreadScreener::from_env();
     perp_spread_screener.spawn();
+    // Public P2P ad books (Binance/Bybit/OKX). Signals only - P2P settles by
+    // bank transfer, so nothing here can place an order.
+    let p2p_screener = crate::p2p_screener::P2pScreener::from_env();
+    p2p_screener.spawn();
+    // P2P paper bots replay every scan through each active bot's simulated
+    // lifecycle. Guarded by their own advisory lock, not the trading leader's,
+    // so they run without live trading enabled.
+    if crate::p2p_paper::paper_bots_enabled() {
+        crate::p2p_paper::spawn_paper_runner(pg.clone(), p2p_screener.clone());
+    }
+    // Funding-rate arbitrage across every perp venue (CEX and on-chain).
+    let funding_screener = crate::funding_screener::FundingScreener::from_env();
+    funding_screener.spawn();
+    let triangular_screener = crate::triangular_screener::TriangularScreener::from_env();
+    triangular_screener.spawn();
+    let dex_cex_screener = crate::dex_cex_screener::DexCexScreener::from_env();
+    dex_cex_screener.spawn();
 
     // Two layers of safety against double-trading across replicas:
     //   1. ARB_RUN_PROFILES — operator intent (per Dokploy service)
@@ -128,6 +145,10 @@ pub async fn run_from_env() -> Result<()> {
         stablecoin_screener,
         volatile_screener,
         perp_spread_screener,
+        p2p_screener,
+        funding_screener,
+        triangular_screener,
+        dex_cex_screener,
     };
 
     serve(state, &bind_addr).await

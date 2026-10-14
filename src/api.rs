@@ -18,7 +18,10 @@ use crate::database::{
     CarryPositionRow, ConversionFilter, ConversionRow, PgClient, PredictionOpportunityRow,
     RedisStateClient, TradeFilter, TradeRow, now_ms,
 };
+use crate::dex_cex_screener::DexCexScreener;
+use crate::funding_screener::{FundingQuery, FundingScreener};
 use crate::latency::LatencyMonitor;
+use crate::p2p_screener::{P2pQuery, P2pScreener};
 use crate::perp_spread_screener::PerpSpreadScreener;
 use crate::quote_feed;
 use crate::runtime::UserBotManager;
@@ -28,6 +31,7 @@ use crate::security::{
 };
 use crate::stablecoin_screener::{StablecoinScreener, VolatileScreener};
 use crate::telemetry;
+use crate::triangular_screener::TriangularScreener;
 use crate::user_profiles::{
     ArbitrageProfileResponse, CreateArbitrageProfileRequest, CreateExchangeAccountRequest,
     DecryptedExchangeAccountResponse, ExchangeAccountResponse, RotateCredentialsRequest,
@@ -45,6 +49,10 @@ pub struct ApiState {
     pub stablecoin_screener: StablecoinScreener,
     pub volatile_screener: VolatileScreener,
     pub perp_spread_screener: PerpSpreadScreener,
+    pub p2p_screener: P2pScreener,
+    pub funding_screener: FundingScreener,
+    pub triangular_screener: TriangularScreener,
+    pub dex_cex_screener: DexCexScreener,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -78,6 +86,25 @@ pub async fn serve(state: ApiState, bind_addr: &str) -> Result<()> {
         .route("/stablecoin-screen", get(get_stablecoin_screen))
         .route("/volatile-screen", get(get_volatile_screen))
         .route("/perp-spread-screen", get(get_perp_spread_screen))
+        .route("/p2p-screen", get(get_p2p_screen))
+        .route(
+            "/p2p/bots",
+            get(list_p2p_paper_bots).post(upsert_p2p_paper_bot),
+        )
+        .route("/p2p/bots/:bot_id", delete(delete_p2p_paper_bot))
+        .route(
+            "/p2p/bots/:bot_id/activation",
+            post(set_p2p_paper_bot_activation),
+        )
+        .route(
+            "/p2p/bots/:bot_id/trades",
+            get(list_p2p_paper_trades).delete(reset_p2p_paper_trades),
+        )
+        .route("/funding-screen", get(get_funding_screen))
+        .route("/terminal", get(get_terminal))
+        .route("/terminal/spreads", get(get_terminal_spreads))
+        .route("/triangular-screen", get(get_triangular_screen))
+        .route("/dex-cex-screen", get(get_dex_cex_screen))
         .route("/dex/verify", post(verify_dex_venue))
         .route("/dex/plan", post(plan_dex_venues))
         .route("/entitlement", get(get_entitlement))
@@ -162,6 +189,239 @@ async fn get_perp_spread_screen(
 ) -> ApiResponse<crate::perp_spread_screener::PerpSpreadSnapshot> {
     enforce_limit(&state, &user, "perp_spread_screen", 120).await?;
     Ok(Json(state.perp_spread_screener.latest().await))
+}
+
+/// Latest P2P screen, viewed for one fiat, ticket size and payment method.
+/// The cycle itself is shared; the query only re-ranks the cached ads, so it
+/// costs no outbound request.
+async fn get_p2p_screen(
+    State(state): State<ApiState>,
+    Extension(user): Extension<AuthenticatedUser>,
+    Query(query): Query<P2pQuery>,
+) -> ApiResponse<crate::p2p_screener::P2pView> {
+    enforce_limit(&state, &user, "p2p_screen", 120).await?;
+    Ok(Json(state.p2p_screener.view(&query).await))
+}
+
+async fn list_p2p_paper_bots(
+    State(state): State<ApiState>,
+    Extension(user): Extension<AuthenticatedUser>,
+) -> ApiResponse<Vec<crate::p2p_paper::P2pPaperBot>> {
+    enforce_limit(&state, &user, "list_p2p_paper_bots", 120).await?;
+    let bots = state
+        .pg
+        .list_p2p_paper_bots(&user.user_id)
+        .await
+        .map_err(internal_error)?;
+    Ok(Json(bots))
+}
+
+/// Create or update a P2P paper bot. On update the caller must own it.
+async fn upsert_p2p_paper_bot(
+    State(state): State<ApiState>,
+    Extension(user): Extension<AuthenticatedUser>,
+    Json(req): Json<crate::p2p_paper::P2pPaperBotRequest>,
+) -> ApiResponse<crate::p2p_paper::P2pPaperBot> {
+    enforce_limit(&state, &user, "upsert_p2p_paper_bot", 60).await?;
+    let name = req.name.trim();
+    if name.is_empty() {
+        return Err(bad_request(anyhow::anyhow!("name is required")));
+    }
+    let now = now_ms();
+    let (bot_id, created_at_ms) = match req.bot_id {
+        Some(id) => {
+            let existing = state
+                .pg
+                .get_p2p_paper_bot(id, &user.user_id)
+                .await
+                .map_err(internal_error)?
+                .ok_or_else(|| not_found("p2p paper bot not found"))?;
+            (id, existing.created_at_ms)
+        }
+        None => (Uuid::new_v4(), now),
+    };
+    let bot = crate::p2p_paper::P2pPaperBot {
+        bot_id,
+        user_id: user.user_id.clone(),
+        name: name.chars().take(80).collect(),
+        is_active: req.is_active,
+        config: req.config.sanitized(),
+        created_at_ms,
+        updated_at_ms: now,
+    };
+    state
+        .pg
+        .upsert_p2p_paper_bot(&bot)
+        .await
+        .map_err(internal_error)?;
+    Ok(Json(bot))
+}
+
+async fn set_p2p_paper_bot_activation(
+    State(state): State<ApiState>,
+    Extension(user): Extension<AuthenticatedUser>,
+    Path(bot_id): Path<Uuid>,
+    Json(req): Json<ActivationRequest>,
+) -> ApiResponse<serde_json::Value> {
+    enforce_limit(&state, &user, "p2p_paper_bot_activation", 60).await?;
+    let updated = state
+        .pg
+        .set_p2p_paper_bot_active(bot_id, &user.user_id, req.is_active)
+        .await
+        .map_err(internal_error)?;
+    if !updated {
+        return Err(not_found("p2p paper bot not found"));
+    }
+    Ok(Json(
+        json!({ "bot_id": bot_id, "is_active": req.is_active }),
+    ))
+}
+
+async fn delete_p2p_paper_bot(
+    State(state): State<ApiState>,
+    Extension(user): Extension<AuthenticatedUser>,
+    Path(bot_id): Path<Uuid>,
+) -> ApiResponse<serde_json::Value> {
+    enforce_limit(&state, &user, "delete_p2p_paper_bot", 60).await?;
+    let deleted = state
+        .pg
+        .delete_p2p_paper_bot(bot_id, &user.user_id)
+        .await
+        .map_err(internal_error)?;
+    if !deleted {
+        return Err(not_found("p2p paper bot not found"));
+    }
+    Ok(Json(json!({ "deleted": bot_id })))
+}
+
+#[derive(Debug, Deserialize)]
+struct P2pTradesQuery {
+    limit: Option<i64>,
+}
+
+/// A bot's simulated trades, newest first, with a summary over the same set.
+async fn list_p2p_paper_trades(
+    State(state): State<ApiState>,
+    Extension(user): Extension<AuthenticatedUser>,
+    Path(bot_id): Path<Uuid>,
+    Query(query): Query<P2pTradesQuery>,
+) -> ApiResponse<serde_json::Value> {
+    enforce_limit(&state, &user, "list_p2p_paper_trades", 120).await?;
+    let trades = state
+        .pg
+        .list_p2p_paper_trades(bot_id, &user.user_id, query.limit.unwrap_or(500))
+        .await
+        .map_err(internal_error)?;
+    let summary = crate::p2p_paper::summarize(&trades);
+    Ok(Json(json!({ "summary": summary, "trades": trades })))
+}
+
+/// Wipe a bot's trade history (owner-scoped) so a new config starts clean.
+async fn reset_p2p_paper_trades(
+    State(state): State<ApiState>,
+    Extension(user): Extension<AuthenticatedUser>,
+    Path(bot_id): Path<Uuid>,
+) -> ApiResponse<serde_json::Value> {
+    enforce_limit(&state, &user, "reset_p2p_paper_trades", 30).await?;
+    if state
+        .pg
+        .get_p2p_paper_bot(bot_id, &user.user_id)
+        .await
+        .map_err(internal_error)?
+        .is_none()
+    {
+        return Err(not_found("p2p paper bot not found"));
+    }
+    let removed = state
+        .pg
+        .reset_p2p_paper_trades(bot_id, &user.user_id)
+        .await
+        .map_err(internal_error)?;
+    Ok(Json(json!({ "bot_id": bot_id, "removed": removed })))
+}
+
+/// Latest funding-rate arbitrage screen across every perp venue, filtered by
+/// route kind and the venues the caller can trade on.
+async fn get_funding_screen(
+    State(state): State<ApiState>,
+    Extension(user): Extension<AuthenticatedUser>,
+    Query(query): Query<FundingQuery>,
+) -> ApiResponse<crate::funding_screener::FundingView> {
+    enforce_limit(&state, &user, "funding_screen", 120).await?;
+    Ok(Json(state.funding_screener.view(&query).await))
+}
+
+#[derive(Debug, Deserialize)]
+struct TerminalQuery {
+    /// Assets in the funding matrix, most traded first.
+    assets: Option<usize>,
+}
+
+/// Arbitrage terminal overview: funding matrix, venue health and every
+/// screen's rows in one list. Read-only over the screens' latest cycles.
+async fn get_terminal(
+    State(state): State<ApiState>,
+    Extension(user): Extension<AuthenticatedUser>,
+    Query(query): Query<TerminalQuery>,
+) -> ApiResponse<Value> {
+    enforce_limit(&state, &user, "terminal", 60).await?;
+    let inputs = state.funding_screener.terminal_inputs().await;
+    let (latency, volatile, perp, dex) = tokio::join!(
+        state.latency.snapshot(),
+        state.volatile_screener.latest(),
+        state.perp_spread_screener.latest(),
+        state.dex_cex_screener.latest(),
+    );
+    Ok(Json(crate::terminal::overview(
+        &inputs,
+        &latency,
+        &volatile,
+        &perp,
+        &dex,
+        query.assets.unwrap_or(40).clamp(5, 120),
+        state.funding_screener.history_days(),
+    )))
+}
+
+#[derive(Debug, Deserialize)]
+struct SpreadQuery {
+    asset: String,
+    mode: Option<String>,
+}
+
+/// Venue x venue spread grid for one asset (spot, perp or basis).
+async fn get_terminal_spreads(
+    State(state): State<ApiState>,
+    Extension(user): Extension<AuthenticatedUser>,
+    Query(query): Query<SpreadQuery>,
+) -> ApiResponse<Value> {
+    enforce_limit(&state, &user, "terminal_spreads", 60).await?;
+    let mode = match query.mode.as_deref() {
+        Some("perp") => "perp",
+        Some("basis") => "basis",
+        _ => "spot",
+    };
+    let inputs = state.funding_screener.terminal_inputs().await;
+    Ok(Json(crate::terminal::spreads(&inputs, &query.asset, mode).await))
+}
+
+/// Latest single-venue triangular loops across the spot venues.
+async fn get_triangular_screen(
+    State(state): State<ApiState>,
+    Extension(user): Extension<AuthenticatedUser>,
+) -> ApiResponse<crate::triangular_screener::TriangularSnapshot> {
+    enforce_limit(&state, &user, "triangular_screen", 120).await?;
+    Ok(Json(state.triangular_screener.latest().await))
+}
+
+/// Latest DEX-vs-CEX screen: aggregator quotes on seven EVM chains and Solana
+/// against the best spot venue.
+async fn get_dex_cex_screen(
+    State(state): State<ApiState>,
+    Extension(user): Extension<AuthenticatedUser>,
+) -> ApiResponse<crate::dex_cex_screener::DexCexSnapshot> {
+    enforce_limit(&state, &user, "dex_cex_screen", 120).await?;
+    Ok(Json(state.dex_cex_screener.latest().await))
 }
 
 /// The built-in DEX catalog: which chains, tokens and on-chain venues the
@@ -1721,7 +1981,7 @@ fn tier_limited(
         Json(ApiErrorBody {
             error: "tier_limit_reached".to_string(),
             message: format!(
-                "Your {} plan allows up to {} {} (you have {}). Upgrade your EpochalQuant plan to add more.",
+                "Your {} plan allows up to {} {} (you have {}). Upgrade your Agon Trade plan to add more.",
                 tier.label(),
                 limit,
                 resource,
@@ -1766,7 +2026,7 @@ fn check_live_allowed(
     }
     if !ent.risk_acknowledged {
         return Err(tier_forbidden(
-            "Acknowledge the live-trading risk disclosure in your EpochalQuant dashboard before running a live arbitrage bot.",
+            "Acknowledge the live-trading risk disclosure in your Agon Trade dashboard before running a live arbitrage bot.",
         ));
     }
     Ok(())

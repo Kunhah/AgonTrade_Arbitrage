@@ -153,6 +153,17 @@ pub enum CarryPositionStatus {
     Closed,
 }
 
+impl CarryPositionStatus {
+    /// The `carry_positions.status` value for this state.
+    pub fn as_db_str(self) -> &'static str {
+        match self {
+            Self::Open => "open",
+            Self::Unwinding => "unwinding",
+            Self::Closed => "closed",
+        }
+    }
+}
+
 /// A live (or simulated) cash-and-carry position.
 #[derive(Debug, Clone)]
 pub struct CarryPosition {
@@ -177,12 +188,23 @@ pub struct CarryPosition {
     pub status: CarryPositionStatus,
     pub close_reason: Option<String>,
     pub closed_at_ms: Option<i64>,
+    /// Base quantity still held on the spot leg (long). Equals `quantity`
+    /// while Open; decremented by confirmed sell fills while Unwinding.
+    pub spot_remaining: Decimal,
+    /// Base quantity of the perp short still open. Equals `quantity` while
+    /// Open; decremented by confirmed buy-to-close fills while Unwinding.
+    pub perp_remaining: Decimal,
 }
 
 impl CarryPosition {
     pub fn age_days(&self, now_ms: i64) -> Decimal {
         let ms = (now_ms - self.opened_at_ms).max(0);
         Decimal::from(ms) / dec!(86_400_000)
+    }
+
+    /// True once neither leg holds any residual quantity.
+    pub fn is_flat(&self) -> bool {
+        self.spot_remaining <= Decimal::ZERO && self.perp_remaining <= Decimal::ZERO
     }
 }
 
@@ -223,18 +245,27 @@ impl CarryManager {
             .filter(|p| p.status == CarryPositionStatus::Open)
     }
 
+    /// Positions that still carry exposure: Open plus Unwinding (an unwind in
+    /// progress may hold residual legs). The risk gate counts both, so a stuck
+    /// unwind can't free up collateral/concurrency headroom for a new open.
+    fn live_positions(&self) -> impl Iterator<Item = &CarryPosition> {
+        self.positions
+            .iter()
+            .filter(|p| p.status != CarryPositionStatus::Closed)
+    }
+
     fn open_count(&self) -> usize {
-        self.open_positions().count()
+        self.live_positions().count()
     }
 
     fn open_notional_total(&self) -> Decimal {
-        self.open_positions().map(|p| p.notional_usd).sum()
+        self.live_positions().map(|p| p.notional_usd).sum()
     }
 
-    /// Whether a position with `symbol`+`perp_venue` is already open — we don't
-    /// stack identical carries.
+    /// Whether a position with `symbol`+`perp_venue` is already held (open or
+    /// still unwinding) — we don't stack identical carries.
     fn already_holding(&self, symbol: &Symbol, perp_venue: &ExchangeId) -> bool {
-        self.open_positions()
+        self.live_positions()
             .any(|p| &p.symbol == symbol && &p.perp_venue == perp_venue)
     }
 
@@ -348,6 +379,8 @@ impl CarryManager {
             status: CarryPositionStatus::Open,
             close_reason: None,
             closed_at_ms: None,
+            spot_remaining: quantity,
+            perp_remaining: quantity,
         });
         id
     }
@@ -466,9 +499,42 @@ impl CarryManager {
             .collect()
     }
 
-    /// Transition a position to Closed once both legs are confirmed flat.
-    pub fn mark_closed(&mut self, id: u64, now_ms: i64) {
+    /// Apply confirmed unwind fills to an Unwinding position's residual legs.
+    /// Transitions to Closed only when BOTH legs are confirmed flat; returns
+    /// whether it closed. A zero/partial fill leaves it Unwinding with the
+    /// exact residual so the next retry sends only what's left on each leg.
+    pub fn apply_unwind_fills(
+        &mut self,
+        id: u64,
+        spot_filled: Decimal,
+        perp_filled: Decimal,
+        now_ms: i64,
+    ) -> bool {
+        let Some(pos) = self.position_mut(id) else {
+            return false;
+        };
+        if pos.status != CarryPositionStatus::Unwinding {
+            return pos.status == CarryPositionStatus::Closed;
+        }
+        pos.spot_remaining =
+            (pos.spot_remaining - spot_filled.max(Decimal::ZERO)).max(Decimal::ZERO);
+        pos.perp_remaining =
+            (pos.perp_remaining - perp_filled.max(Decimal::ZERO)).max(Decimal::ZERO);
+        if pos.is_flat() {
+            pos.status = CarryPositionStatus::Closed;
+            pos.closed_at_ms = Some(now_ms);
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Close a position that never placed real legs (observe-only mode), so
+    /// there is nothing to unwind.
+    pub fn close_without_legs(&mut self, id: u64, now_ms: i64) {
         if let Some(pos) = self.position_mut(id) {
+            pos.spot_remaining = Decimal::ZERO;
+            pos.perp_remaining = Decimal::ZERO;
             pos.status = CarryPositionStatus::Closed;
             pos.closed_at_ms = Some(now_ms);
         }
@@ -580,54 +646,65 @@ pub async fn open_carry_legs(
     }
 }
 
-/// Close both legs: sell the spot, buy-to-close the perp short. Best-effort on
-/// each leg — returns an error listing whichever leg(s) didn't unwind so the
-/// caller can alert on residual exposure.
+/// Per-leg outcome of one unwind attempt. `*_filled` is the base quantity the
+/// venue actually confirmed (IOC fills can be zero or partial even when the
+/// order call succeeds); `errors` lists legs that failed outright.
+#[derive(Debug, Clone, Default)]
+pub struct UnwindFills {
+    pub spot_filled: Decimal,
+    pub perp_filled: Decimal,
+    pub errors: Vec<String>,
+}
+
+/// One unwind attempt: sell `spot_qty` of spot and buy-to-close `perp_qty` of
+/// the perp short. A leg with nothing left is skipped — re-sending a perp buy
+/// for a short that's already closed would open a naked LONG. Returns the
+/// confirmed fills per leg (capped at the requested size); the caller only
+/// treats the position as flat once both residuals reach zero.
 pub async fn close_carry_legs(
     spot: &Arc<dyn Venue>,
     perp: &Arc<dyn Venue>,
     symbol: &Symbol,
-    quantity: Decimal,
+    spot_qty: Decimal,
+    perp_qty: Decimal,
     slip_bps: Decimal,
-) -> Result<()> {
-    let mut errors = Vec::new();
-    match spot.latest_quote(symbol) {
-        Some(q) => {
-            if let Err(e) = spot
+) -> UnwindFills {
+    let mut out = UnwindFills::default();
+    if spot_qty > Decimal::ZERO {
+        match spot.latest_quote(symbol) {
+            Some(q) => match spot
                 .place_order(VenueOrderRequest {
                     symbol: symbol.clone(),
                     side: Side::Sell,
-                    quantity,
+                    quantity: spot_qty,
                     limit_price: slip(q.best_bid, slip_bps, false),
                 })
                 .await
             {
-                errors.push(format!("spot sell: {e}"));
-            }
+                Ok(ack) => out.spot_filled = ack.quantity.clamp(Decimal::ZERO, spot_qty),
+                Err(e) => out.errors.push(format!("spot sell: {e}")),
+            },
+            None => out.errors.push("no spot quote to close".to_string()),
         }
-        None => errors.push("no spot quote to close".to_string()),
     }
-    match perp.latest_quote(symbol) {
-        Some(q) => {
-            if let Err(e) = perp
+    if perp_qty > Decimal::ZERO {
+        match perp.latest_quote(symbol) {
+            Some(q) => match perp
                 .place_order(VenueOrderRequest {
                     symbol: symbol.clone(),
                     side: Side::Buy,
-                    quantity,
+                    quantity: perp_qty,
                     limit_price: slip(q.best_ask, slip_bps, true),
                 })
                 .await
             {
-                errors.push(format!("perp buy-to-close: {e}"));
-            }
+                Ok(ack) => out.perp_filled = ack.quantity.clamp(Decimal::ZERO, perp_qty),
+                Err(e) => out.errors.push(format!("perp buy-to-close: {e}")),
+            },
+            None => out.errors.push("no perp quote to close".to_string()),
         }
-        None => errors.push("no perp quote to close".to_string()),
     }
-    if errors.is_empty() {
-        Ok(())
-    } else {
-        Err(anyhow!("carry close incomplete: {}", errors.join("; ")))
-    }
+    out
 }
 
 /// DB persistence handle for the carry manager: the Postgres client plus the
@@ -771,134 +848,97 @@ pub fn spawn_carry_manager(
             manager.evaluate_exits(&funding, now_ms);
 
             // 4) Unwind every position currently Unwinding — the ones just
-            //    flagged plus any whose previous unwind failed. A position is
-            //    only marked Closed (and persisted as such) once BOTH legs are
-            //    confirmed flat; a failed/partial unwind stays Unwinding (its DB
-            //    row stays 'open') and is retried next tick instead of being
+            //    flagged plus any whose previous unwind failed or only partly
+            //    filled. Each attempt sends only the residual on each leg, and a
+            //    position is only marked Closed once BOTH residuals are
+            //    confirmed zero by actual fills. Anything short of that stays
+            //    Unwinding (persisted as 'unwinding' with its residuals, so it
+            //    survives a restart) and is retried next tick instead of being
             //    abandoned as silent naked exposure.
             for id in manager.unwinding_ids() {
                 // Collect the position's facts before any await.
-                let Some((
-                    symbol,
-                    spot_id,
-                    perp_id,
-                    quantity,
-                    accrued,
-                    last_accrual,
-                    reason,
-                    db_id,
-                )) = manager.position_mut(id).map(|p| {
-                    (
-                        p.symbol.clone(),
-                        p.spot_venue.clone(),
-                        p.perp_venue.clone(),
-                        p.quantity,
-                        p.accrued_funding_usd,
-                        p.last_accrual_ms,
-                        p.close_reason.clone().unwrap_or_default(),
-                        p.db_id,
-                    )
-                })
+                let Some((symbol, spot_id, perp_id, spot_rem, perp_rem)) =
+                    manager.position_mut(id).map(|p| {
+                        (
+                            p.symbol.clone(),
+                            p.spot_venue.clone(),
+                            p.perp_venue.clone(),
+                            p.spot_remaining,
+                            p.perp_remaining,
+                        )
+                    })
                 else {
                     continue;
                 };
 
-                let unwound = if execute {
+                let closed = if execute {
                     match (find_venue(&venues, &spot_id), find_venue(&venues, &perp_id)) {
                         (Some(spot), Some(perp)) => {
-                            match close_carry_legs(spot, perp, &symbol, quantity, slip_bps).await {
-                                Ok(()) => true,
-                                Err(error) => {
-                                    warn!(target: "carry_manager", id, ?error, "carry unwind incomplete — RESIDUAL EXPOSURE, will retry next tick");
-                                    false
-                                }
+                            let fills =
+                                close_carry_legs(spot, perp, &symbol, spot_rem, perp_rem, slip_bps)
+                                    .await;
+                            let closed = manager.apply_unwind_fills(
+                                id,
+                                fills.spot_filled,
+                                fills.perp_filled,
+                                now_ms,
+                            );
+                            if !closed {
+                                let (spot_left, perp_left) = manager
+                                    .position_mut(id)
+                                    .map(|p| (p.spot_remaining, p.perp_remaining))
+                                    .unwrap_or((spot_rem, perp_rem));
+                                warn!(
+                                    target: "carry_manager",
+                                    id,
+                                    symbol = %symbol,
+                                    spot_residual = %spot_left,
+                                    perp_short_residual = %perp_left,
+                                    errors = ?fills.errors,
+                                    "carry unwind incomplete — RESIDUAL EXPOSURE, will retry next tick"
+                                );
                             }
+                            closed
                         }
                         // A venue handle we can't resolve right now: do NOT claim
                         // the legs are flat — leave Unwinding and retry.
                         _ => {
-                            warn!(target: "carry_manager", id, "carry unwind: venue handle missing — will retry");
+                            warn!(target: "carry_manager", id, spot_residual = %spot_rem, perp_short_residual = %perp_rem, "carry unwind: venue handle missing — RESIDUAL EXPOSURE, will retry");
                             false
                         }
                     }
                 } else {
                     // Observe-only: no real legs were ever placed, nothing to
                     // unwind — safe to treat as flat.
+                    manager.close_without_legs(id, now_ms);
                     true
                 };
 
-                if !unwound {
-                    // Keep it Unwinding (DB stays 'open'); retried next tick.
-                    continue;
+                if let Some(p) = &persist {
+                    persist_position(p, &mut manager, id).await;
                 }
-
-                manager.mark_closed(id, now_ms);
-                if let (Some(p), Some(db_id)) = (&persist, db_id) {
-                    if let Err(error) =
-                        p.pg.update_carry_position(
-                            &p.user_id,
-                            &p.profile_id,
-                            db_id,
-                            accrued,
-                            last_accrual,
-                            "closed",
-                            Some(&reason),
-                        )
-                        .await
-                    {
-                        warn!(target: "carry_manager", id, ?error, "failed to persist carry close");
+                if closed {
+                    if let Some(pos) = manager.position_mut(id) {
+                        info!(target: "carry_manager", id, symbol = %symbol, accrued_funding_usd = %pos.accrued_funding_usd.round_dp(4), reason = %pos.close_reason.clone().unwrap_or_default(), "carry CLOSED");
                     }
                 }
-                info!(target: "carry_manager", id, symbol = %symbol, accrued_funding_usd = %accrued.round_dp(4), %reason, "carry CLOSED");
             }
 
             // 5) Persist accrual + log book summary.
-            let open_ids: Vec<(u64, Option<i64>, Decimal, i64)> = manager
+            let open_ids: Vec<(u64, Decimal)> = manager
                 .open_positions()
-                .map(|p| (p.id, p.db_id, p.accrued_funding_usd, p.last_accrual_ms))
+                .map(|p| (p.id, p.accrued_funding_usd))
                 .collect();
             if let Some(p) = &persist {
-                for (id, db_id, accrued, last_accrual) in &open_ids {
-                    match db_id {
-                        Some(db_id) => {
-                            let _ =
-                                p.pg.update_carry_position(
-                                    &p.user_id,
-                                    &p.profile_id,
-                                    *db_id,
-                                    *accrued,
-                                    *last_accrual,
-                                    "open",
-                                    None,
-                                )
-                                .await;
-                        }
-                        // A position whose initial INSERT failed is still live
-                        // and accruing in memory but invisible to restart
-                        // recovery. Retry the insert here every tick until it
-                        // lands so we never silently lose track of real exposure.
-                        None => {
-                            if let Some(pos) = manager.position_mut(*id) {
-                                match p
-                                    .pg
-                                    .insert_carry_position(&p.user_id, &p.profile_id, pos)
-                                    .await
-                                {
-                                    Ok(new_db_id) => {
-                                        pos.db_id = Some(new_db_id);
-                                        info!(target: "carry_manager", id = *id, db_id = new_db_id, "persisted previously-unsaved carry position on retry");
-                                    }
-                                    Err(error) => {
-                                        warn!(target: "carry_manager", id = *id, ?error, "carry position still unpersisted; will retry next tick")
-                                    }
-                                }
-                            }
-                        }
-                    }
+                // Also retries the INSERT for any position whose initial insert
+                // failed, so live exposure never stays invisible to restart
+                // recovery.
+                for (id, _) in &open_ids {
+                    persist_position(p, &mut manager, *id).await;
                 }
             }
             if !open_ids.is_empty() {
-                let total_accrued: Decimal = open_ids.iter().map(|(_, _, a, _)| *a).sum();
+                let total_accrued: Decimal = open_ids.iter().map(|(_, a)| *a).sum();
                 info!(
                     target: "carry_manager",
                     open_positions = open_ids.len(),
@@ -909,6 +949,38 @@ pub fn spawn_carry_manager(
             }
         }
     })
+}
+
+/// Write an Unwinding/Closed position's state to the DB: status, close
+/// reason and per-leg residuals. Inserts first if the row was never persisted
+/// (so a stuck unwind is never invisible to restart recovery).
+async fn persist_position(p: &CarryPersistence, manager: &mut CarryManager, id: u64) {
+    let Some(pos) = manager.position_mut(id) else {
+        return;
+    };
+    let db_id = match pos.db_id {
+        Some(db_id) => db_id,
+        None => match p
+            .pg
+            .insert_carry_position(&p.user_id, &p.profile_id, pos)
+            .await
+        {
+            Ok(db_id) => {
+                pos.db_id = Some(db_id);
+                db_id
+            }
+            Err(error) => {
+                warn!(target: "carry_manager", id, ?error, "failed to persist carry position; will retry next tick");
+                return;
+            }
+        },
+    };
+    if let Err(error) =
+        p.pg.update_carry_position(&p.user_id, &p.profile_id, db_id, pos)
+            .await
+    {
+        warn!(target: "carry_manager", id, status = ?pos.status, ?error, "failed to persist carry position state");
+    }
 }
 
 /// Current wall-clock in epoch-ms. Isolated so tests pass fixed timestamps.
@@ -1106,9 +1178,181 @@ mod tests {
         assert_eq!(m.unwinding_ids(), vec![1]);
 
         // Only once the legs are confirmed flat does it become Closed.
-        m.mark_closed(1, 7_200_000);
+        let qty = m.positions[0].quantity;
+        assert!(m.apply_unwind_fills(1, qty, qty, 7_200_000));
         assert!(m.unwinding_ids().is_empty());
         assert_eq!(m.positions[0].status, CarryPositionStatus::Closed);
         assert_eq!(m.positions[0].closed_at_ms, Some(7_200_000));
+    }
+
+    fn flagged_for_unwind() -> CarryManager {
+        let mut m = CarryManager::new(CarryManagerConfig::default());
+        m.open(&recommended_opp(), dec!(100), dec!(100), 0);
+        let cache = FundingCache::new();
+        cache.insert(reading(dec!(-0.0001), dec!(100), dec!(100)));
+        m.evaluate_exits(&cache, 3_600_000);
+        m
+    }
+
+    #[test]
+    fn failed_perp_close_keeps_short_residual_and_stays_unwinding() {
+        // Spot sold, perp buy-to-close failed: the short is still live, so the
+        // position must NOT close — this was the naked-perp bug.
+        let mut m = flagged_for_unwind();
+        let qty = m.positions[0].quantity;
+        assert!(!m.apply_unwind_fills(1, qty, Decimal::ZERO, 7_200_000));
+        let pos = &m.positions[0];
+        assert_eq!(pos.status, CarryPositionStatus::Unwinding);
+        assert_eq!(pos.spot_remaining, Decimal::ZERO);
+        assert_eq!(pos.perp_remaining, qty);
+        assert_eq!(pos.closed_at_ms, None);
+    }
+
+    #[test]
+    fn partial_unwind_fills_accumulate_until_flat() {
+        let mut m = flagged_for_unwind();
+        let qty = m.positions[0].quantity; // 1.0 at $100 / $100
+        let half = qty / dec!(2);
+        assert!(!m.apply_unwind_fills(1, half, half, 1));
+        assert_eq!(m.positions[0].perp_remaining, half);
+        // Over-reported fill can't drive the residual negative.
+        assert!(m.apply_unwind_fills(1, qty, half, 2));
+        assert_eq!(m.positions[0].spot_remaining, Decimal::ZERO);
+        assert_eq!(m.positions[0].status, CarryPositionStatus::Closed);
+    }
+
+    #[test]
+    fn unwinding_position_still_counts_against_risk_gate() {
+        // A stuck unwind still holds exposure: it must block a re-open of the
+        // same carry and keep consuming the collateral budget.
+        let m = flagged_for_unwind();
+        assert_eq!(m.open_positions().count(), 0);
+        let reason = m.risk_refusal(&recommended_opp()).expect("must refuse");
+        assert!(reason.contains("already holding"), "{reason}");
+        assert_eq!(m.open_notional_total(), m.positions[0].notional_usd);
+    }
+
+    /// Venue whose fills are scripted per call and which records every order
+    /// it was sent.
+    struct ScriptedVenue {
+        id: ExchangeId,
+        fees: crate::domain::TradingFees,
+        symbols: Vec<Symbol>,
+        fills: std::sync::Mutex<std::collections::VecDeque<Result<Decimal>>>,
+        sent: std::sync::Mutex<Vec<(Side, Decimal)>>,
+    }
+
+    impl ScriptedVenue {
+        fn new(id: &str, fills: Vec<Result<Decimal>>) -> Arc<Self> {
+            Arc::new(Self {
+                id: ExchangeId::new(id),
+                fees: crate::domain::TradingFees {
+                    taker_bps: dec!(5),
+                    maker_bps: dec!(2),
+                },
+                symbols: vec![Symbol::new("BTC/USDT")],
+                fills: std::sync::Mutex::new(fills.into()),
+                sent: std::sync::Mutex::new(Vec::new()),
+            })
+        }
+        fn sent(&self) -> Vec<(Side, Decimal)> {
+            self.sent.lock().unwrap().clone()
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl Venue for ScriptedVenue {
+        fn id(&self) -> &ExchangeId {
+            &self.id
+        }
+        fn fees(&self) -> &crate::domain::TradingFees {
+            &self.fees
+        }
+        fn symbols(&self) -> &[Symbol] {
+            &self.symbols
+        }
+        fn latest_quote(&self, symbol: &Symbol) -> Option<crate::domain::Quote> {
+            Some(crate::domain::Quote {
+                exchange: self.id.clone(),
+                symbol: symbol.clone(),
+                best_bid: dec!(100),
+                best_ask: dec!(100),
+                bid_size: dec!(1000),
+                ask_size: dec!(1000),
+                observed_at: Instant::now(),
+            })
+        }
+        async fn stream_quotes(
+            &self,
+            _tx: tokio::sync::mpsc::Sender<crate::domain::MarketEvent>,
+        ) -> Result<()> {
+            Ok(())
+        }
+        async fn place_order(&self, order: VenueOrderRequest) -> Result<crate::domain::OrderAck> {
+            self.sent.lock().unwrap().push((order.side, order.quantity));
+            let filled = self
+                .fills
+                .lock()
+                .unwrap()
+                .pop_front()
+                .unwrap_or_else(|| Err(anyhow!("no scripted fill")))?;
+            Ok(crate::domain::OrderAck {
+                exchange: self.id.clone(),
+                symbol: order.symbol,
+                side: order.side,
+                quantity: filled,
+                executed_price: dec!(100),
+            })
+        }
+        async fn balances(&self) -> Result<Vec<crate::domain::Balance>> {
+            Ok(vec![])
+        }
+    }
+
+    #[tokio::test]
+    async fn unwind_retry_sends_only_residual_and_never_rebuys_closed_perp() {
+        let mut m = flagged_for_unwind();
+        let qty = m.positions[0].quantity;
+        let symbol = m.positions[0].symbol.clone();
+        // Attempt 1: spot fills fully; perp IOC "succeeds" but fills zero.
+        // Attempt 2: perp fills the residual.
+        let spot_v = ScriptedVenue::new("spot", vec![Ok(qty)]);
+        let perp_v = ScriptedVenue::new("perp", vec![Ok(Decimal::ZERO), Ok(qty)]);
+        let spot: Arc<dyn Venue> = spot_v.clone();
+        let perp: Arc<dyn Venue> = perp_v.clone();
+
+        let f = close_carry_legs(&spot, &perp, &symbol, qty, qty, dec!(10)).await;
+        assert!(!m.apply_unwind_fills(1, f.spot_filled, f.perp_filled, 1));
+        assert_eq!(m.positions[0].status, CarryPositionStatus::Unwinding);
+
+        let (s_rem, p_rem) = (m.positions[0].spot_remaining, m.positions[0].perp_remaining);
+        let f = close_carry_legs(&spot, &perp, &symbol, s_rem, p_rem, dec!(10)).await;
+        assert!(f.errors.is_empty(), "{:?}", f.errors);
+        assert!(m.apply_unwind_fills(1, f.spot_filled, f.perp_filled, 2));
+
+        // Spot was sold exactly once; the perp got two buy-to-close attempts
+        // for the residual only — never more than the short it held.
+        assert_eq!(spot_v.sent(), vec![(Side::Sell, qty)]);
+        assert_eq!(perp_v.sent(), vec![(Side::Buy, qty), (Side::Buy, qty)]);
+    }
+
+    #[tokio::test]
+    async fn closed_perp_leg_is_skipped_on_retry() {
+        // Perp closed, spot sell errored: the retry must not touch the perp
+        // (a buy there would open a naked long).
+        let qty = dec!(1);
+        let symbol = Symbol::new("BTC/USDT");
+        let spot_v = ScriptedVenue::new("spot", vec![Err(anyhow!("rejected")), Ok(qty)]);
+        let perp_v = ScriptedVenue::new("perp", vec![Ok(qty)]);
+        let spot: Arc<dyn Venue> = spot_v.clone();
+        let perp: Arc<dyn Venue> = perp_v.clone();
+
+        let f = close_carry_legs(&spot, &perp, &symbol, qty, qty, dec!(10)).await;
+        assert_eq!((f.spot_filled, f.perp_filled), (Decimal::ZERO, qty));
+        assert_eq!(f.errors.len(), 1);
+
+        let f = close_carry_legs(&spot, &perp, &symbol, qty, Decimal::ZERO, dec!(10)).await;
+        assert_eq!(f.spot_filled, qty);
+        assert_eq!(perp_v.sent().len(), 1);
     }
 }

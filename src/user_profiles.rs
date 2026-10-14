@@ -154,9 +154,17 @@ pub struct ProfileExchangeRequest {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ProfileExecutionRequest {
     pub max_concurrent_executions: usize,
-    /// Taker (default) or Maker. Maker mode routes opportunities through the
-    /// post-only maker-then-hedge path. Absent -> Taker (existing behaviour).
-    #[serde(default)]
+    /// Maker or Taker. Maker mode routes opportunities through the post-only
+    /// maker-then-hedge path, and is what the dashboard picks for every new
+    /// bot.
+    ///
+    /// Absent -> Taker, deliberately *not*
+    /// [`crate::config::ExecutionStyle::default()`] (which is Maker). Stored
+    /// profile JSON that predates this field belongs to bots that have been
+    /// running as takers; inheriting the new default would silently restyle
+    /// someone else's live bot. New profiles always carry an explicit style,
+    /// so this only ever applies to that legacy JSON.
+    #[serde(default = "legacy_execution_style")]
     pub execution_style: crate::config::ExecutionStyle,
     /// How long (ms) a resting maker order may sit before it's cancelled.
     /// Only used in Maker mode. Default 1500 - short, since the cross-venue
@@ -396,6 +404,15 @@ fn default_hold_stop_loss_bps() -> Decimal {
 
 fn default_maker_ttl_ms() -> u64 {
     1500
+}
+
+/// Execution style for stored profile JSON that has no `execution_style` at
+/// all. Those rows predate the field and belong to taker bots, so they keep
+/// Taker even though [`crate::config::ExecutionStyle::default()`] is now
+/// Maker; a saved bot must never change how it trades because the default
+/// moved.
+fn legacy_execution_style() -> crate::config::ExecutionStyle {
+    crate::config::ExecutionStyle::Taker
 }
 
 fn default_maker_edge_exit_buffer_bps() -> Decimal {
@@ -1162,6 +1179,30 @@ mod execution_validation_tests {
             .expect("taker grid must validate");
         validate_delayed_execution(&grid_execution("maker", false))
             .expect("maker grid must validate");
+    }
+
+    /// Maker is the default style for anything that doesn't name one, but
+    /// profile JSON stored before `execution_style` existed belongs to bots
+    /// that have always crossed the spread. A plain `#[serde(default)]` here
+    /// would restyle those bots the moment the default moved, so the absent
+    /// case is pinned to Taker on purpose.
+    #[test]
+    fn profile_json_without_an_execution_style_stays_taker() {
+        assert_eq!(
+            crate::config::ExecutionStyle::default(),
+            crate::config::ExecutionStyle::Maker
+        );
+
+        let mut raw =
+            serde_json::to_value(grid_execution("taker", false)).expect("fixture must serialize");
+        raw.as_object_mut()
+            .expect("fixture is an object")
+            .remove("execution_style")
+            .expect("fixture carries a style to remove");
+
+        let legacy: ProfileExecutionRequest =
+            serde_json::from_value(raw).expect("legacy JSON must still deserialize");
+        assert_eq!(legacy.execution_style, crate::config::ExecutionStyle::Taker);
     }
 
     /// The volatile delayed entry really is taker-only: it is dispatched from

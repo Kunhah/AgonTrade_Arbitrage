@@ -572,14 +572,23 @@ impl ExchangeVenueConfig {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum ExecutionStyle {
-    /// Cross-venue taker IOC pair - the original behaviour and the default
-    /// for every profile that doesn't explicitly opt into maker mode.
+    /// Maker-then-hedge: rest a post-only order on the cheaper-to-make venue
+    /// and hedge the fill as a taker on the other. The default style, because
+    /// it pays one taker fee and one slippage cushion instead of two and earns
+    /// the resting venue's spread instead of paying it - it clears every gap
+    /// Taker clears and more, and it is the only style that clears fees on
+    /// tight stablecoin spreads. The trade-off is fill rate: the resting leg
+    /// only fills when flow trades through it.
+    ///
+    /// Being the `Default` only affects code and configs that never name a
+    /// style. Profiles already stored by the dashboard keep the style they
+    /// were saved with - see `ProfileExecutionRequest::execution_style`.
     #[default]
-    Taker,
-    /// Maker-then-hedge: rest a post-only order on the cheaper-to-make
-    /// venue and hedge the fill as a taker on the other. The only style
-    /// that clears fees on tight stablecoin spreads.
     Maker,
+    /// Cross-venue taker IOC pair - the original behaviour. Crosses the spread
+    /// on both legs, so every gap has to clear two taker fees; in exchange it
+    /// fills whenever the gap is real, with no queue risk.
+    Taker,
     /// Single-venue triangular cycles: three sequential taker IOCs on one
     /// venue (see [`crate::domain::ExecutionPlan::Triangular`]). The cycle
     /// definitions live in [`ExecutionConfig::triangles`].
@@ -855,7 +864,7 @@ impl Default for DelayedExitConfig {
 #[derive(Debug, Clone)]
 pub struct ExecutionConfig {
     pub max_concurrent_executions: usize,
-    /// Taker (default) or Maker. Maker mode makes the strategy emit
+    /// Maker (default) or Taker. Maker mode makes the strategy emit
     /// [`crate::domain::ExecutionPlan::MakerThenHedge`] opportunities and
     /// routes them through the executor's resting-order path.
     pub execution_style: ExecutionStyle,

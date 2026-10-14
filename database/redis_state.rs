@@ -45,6 +45,12 @@ pub struct SnapshotEntry {
     /// a pair isn't trading (spread too thin, below breakeven, never crosses).
     #[serde(default)]
     pub near_misses: Vec<NearMissEntry>,
+    /// Each running bot's risk state keyed by profile_id: limits and how much
+    /// of each is used, exposure by symbol and venue, routes cooling down,
+    /// and any halt in force. Absent for a bot that hasn't published within
+    /// [`RISK_SNAPSHOT_TTL_SECS`], so a stopped bot doesn't show a stale halt.
+    #[serde(default)]
+    pub risk: std::collections::HashMap<String, crate::risk::RiskSnapshot>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -219,6 +225,9 @@ const LIST_CAP_DEFAULT: isize = 100;
 /// isn't trading, so more history is useful and the volume is bounded by the
 /// per-symbol record throttle anyway.
 const NEAR_MISS_CAP: isize = 500;
+/// The bot republishes its risk snapshot every couple of seconds; one that
+/// hasn't for this long has stopped, and its last halt no longer applies.
+const RISK_SNAPSHOT_TTL_SECS: u64 = 30;
 
 /// Drain the quote buffer into Redis on a fixed interval.
 ///
@@ -346,6 +355,26 @@ impl RedisStateClient {
             .set(durable_key, &encoded)
             .await
             .context("redis set profile held_positions journal")?;
+        Ok(())
+    }
+
+    /// Publish one bot's risk snapshot. Short-lived on purpose: see
+    /// [`RISK_SNAPSHOT_TTL_SECS`].
+    pub async fn record_risk(
+        &self,
+        user_id: &str,
+        profile_id: &str,
+        snapshot: &crate::risk::RiskSnapshot,
+    ) -> Result<()> {
+        let mut conn = self.conn.clone();
+        let _: () = conn
+            .set_ex(
+                format!("state:{user_id}:profile:{profile_id}:risk"),
+                serde_json::to_string(snapshot)?,
+                RISK_SNAPSHOT_TTL_SECS,
+            )
+            .await
+            .context("redis set risk snapshot")?;
         Ok(())
     }
 
@@ -510,6 +539,17 @@ impl RedisStateClient {
         profile_id: Option<&str>,
         feedback: &ExecutionFeedback,
     ) -> Result<()> {
+        // A risk-gate refusal placed nothing. Listed as an execution it would
+        // read as a failed trade in the dashboard's fill and failure rates; the
+        // activity log and the risk snapshot carry it instead.
+        if feedback
+            .trade
+            .failure_reason
+            .as_deref()
+            .is_some_and(crate::domain::is_risk_gate_rejection)
+        {
+            return Ok(());
+        }
         let mut conn = self.conn.clone();
         let status_str = match feedback.status {
             ExecutionStatus::Success => "success",
@@ -543,7 +583,9 @@ impl RedisStateClient {
         // Skipped (IOC didn't cross) and BuyOnlyHeld are not bot failures, see
         // OpportunityScorer::record. They get their own activity-log rows but don't
         // bump attempt/outcome counters.
+        // Risk-gate refusals and wiring faults never reached a venue either.
         let counter = match feedback.status {
+            _ if !crate::domain::is_market_evidence(feedback) => None,
             ExecutionStatus::Success => Some("execution_successes"),
             ExecutionStatus::BuyOnlyHedged | ExecutionStatus::SellOnlyHedged => {
                 Some("hedged_failures")
@@ -756,6 +798,8 @@ impl RedisStateClient {
         // Totals are read for every profile whatever the filter: they are a
         // handful of counters each and the bot list renders all of them. Only
         // the two unbounded scroll-back lists are scoped.
+        let mut risk: std::collections::HashMap<String, crate::risk::RiskSnapshot> =
+            std::collections::HashMap::new();
         let mut profile_totals: std::collections::HashMap<String, Totals> =
             std::collections::HashMap::new();
         if !profile_ids.is_empty() {
@@ -772,7 +816,10 @@ impl RedisStateClient {
             };
             let mut profile_pipe = redis::pipe();
             for profile_id in &profile_ids {
-                profile_pipe.hgetall(format!("state:{user_id}:profile:{profile_id}:totals"));
+                profile_pipe
+                    .hgetall(format!("state:{user_id}:profile:{profile_id}:totals"))
+                    // Small, and the bot list shows every bot's halt state.
+                    .get(format!("state:{user_id}:profile:{profile_id}:risk"));
                 if wanted(profile_id) {
                     profile_pipe
                         // Each bot keeps its own `NEAR_MISS_CAP` history, so a
@@ -794,7 +841,7 @@ impl RedisStateClient {
                 .await
                 .context("redis pipeline profile snapshot")?;
 
-            // A filtered request queues one reply for most profiles and three
+            // A filtered request queues two replies for most profiles and four
             // for the selected one, so the cursor advances by what was actually
             // asked for rather than a fixed stride.
             let mut cursor = 0usize;
@@ -821,6 +868,14 @@ impl RedisStateClient {
                         hard_failures: map.get("hard_failures").copied().unwrap_or(0) as u64,
                     },
                 );
+                if let Some(reply) = replies.get(cursor) {
+                    let raw: Option<String> =
+                        redis::FromRedisValue::from_redis_value(reply).unwrap_or(None);
+                    if let Some(snapshot) = raw.and_then(|raw| serde_json::from_str(&raw).ok()) {
+                        risk.insert(profile_id.clone(), snapshot);
+                    }
+                }
+                cursor += 1;
                 if !wanted(profile_id) {
                     continue;
                 }
@@ -937,6 +992,7 @@ impl RedisStateClient {
             logs,
             held_positions,
             near_misses,
+            risk,
             profile_totals,
             totals: Totals {
                 opportunities_detected: totals_map

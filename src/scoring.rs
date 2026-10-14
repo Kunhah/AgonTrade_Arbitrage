@@ -412,12 +412,9 @@ impl OpportunityScorer {
         // and one that buries the actual fault under a plausible story. Leave
         // the scorecard untouched; the row still reaches the dashboard, where
         // it is shown as the error it is. See `is_blocking_misconfiguration`.
-        if feedback
-            .trade
-            .failure_reason
-            .as_deref()
-            .is_some_and(crate::domain::is_blocking_misconfiguration)
-        {
+        // The same goes for a risk-gate refusal: the bot declined to trade, so
+        // the route was never tested.
+        if !crate::domain::is_market_evidence(&feedback) {
             return;
         }
         let entry = self.stats.entry(feedback.path).or_default();
@@ -541,6 +538,26 @@ mod tests {
         feedback.realized_edge_bps = None;
         feedback.trade.failure_reason = Some(reason.to_string());
         feedback
+    }
+
+    /// A daily-loss halt rejects every opportunity on every route. Counted as
+    /// failures, those refusals would gate healthy routes off long after the
+    /// halt lifts.
+    #[test]
+    fn a_risk_gate_refusal_does_not_count_against_the_route() {
+        let mut scorer = OpportunityScorer::new(scoring_config());
+        for _ in 0..25 {
+            let mut feedback = skip_feedback_because(&format!(
+                "{} daily_loss_limit",
+                crate::domain::RISK_GATE_PREFIX
+            ));
+            feedback.status = ExecutionStatus::Failed;
+            scorer.record(feedback);
+        }
+        assert!(
+            scorer.stats().is_empty(),
+            "a refusal must leave the scorecard untouched"
+        );
     }
 
     /// The two symptoms the operator saw were causally linked: every skip for

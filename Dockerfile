@@ -1,5 +1,12 @@
 # syntax=docker/dockerfile:1.7
 FROM rust:1-bookworm AS builder
+# The release profile says codegen-units = 1, which makes LLVM optimize each
+# crate on a single core: the backend's lib alone took ~8.5 min of a 15 min
+# compile on a 12-core host, with the other cores idle. 16 units (Cargo's own
+# default) parallelize that under the same thin LTO for a small runtime cost.
+# Pass --build-arg CARGO_CODEGEN_UNITS=1 for the fully serial, max-opt build.
+ARG CARGO_CODEGEN_UNITS=16
+ENV CARGO_PROFILE_RELEASE_CODEGEN_UNITS=${CARGO_CODEGEN_UNITS}
 
 WORKDIR /app
 

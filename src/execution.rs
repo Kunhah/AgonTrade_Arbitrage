@@ -1,10 +1,12 @@
 use crate::domain::{
     ArbOpportunity, ExchangeId, ExecutionFeedback, ExecutionPlan, ExecutionReport, ExecutionStatus,
-    MISCONFIGURED_SKIP_PREFIX, OrderAck, OrderLifecycle, OrderRequest, OrderState, PathKey, Side,
-    Symbol, TradeDetails,
+    MISCONFIGURED_SKIP_PREFIX, OrderAck, OrderLifecycle, OrderRequest, OrderState, PathKey,
+    RISK_GATE_PREFIX, Side, Symbol, TradeDetails,
 };
 use crate::exchanges::AtomicArbExecutor;
-use crate::risk::{LiveModeDecision, Reservation, RiskController, RiskRejection};
+use crate::risk::{
+    HeldExposure, LiveModeDecision, Reservation, RiskController, RiskRejection, RiskSnapshot,
+};
 use crate::venue::Venue;
 use anyhow::{Context, Result, anyhow};
 use rust_decimal::Decimal;
@@ -12,7 +14,7 @@ use rust_decimal_macros::dec;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tokio::sync::Notify;
 use tokio::sync::mpsc;
 use tokio::task::JoinSet;
@@ -322,6 +324,10 @@ pub struct ExecutionEngine {
     /// repeated quote ticks could otherwise post the same grid level several
     /// times concurrently.
     active_grid_entries: std::sync::Mutex<HashSet<(Symbol, ExchangeId)>>,
+    /// Last time each (route, gate reason) refusal was reported. While a halt
+    /// is active every tick on every route is refused; reporting each one
+    /// would flood the activity log and Postgres with identical rows.
+    gate_reported_at: std::sync::Mutex<HashMap<(PathKey, &'static str), Instant>>,
     /// Optional non-custodial on-chain executor. When set, an opportunity
     /// whose *both* legs are whitelisted DEX routers is realized as a single
     /// atomic `executeArbitrage` transaction (buy on A, sell on B, funds back
@@ -379,6 +385,7 @@ impl ExecutionEngine {
             held_journal_wake: Arc::new(Notify::new()),
             held_count: Arc::new(AtomicUsize::new(0)),
             active_grid_entries: std::sync::Mutex::new(HashSet::new()),
+            gate_reported_at: std::sync::Mutex::new(HashMap::new()),
             atomic_arb: None,
             require_grid_observed_range: true,
         }
@@ -1271,6 +1278,12 @@ impl ExecutionEngine {
         let gross_edge_bps =
             ((sold_price - pos.buy_executed_price) / pos.buy_executed_price) * dec!(10000);
         let realized_edge_bps = gross_edge_bps - pos.venue_fee_bps - sell_fee_bps;
+        // The buy was released from the risk controller when it went into the
+        // hold queue, so this sale's P&L would otherwise never reach the daily
+        // loss limit, the drawdown halt or the loss streak.
+        self.risk.record_realized(
+            pos.buy_executed_price * sold_quantity * realized_edge_bps / dec!(10000),
+        );
         let status = if realized_edge_bps >= Decimal::ZERO {
             ExecutionStatus::Success
         } else {
@@ -1465,15 +1478,21 @@ impl ExecutionEngine {
                             // we spawn the execution task so we never even
                             // call place_order on a rejected opportunity.
                             if let Some(rejection) = self.gate(&opportunity) {
-                                rejection.emit_feedback(&opportunity, &feedback_tx);
+                                self.report_gate(rejection, &opportunity, &feedback_tx);
                                 continue;
                             }
 
-                            let reservation = match self.risk.try_reserve(&opportunity) {
+                            let reservation = match self
+                                .risk
+                                .try_reserve_with(&opportunity, self.held_exposure())
+                            {
                                 Ok(reservation) => reservation,
                                 Err(rejection) => {
-                                    Gate::Risk(rejection)
-                                        .emit_feedback(&opportunity, &feedback_tx);
+                                    self.report_gate(
+                                        Gate::Risk(rejection),
+                                        &opportunity,
+                                        &feedback_tx,
+                                    );
                                     continue;
                                 }
                             };
@@ -1513,6 +1532,53 @@ impl ExecutionEngine {
         }
 
         None
+    }
+
+    /// Emit a refusal at most once per route and reason per
+    /// [`GATE_REPORT_INTERVAL`]. The risk controller still counts every one.
+    fn report_gate(
+        &self,
+        gate: Gate,
+        opportunity: &ArbOpportunity,
+        feedback_tx: &mpsc::Sender<ExecutionFeedback>,
+    ) {
+        let key = (path_key(opportunity), gate.reason());
+        let now = Instant::now();
+        if let Ok(mut reported) = self.gate_reported_at.lock() {
+            if reported
+                .get(&key)
+                .is_some_and(|at| now.duration_since(*at) < GATE_REPORT_INTERVAL)
+            {
+                return;
+            }
+            reported.retain(|_, at| now.duration_since(*at) < GATE_REPORT_INTERVAL);
+            reported.insert(key, now);
+        }
+        gate.emit_feedback(opportunity, feedback_tx);
+    }
+
+    /// Held inventory at its entry cost, by symbol and by the venue holding
+    /// it, for the risk controller's exposure caps.
+    fn held_exposure(&self) -> HeldExposure {
+        let mut exposure = HeldExposure::default();
+        if self.held_count.load(Ordering::Relaxed) == 0 {
+            return exposure;
+        }
+        if let Ok(guard) = self.held_positions.lock() {
+            for pos in guard.iter() {
+                exposure.add(
+                    &pos.symbol,
+                    &pos.venue,
+                    pos.quantity * pos.buy_executed_price,
+                );
+            }
+        }
+        exposure
+    }
+
+    /// Risk limits, their utilization, and any active halt, for the dashboard.
+    pub fn risk_snapshot(&self) -> RiskSnapshot {
+        self.risk.snapshot()
     }
 
     fn handle_execution_outcome(
@@ -3267,16 +3333,23 @@ enum Gate {
     Risk(RiskRejection),
 }
 
+/// See [`ExecutionEngine::report_gate`].
+const GATE_REPORT_INTERVAL: Duration = Duration::from_secs(30);
+
 impl Gate {
+    fn reason(&self) -> &'static str {
+        match self {
+            Gate::Live(reason) => reason,
+            Gate::Risk(rejection) => rejection.as_str(),
+        }
+    }
+
     fn emit_feedback(
         self,
         opportunity: &ArbOpportunity,
         feedback_tx: &mpsc::Sender<ExecutionFeedback>,
     ) {
-        let reason = match &self {
-            Gate::Live(reason) => *reason,
-            Gate::Risk(rejection) => rejection.as_str(),
-        };
+        let reason = self.reason();
         warn!(
             symbol = %opportunity.symbol,
             buy_exchange = %opportunity.buy_exchange,
@@ -3294,9 +3367,9 @@ impl Gate {
             expected_edge_bps: opportunity.net_edge_bps,
             buy_fee_bps: opportunity.buy_fee_bps,
             sell_fee_bps: opportunity.sell_fee_bps,
-            // The gate reason (kill switch, live-mode block, risk rejection) already
-            // shows via status, so keep failure_reason empty to avoid doubling up.
-            failure_reason: None,
+            // Tagged so scoring and the attempt counters skip it: nothing was
+            // placed, so the route was never tested. See `is_risk_gate_rejection`.
+            failure_reason: Some(format!("{RISK_GATE_PREFIX} {reason}")),
         };
         let _ = feedback_tx.try_send(ExecutionFeedback {
             path: path_key(opportunity),
