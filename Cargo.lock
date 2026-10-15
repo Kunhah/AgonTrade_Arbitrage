@@ -747,7 +747,7 @@ dependencies = [
 ]
 
 [[package]]
-name = "epochalquant_arbitrage"
+name = "agontrade_arbitrage"
 version = "0.1.0"
 dependencies = [
  "aes-gcm",

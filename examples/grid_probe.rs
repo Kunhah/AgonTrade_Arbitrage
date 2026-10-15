@@ -12,8 +12,8 @@
 
 use std::time::Instant;
 
-use epochalquant_arbitrage::domain::{BookLevel, ExchangeId, OrderBookSnapshot, Symbol};
-use epochalquant_arbitrage::stablecoin_grid::{LiveGridGates, select_live_grid_prices};
+use agontrade_arbitrage::domain::{BookLevel, ExchangeId, OrderBookSnapshot, Symbol};
+use agontrade_arbitrage::stablecoin_grid::{LiveGridGates, select_live_grid_prices};
 use rust_decimal::Decimal;
 use rust_decimal_macros::dec;
 use serde::Deserialize;
@@ -99,7 +99,7 @@ fn main() {
         let bid_median = median_notional(&bids);
         let ask_median = median_notional(&asks);
         let wall_floor =
-            epochalquant_arbitrage::stablecoin_grid::effective_wall_floor(min_wall_notional, order_notional);
+            agontrade_arbitrage::stablecoin_grid::effective_wall_floor(min_wall_notional, order_notional);
         let bid_threshold = (bid_median * wall_multiple).max(wall_floor);
         let deepest_bid = bids
             .iter()

@@ -59,7 +59,7 @@ pub struct CarryConfig {
     /// Cap on simultaneously-open carry positions.
     pub max_concurrent_positions: usize,
 
-    // --- Portfolio-allocator controls (fused from EpochalQuant_Bot's
+    // --- Portfolio-allocator controls (fused from AgonTrade_Bot's
     // `funding_yield` cash-and-carry). These let the carry book behave like a
     // funding-yield portfolio: gate on raw funding, hold only the top funders,
     // and split a fixed budget across them — on top of the lifecycle/scoring
@@ -262,7 +262,7 @@ pub fn detect_carries(
 }
 
 /// Portfolio-allocator selection over the scored carries (fused from
-/// EpochalQuant_Bot's `funding_yield`). Given every scored opportunity, keep
+/// AgonTrade_Bot's `funding_yield`). Given every scored opportunity, keep
 /// only the recommended ones, rank them by funding APR (hold the top funders),
 /// take the top `max_symbols`, and — when `total_budget_usd` is set — rewrite
 /// each leg's notional to an equal share of the budget (capped at

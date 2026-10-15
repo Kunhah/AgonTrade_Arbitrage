@@ -252,8 +252,8 @@ impl LeaderHandle {
     }
 }
 
-/// Dedicated Postgres schema the arbitrage service lives in. EpochalQuant
-/// shares a single Postgres instance/database (`epochalquant`) across services;
+/// Dedicated Postgres schema the arbitrage service lives in. AgonTrade
+/// shares a single Postgres instance/database (`agontrade`) across services;
 /// keeping every arbitrage table in its own schema guarantees we never collide
 /// with the backend's `public` tables (e.g. a generic `trades`). Override with
 /// `ARB_PG_SCHEMA` if a deployment wants a different namespace.
@@ -607,7 +607,7 @@ impl PgClient {
         Ok(())
     }
 
-    /// List the caller's exchange accounts. These are the user's EpochalQuant
+    /// List the caller's exchange accounts. These are the user's AgonTrade
     /// **Vault** credentials (`public.credential_vault`) — the SAME accounts the
     /// trading bot uses — so a key added once in the platform works for both the
     /// bot and arbitrage. Each Vault secret is decrypted under the shared tenant
@@ -634,7 +634,7 @@ impl PgClient {
         .bind(user_uuid)
         .fetch_all(&self.pool)
         .await
-        .context("failed to list Agon Trade Vault accounts")?;
+        .context("failed to list AgonTrade Vault accounts")?;
 
         let mut out = Vec::with_capacity(rows.len());
         for row in &rows {
@@ -673,7 +673,7 @@ impl PgClient {
         let updated_at_ms: i64 = row.try_get("updated_at_ms")?;
 
         let master = std::env::var("MASTER_ENCRYPTION_KEY")
-            .context("MASTER_ENCRYPTION_KEY is required to use Agon Trade Vault accounts")?;
+            .context("MASTER_ENCRYPTION_KEY is required to use AgonTrade Vault accounts")?;
         let api_plain = vault_decrypt_user(&self.pool, user_uuid, &api_enc).await?;
         let sec_plain = vault_decrypt_user(&self.pool, user_uuid, &sec_enc).await?;
         let pass_plain = match &pass_enc {
@@ -777,7 +777,7 @@ impl PgClient {
         Ok(result.rows_affected() > 0)
     }
 
-    /// Fetch one of the caller's EpochalQuant Vault accounts by id
+    /// Fetch one of the caller's AgonTrade Vault accounts by id
     /// (the Vault `credential_id`). Same source + on-read decrypt/re-wrap as
     /// [`Self::list_exchange_accounts`].
     pub async fn get_exchange_account(
@@ -800,7 +800,7 @@ impl PgClient {
         .bind(account_id)
         .fetch_optional(&self.pool)
         .await
-        .context("failed to fetch Agon Trade Vault account")?;
+        .context("failed to fetch AgonTrade Vault account")?;
 
         match row {
             Some(row) => Ok(Some(
@@ -2296,7 +2296,7 @@ impl PgClient {
 }
 
 // Legacy mapper for the old per-service `exchange_accounts` table. Accounts now
-// come from the EpochalQuant Vault (see `list_exchange_accounts`); kept for the
+// come from the AgonTrade Vault (see `list_exchange_accounts`); kept for the
 // unrouted legacy mutation handlers.
 #[allow(dead_code)]
 fn row_to_exchange_account(row: sqlx::postgres::PgRow) -> Result<StoredExchangeAccount> {

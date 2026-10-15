@@ -1,5 +1,5 @@
 use anyhow::Result;
-use epochalquant_arbitrage::{
+use agontrade_arbitrage::{
     app, backtest, config::BotConfig, import, polymarket_deposit_probe, polymarket_verify, record,
     service,
 };
@@ -36,7 +36,7 @@ static GLOBAL: tikv_jemallocator::Jemalloc = tikv_jemallocator::Jemalloc;
 pub static malloc_conf: &[u8] = b"background_thread:true,dirty_decay_ms:5000,muzzy_decay_ms:5000\0";
 
 /// Runtime sized from the container's CPU quota rather than the host core
-/// count — see `epochalquant_arbitrage::cpu_budget`. `#[tokio::main]` cannot
+/// count — see `agontrade_arbitrage::cpu_budget`. `#[tokio::main]` cannot
 /// express that, so the runtime is built by hand and `run` holds what used to
 /// be `main`'s body.
 fn main() -> Result<()> {
@@ -44,12 +44,12 @@ fn main() -> Result<()> {
     tracing_subscriber::fmt()
         .with_env_filter(
             EnvFilter::try_from_default_env()
-                .unwrap_or_else(|_| EnvFilter::new("epochalquant_arbitrage=info")),
+                .unwrap_or_else(|_| EnvFilter::new("agontrade_arbitrage=info")),
         )
         .with_target(false)
         .compact()
         .init();
-    epochalquant_arbitrage::cpu_budget::build()?.block_on(run())
+    agontrade_arbitrage::cpu_budget::build()?.block_on(run())
 }
 
 async fn run() -> Result<()> {
@@ -103,7 +103,7 @@ async fn run() -> Result<()> {
         // coverage before running the full service; needs no DB or API keys.
         "screen-stablecoins" => {
             let snapshot =
-                epochalquant_arbitrage::stablecoin_screener::StablecoinScreener::from_env()
+                agontrade_arbitrage::stablecoin_screener::StablecoinScreener::from_env()
                     .screen_once()
                     .await;
             println!("{}", serde_json::to_string_pretty(&snapshot)?);
@@ -113,7 +113,7 @@ async fn run() -> Result<()> {
         // API keys, balances, or trading profile and never places an order.
         "screen-volatile" => {
             let snapshot =
-                epochalquant_arbitrage::stablecoin_screener::VolatileScreener::from_env()
+                agontrade_arbitrage::stablecoin_screener::VolatileScreener::from_env()
                     .screen_once()
                     .await;
             println!("{}", serde_json::to_string_pretty(&snapshot)?);
@@ -125,7 +125,7 @@ async fn run() -> Result<()> {
         // this to confirm venue reachability and see the raw spreads.
         "screen-perp-spread" => {
             let snapshot =
-                epochalquant_arbitrage::perp_spread_screener::PerpSpreadScreener::from_env()
+                agontrade_arbitrage::perp_spread_screener::PerpSpreadScreener::from_env()
                     .screen_once()
                     .await;
             println!("{}", serde_json::to_string_pretty(&snapshot)?);
@@ -135,14 +135,14 @@ async fn run() -> Result<()> {
         // no DB or keys. Prints the view for each configured fiat at the
         // default ticket (P2P_SCREENER_FIATS / P2P_SCREENER_TICKET_USDT).
         "screen-p2p" => {
-            let screener = epochalquant_arbitrage::p2p_screener::P2pScreener::from_env();
+            let screener = agontrade_arbitrage::p2p_screener::P2pScreener::from_env();
             let first = screener
-                .screen_once(&epochalquant_arbitrage::p2p_screener::P2pQuery::default())
+                .screen_once(&agontrade_arbitrage::p2p_screener::P2pQuery::default())
                 .await;
             println!("{}", serde_json::to_string_pretty(&first)?);
             for fiat in screener.config().fiats.iter().skip(1) {
                 let view = screener
-                    .view(&epochalquant_arbitrage::p2p_screener::P2pQuery {
+                    .view(&agontrade_arbitrage::p2p_screener::P2pQuery {
                         fiat: Some(fiat.clone()),
                         ..Default::default()
                     })
@@ -154,8 +154,8 @@ async fn run() -> Result<()> {
         // Read-only funding-rate arbitrage discovery across every perp venue.
         // Needs no DB or keys; reads a week of funding for the top routes.
         "screen-funding" => {
-            let view = epochalquant_arbitrage::funding_screener::FundingScreener::from_env()
-                .screen_once(&epochalquant_arbitrage::funding_screener::FundingQuery {
+            let view = agontrade_arbitrage::funding_screener::FundingScreener::from_env()
+                .screen_once(&agontrade_arbitrage::funding_screener::FundingQuery {
                     include_unverified: Some(true),
                     ..Default::default()
                 })
@@ -166,7 +166,7 @@ async fn run() -> Result<()> {
         // Read-only single-venue triangular loops across the spot venues.
         "screen-triangular" => {
             let snapshot =
-                epochalquant_arbitrage::triangular_screener::TriangularScreener::from_env()
+                agontrade_arbitrage::triangular_screener::TriangularScreener::from_env()
                     .screen_once()
                     .await;
             println!("{}", serde_json::to_string_pretty(&snapshot)?);
@@ -174,7 +174,7 @@ async fn run() -> Result<()> {
         }
         // Read-only DEX-vs-CEX discovery through public DEX aggregators.
         "screen-dex-cex" => {
-            let snapshot = epochalquant_arbitrage::dex_cex_screener::DexCexScreener::from_env()
+            let snapshot = agontrade_arbitrage::dex_cex_screener::DexCexScreener::from_env()
                 .screen_once()
                 .await;
             println!("{}", serde_json::to_string_pretty(&snapshot)?);
@@ -182,7 +182,7 @@ async fn run() -> Result<()> {
         }
         // Replay a P2P recording (P2P_RECORD_OUT) through the paper engine with
         // one bot's rules. Needs no DB or network.
-        "backtest-p2p" => epochalquant_arbitrage::p2p_paper::run_backtest_from_env(),
+        "backtest-p2p" => agontrade_arbitrage::p2p_paper::run_backtest_from_env(),
         _ => service::run_from_env().await,
     }
 }

@@ -70,7 +70,7 @@ impl Default for DexCexConfig {
             max_price_mismatch_bps: dec!(2000),
             min_net_bps: dec!(20),
             solana_fee_usd: dec!(0.01),
-            kyber_client_id: "epochalquant".to_string(),
+            kyber_client_id: "agontrade".to_string(),
             max_results: 30,
         }
     }
@@ -584,7 +584,7 @@ impl DexCexScreener {
                     Client::builder()
                         .timeout(Duration::from_secs(15))
                         .connect_timeout(Duration::from_secs(5))
-                        .user_agent("Mozilla/5.0 (compatible; EpochalQuant screener)"),
+                        .user_agent("Mozilla/5.0 (compatible; AgonTrade screener)"),
                     None,
                 )
                 .build()

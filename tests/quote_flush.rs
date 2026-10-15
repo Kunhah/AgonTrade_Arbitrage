@@ -17,8 +17,8 @@
 
 use std::time::Duration;
 
-use epochalquant_arbitrage::database::RedisStateClient;
-use epochalquant_arbitrage::domain::{ExchangeId, Quote, Symbol};
+use agontrade_arbitrage::database::RedisStateClient;
+use agontrade_arbitrage::domain::{ExchangeId, Quote, Symbol};
 use futures_util::StreamExt;
 use rust_decimal::Decimal;
 

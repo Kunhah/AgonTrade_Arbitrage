@@ -15,9 +15,9 @@
 
 use std::collections::HashMap;
 
-use epochalquant_arbitrage::exchanges::PolymarketExchange;
-use epochalquant_arbitrage::exchanges::traits::OrderBookData;
-use epochalquant_arbitrage::prediction::{PredictionArbConfig, PredictionArbEngine};
+use agontrade_arbitrage::exchanges::PolymarketExchange;
+use agontrade_arbitrage::exchanges::traits::OrderBookData;
+use agontrade_arbitrage::prediction::{PredictionArbConfig, PredictionArbEngine};
 use rust_decimal::Decimal;
 use rust_decimal::prelude::ToPrimitive;
 

@@ -1031,7 +1031,7 @@ pub fn exchange_type_name(exchange_type: &ExchangeType) -> &'static str {
 /// Normalize a broker/exchange identifier to the canonical `ExchangeType`
 /// variant name.
 ///
-/// Exchange accounts are read from the shared EpochalQuant Vault
+/// Exchange accounts are read from the shared AgonTrade Vault
 /// (`public.credential_vault`), where the trading bot stores its broker as a
 /// **snake_case slug** (`binance_spot`, `okx`, `gmx_v2`, ...). The arbitrage
 /// engine, however, keys off the canonical **PascalCase** `ExchangeType` names

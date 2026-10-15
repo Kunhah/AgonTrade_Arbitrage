@@ -11,9 +11,9 @@
 //! cargo run --release --example venue_smoke -- Gate XT # just these
 //! ```
 
-use epochalquant_arbitrage::exchanges::factory::{ExchangeConfig, ExchangeFactory};
-use epochalquant_arbitrage::exchanges::traits::{ExchangeType, QuoteSignal};
-use epochalquant_arbitrage::user_profiles::parse_exchange_type;
+use agontrade_arbitrage::exchanges::factory::{ExchangeConfig, ExchangeFactory};
+use agontrade_arbitrage::exchanges::traits::{ExchangeType, QuoteSignal};
+use agontrade_arbitrage::user_profiles::parse_exchange_type;
 use futures_util::future::join_all;
 use std::collections::HashMap;
 use std::time::Duration;

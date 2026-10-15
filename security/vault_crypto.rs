@@ -1,9 +1,9 @@
-//! Read-only decryption of EpochalQuant **Vault** credentials, so the arbitrage
+//! Read-only decryption of AgonTrade **Vault** credentials, so the arbitrage
 //! service can trade with the SAME exchange API keys the main trading bot uses
 //! (single source of truth — no separate copy, no re-entry).
 //!
 //! This is a **decrypt-only** port of the platform's credential crypto
-//! (`EpochalQuant_Bot/src/security/crypto.rs` + `tenant_keys.rs`): the master
+//! (`AgonTrade_Bot/src/security/crypto.rs` + `tenant_keys.rs`): the master
 //! keyring (KEK), the Argon2id/HKDF key-derivation envelope, and the per-tenant
 //! Data Encryption Key (software KMS). Vault secrets live in
 //! `public.credential_vault`, encrypted under a per-tenant DEK whose *wrapped*
@@ -14,7 +14,7 @@
 //! decrypts identically here.
 //!
 //! ENCRYPT/WRAP is intentionally NOT ported: the arbitrage never writes Vault
-//! credentials. Keys are managed in one place (the EpochalQuant Vault) and only
+//! credentials. Keys are managed in one place (the AgonTrade Vault) and only
 //! *read* here.
 
 use std::collections::HashMap;
@@ -32,7 +32,7 @@ use uuid::Uuid;
 const KEYRING_ENV: &str = "MASTER_ENCRYPTION_KEYS";
 const KEYRING_PRIMARY_ENV: &str = "MASTER_ENCRYPTION_KEY_ID";
 const KDF_VERSION_HKDF: u8 = 2;
-const HKDF_INFO: &[u8] = b"epochalquant-credential-key-v2";
+const HKDF_INFO: &[u8] = b"agontrade-credential-key-v2";
 
 /// The credential envelope, matching the platform's `EncryptedData`. Only the
 /// fields we need to *read* are kept; serde ignores the rest.

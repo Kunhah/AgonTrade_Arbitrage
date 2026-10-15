@@ -1,14 +1,14 @@
 [package]
-name = "epochalquant_arbitrage"
+name = "agontrade_arbitrage"
 version = "0.1.0"
 edition = "2024"
 
 [lib]
-name = "epochalquant_arbitrage"
+name = "agontrade_arbitrage"
 path = "src/lib.rs"
 
 [[bin]]
-name = "epochalquant_arbitrage"
+name = "agontrade_arbitrage"
 path = "src/main.rs"
 
 [dependencies]

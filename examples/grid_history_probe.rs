@@ -10,7 +10,7 @@
 //! Usage: `cargo run --example grid_history_probe -- <hist.json> [...]`
 //! where each file is `{"venue","symbol","bars":[{timestamp_ms,high,low,close}]}`.
 
-use epochalquant_arbitrage::stablecoin_grid::{DailyBar, HistoryGates, assess_history};
+use agontrade_arbitrage::stablecoin_grid::{DailyBar, HistoryGates, assess_history};
 use rust_decimal::Decimal;
 use rust_decimal_macros::dec;
 use serde::Deserialize;

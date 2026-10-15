@@ -16,7 +16,7 @@
 //! a venue that reads "unusable" for the wrong reason looks exactly like one
 //! that reads it for the right reason, and only a live run tells them apart.
 
-use epochalquant_arbitrage::dex_plan::{DexPlanRequest, plan, venues_on_chain};
+use agontrade_arbitrage::dex_plan::{DexPlanRequest, plan, venues_on_chain};
 
 #[tokio::main]
 async fn main() {

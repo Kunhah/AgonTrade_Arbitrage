@@ -946,7 +946,7 @@ impl MarketReader {
                     // Full-universe arrays run to megabytes on some venues.
                     .timeout(Duration::from_secs(20))
                     .connect_timeout(Duration::from_secs(5))
-                    .user_agent("Mozilla/5.0 (compatible; EpochalQuant screener)"),
+                    .user_agent("Mozilla/5.0 (compatible; AgonTrade screener)"),
                 None,
             )
             .build()
