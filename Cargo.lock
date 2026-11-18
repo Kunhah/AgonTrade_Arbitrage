@@ -44,6 +44,47 @@ dependencies = [
 ]
 
 [[package]]
+name = "agontrade_arbitrage"
+version = "0.1.0"
+dependencies = [
+ "aes-gcm",
+ "anyhow",
+ "argon2",
+ "async-trait",
+ "axum",
+ "base64",
+ "chrono",
+ "flate2",
+ "futures-util",
+ "hex",
+ "hkdf",
+ "hmac",
+ "jsonwebtoken",
+ "md5",
+ "once_cell",
+ "parking_lot",
+ "rand 0.8.7",
+ "redis",
+ "reqwest",
+ "rlp",
+ "rust_decimal",
+ "rust_decimal_macros",
+ "secp256k1",
+ "serde",
+ "serde_json",
+ "sha2",
+ "sha3",
+ "sqlx",
+ "tikv-jemallocator",
+ "tokio",
+ "tokio-tungstenite",
+ "tower-http 0.5.2",
+ "tracing",
+ "tracing-subscriber",
+ "uuid",
+]
+
+[[package]]
 name = "ahash"
 version = "0.7.8"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -744,47 +785,6 @@ dependencies = [
  "sec1",
  "subtle",
  "zeroize",
-]
-
-[[package]]
-name = "agontrade_arbitrage"
-version = "0.1.0"
-dependencies = [
- "aes-gcm",
- "anyhow",
- "argon2",
- "async-trait",
- "axum",
- "base64",
- "chrono",
- "flate2",
- "futures-util",
- "hex",
- "hkdf",
- "hmac",
- "jsonwebtoken",
- "md5",
- "once_cell",
- "parking_lot",
- "rand 0.8.7",
- "redis",
- "reqwest",
- "rlp",
- "rust_decimal",
- "rust_decimal_macros",
- "secp256k1",
- "serde",
- "serde_json",
- "sha2",
- "sha3",
- "sqlx",
- "tikv-jemallocator",
- "tokio",
- "tokio-tungstenite",
- "tower-http 0.5.2",
- "tracing",
- "tracing-subscriber",
- "uuid",
 ]
 
 [[package]]

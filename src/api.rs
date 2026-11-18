@@ -100,6 +100,10 @@ pub async fn serve(state: ApiState, bind_addr: &str) -> Result<()> {
             "/p2p/bots/:bot_id/trades",
             get(list_p2p_paper_trades).delete(reset_p2p_paper_trades),
         )
+        // Creates (or resumes) the two safe, paper-only bots used for a
+        // side-by-side arbitrage trial.  Keeping this server-side makes the
+        // one-click action idempotent and avoids ever exposing a live toggle.
+        .route("/paper-tests/quick-start", post(quick_start_paper_tests))
         .route("/funding-screen", get(get_funding_screen))
         .route("/terminal", get(get_terminal))
         .route("/terminal/spreads", get(get_terminal_spreads))
@@ -119,6 +123,10 @@ pub async fn serve(state: ApiState, bind_addr: &str) -> Result<()> {
         .route(
             "/prediction/bots",
             get(list_prediction_bots).post(upsert_prediction_bot),
+        )
+        .route(
+            "/prediction/bots/:bot_id/performance",
+            get(prediction_bot_performance),
         )
         .route("/prediction/bots/:bot_id", delete(delete_prediction_bot))
         .route("/polymarket/events", get(list_polymarket_events))
@@ -1256,6 +1264,114 @@ async fn prediction_edge_summary(
                 .min_depth_edge_bps
                 .unwrap_or(rust_decimal::Decimal::ZERO),
         )
+        .await
+        .map_err(internal_error)?;
+    Ok(Json(summary))
+}
+
+/// Start the standard, no-money-down comparison run.  The names are stable so
+/// repeated clicks resume the same measurements instead of fragmenting them
+/// across a new bot on every click.
+async fn quick_start_paper_tests(
+    State(state): State<ApiState>,
+    Extension(user): Extension<AuthenticatedUser>,
+) -> ApiResponse<serde_json::Value> {
+    enforce_limit(&state, &user, "quick_start_paper_tests", 20).await?;
+    const P2P_NAME: &str = "Quick P2P paper test";
+    const POLYMARKET_NAME: &str = "Quick Polymarket paper test";
+    let now = now_ms();
+
+    let p2p = state
+        .pg
+        .list_p2p_paper_bots(&user.user_id)
+        .await
+        .map_err(internal_error)?
+        .into_iter()
+        .find(|bot| bot.name == P2P_NAME);
+    let p2p = match p2p {
+        Some(mut bot) => {
+            if !bot.is_active {
+                state.pg
+                    .set_p2p_paper_bot_active(bot.bot_id, &user.user_id, true)
+                    .await
+                    .map_err(internal_error)?;
+                bot.is_active = true;
+            }
+            bot
+        }
+        None => {
+            let bot = crate::p2p_paper::P2pPaperBot {
+                bot_id: Uuid::new_v4(),
+                user_id: user.user_id.clone(),
+                name: P2P_NAME.to_string(),
+                is_active: true,
+                config: crate::p2p_paper::P2pPaperConfig::default(),
+                created_at_ms: now,
+                updated_at_ms: now,
+            };
+            state.pg.upsert_p2p_paper_bot(&bot).await.map_err(internal_error)?;
+            bot
+        }
+    };
+
+    let prediction = state
+        .pg
+        .list_prediction_bots(&user.user_id)
+        .await
+        .map_err(internal_error)?
+        .into_iter()
+        .find(|bot| bot.name == POLYMARKET_NAME);
+    let prediction = match prediction {
+        Some(mut bot) => {
+            if !bot.is_active || !bot.paper {
+                // A quick test is always detect-only, including when a bot
+                // with this stable name had previously been made live.
+                bot.is_active = true;
+                bot.paper = true;
+                bot.updated_at_ms = now;
+                state
+                    .pg
+                    .upsert_prediction_bot(&bot)
+                    .await
+                    .map_err(internal_error)?;
+            }
+            bot
+        }
+        None => {
+            let bot = crate::prediction::PredictionBot {
+                bot_id: Uuid::new_v4(),
+                user_id: user.user_id.clone(),
+                name: POLYMARKET_NAME.to_string(),
+                is_active: true,
+                paper: true,
+                config: crate::prediction::PredictionArbConfig::default(),
+                created_at_ms: now,
+                updated_at_ms: now,
+            };
+            state.pg.upsert_prediction_bot(&bot).await.map_err(internal_error)?;
+            bot
+        }
+    };
+
+    Ok(Json(json!({
+        "p2p_bot_id": p2p.bot_id,
+        "prediction_bot_id": prediction.bot_id,
+        "paper": true,
+    })))
+}
+
+/// Paper-performance roll-up for one user-owned prediction bot.  These are
+/// expected, fee-adjusted results from recorded fillable opportunities, not
+/// realized trade PnL: paper prediction bots intentionally never place orders.
+async fn prediction_bot_performance(
+    State(state): State<ApiState>,
+    Extension(user): Extension<AuthenticatedUser>,
+    Path(bot_id): Path<Uuid>,
+) -> ApiResponse<serde_json::Value> {
+    enforce_limit(&state, &user, "prediction_bot_performance", 120).await?;
+    let summary = state
+        .pg
+        .prediction_bot_performance(bot_id, &user.user_id)
         .await
         .map_err(internal_error)?;
     Ok(Json(summary))

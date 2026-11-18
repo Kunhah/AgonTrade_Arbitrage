@@ -1546,6 +1546,46 @@ impl PgClient {
         rows.into_iter().map(row_to_prediction_bot).collect()
     }
 
+    /// Roll up a user's paper-bot detections into the same decision metrics
+    /// used elsewhere in the arbitrage console. The profit is explicitly
+    /// theoretical: a paper prediction bot records opportunities, not fills.
+    pub async fn prediction_bot_performance(
+        &self,
+        bot_id: Uuid,
+        user_id: &str,
+    ) -> Result<serde_json::Value> {
+        let row = sqlx::query(
+            r#"
+            SELECT
+                count(*) AS opportunities,
+                count(DISTINCT market_id) AS markets,
+                coalesce(sum(est_profit_usd), 0) AS theoretical_profit_usd,
+                coalesce(avg(net_edge_bps), 0) AS avg_net_edge_bps,
+                coalesce(max(net_edge_bps), 0) AS best_net_edge_bps,
+                coalesce(sum(notional_usd), 0) AS total_notional_usd
+            FROM prediction_opportunities
+            WHERE bot_id = $1 AND user_id = $2
+            "#,
+        )
+        .bind(bot_id)
+        .bind(user_id)
+        .fetch_one(&self.pool)
+        .await
+        .context("failed to summarize prediction bot performance")?;
+        let dec = |name: &str| -> rust_decimal::Decimal {
+            row.try_get::<rust_decimal::Decimal, _>(name)
+                .unwrap_or_default()
+        };
+        Ok(serde_json::json!({
+            "opportunities": row.try_get::<i64, _>("opportunities").unwrap_or(0),
+            "markets": row.try_get::<i64, _>("markets").unwrap_or(0),
+            "theoretical_profit_usd": dec("theoretical_profit_usd"),
+            "avg_net_edge_bps": dec("avg_net_edge_bps"),
+            "best_net_edge_bps": dec("best_net_edge_bps"),
+            "total_notional_usd": dec("total_notional_usd"),
+        }))
+    }
+
     /// Every active prediction bot across all users — the runner's work list.
     pub async fn active_prediction_bots(&self) -> Result<Vec<crate::prediction::PredictionBot>> {
         let rows = sqlx::query(

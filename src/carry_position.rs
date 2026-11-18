@@ -488,6 +488,28 @@ impl CarryManager {
         closed
     }
 
+    /// Flag every open carry touched by an Agon risk-desk ruling of level 4+
+    /// for unwind. Uses the same Open -> Unwinding transition as the other
+    /// exits, so both legs are closed together and the position is only
+    /// marked Closed once both are confirmed flat.
+    pub fn flag_agon_exits(&mut self, holds: &[crate::agon_holds::AgonHold]) -> Vec<u64> {
+        let mut flagged = Vec::new();
+        for pos in self.positions.iter_mut().filter(|p| p.status == CarryPositionStatus::Open) {
+            if let Some(h) = crate::agon_holds::strongest(
+                holds,
+                &pos.spot_venue.0,
+                &pos.perp_venue.0,
+                &pos.symbol.0,
+                crate::agon_holds::REDUCE_POSITIONS,
+            ) {
+                pos.status = CarryPositionStatus::Unwinding;
+                pos.close_reason = Some(format!("Agon risk desk: {}", h.title));
+                flagged.push(pos.id);
+            }
+        }
+        flagged
+    }
+
     /// Ids of every position currently being unwound (newly flagged this tick
     /// plus any whose previous unwind attempt failed). The manager retries each
     /// of these until both legs are confirmed flat.
@@ -778,9 +800,21 @@ pub fn spawn_carry_manager(
             //    splits any configured budget across the top funders.
             let signals =
                 crate::carry::select_carry_portfolio(&venues, &funding, &manager.config().carry);
+            // Agon risk-desk rulings for this manager's owner (empty in shadow
+            // mode, without an owner, or when the table cannot be read).
+            let agon = match &persist {
+                Some(p) => crate::agon_holds::load(&p.user_id).await,
+                None => Vec::new(),
+            };
             for opp in signals.iter() {
                 if let Some(reason) = manager.risk_refusal(opp) {
                     info!(target: "carry_manager", symbol = %opp.symbol, perp = %opp.perp_venue, %reason, "carry open refused");
+                    continue;
+                }
+                if let Some(hold) = opp.spot_venue.as_ref().and_then(|spot| {
+                    crate::agon_holds::strongest(&agon, &spot.0, &opp.perp_venue.0, &opp.symbol.0, crate::agon_holds::BLOCK_ENTRIES)
+                }) {
+                    info!(target: "carry_manager", symbol = %opp.symbol, perp = %opp.perp_venue, title = %hold.title, "carry open held by Agon risk desk");
                     continue;
                 }
                 if !execute {
@@ -846,6 +880,9 @@ pub fn spawn_carry_manager(
             // 2) Accrue funding, then 3) flag exits (Open -> Unwinding).
             manager.accrue(&funding, now_ms);
             manager.evaluate_exits(&funding, now_ms);
+            for id in manager.flag_agon_exits(&agon) {
+                warn!(target: "carry_manager", id, "carry flagged for unwind by Agon risk desk (both legs)");
+            }
 
             // 4) Unwind every position currently Unwinding — the ones just
             //    flagged plus any whose previous unwind failed or only partly
