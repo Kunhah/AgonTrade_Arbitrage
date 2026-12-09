@@ -15,7 +15,7 @@
 //!   them along with genuine same-ticker-different-asset collisions.
 
 use std::collections::HashMap;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use reqwest::Client;
 use rust_decimal::Decimal;
@@ -27,7 +27,53 @@ use crate::exchanges::http_client::{apply_egress_policy, json_decimal, json_or_s
 
 pub type FetchResult<T> = Result<T, Box<dyn std::error::Error + Send + Sync>>;
 
-/// Perpetual venues read, in display order. The last two are on-chain.
+const LIGHTER_API: &str = "https://mainnet.zklighter.elliot.ai/api/v1";
+/// Most hourly points Lighter returns per `fundings` call.
+const LIGHTER_PAGE: usize = 750;
+/// 8-hour Paradex samples read per history request: 90 covers 30 days.
+const PARADEX_MAX_SAMPLES: usize = 92;
+/// Pacifica: perpetuals DEX on Solana (order book, hourly funding).
+const PACIFICA_API: &str = "https://api.pacifica.fi/api/v1";
+/// Most hourly points Pacifica returns per `funding_rate/history` call (~166 days).
+const PACIFICA_PAGE: usize = 4000;
+/// Pacifica's order book is per symbol, so only its most-traded markets get one.
+const PACIFICA_BOOKS: usize = 12;
+/// Daily volume below which a Pacifica market keeps the mid (no book read).
+const PACIFICA_BOOK_MIN_VOLUME_USD: Decimal = dec!(250000);
+/// Pacifica allows 1000 credits a minute per address (`ratelimit` response
+/// header, measured 2026-12-08): a funding-history call costs 90 to 130, any
+/// other read 10. Requests are paced from a bucket that holds
+/// `PACIFICA_CREDITS` and refills at `PACIFICA_REFILL_PER_SEC`, so no minute
+/// spends more than 700 + 4 x 60 = 940.
+const PACIFICA_CREDITS: f64 = 700.0;
+const PACIFICA_REFILL_PER_SEC: f64 = 4.0;
+const PACIFICA_HISTORY_COST: f64 = 130.0;
+const PACIFICA_READ_COST: f64 = 10.0;
+
+/// Most funding histories one batch may read from a venue whose rate limit
+/// makes them expensive. A screener cycle runs two batches (routes, then the
+/// matrix); what is left over is read on later cycles.
+pub fn history_reads_per_batch(venue: &str) -> Option<usize> {
+    (venue == "pacifica").then_some(2)
+}
+
+/// Take `cost` credits from a `(credits, as_of)` bucket and return how long
+/// the caller must wait before sending. The balance may go negative: the wait
+/// is the time the refill takes to bring it back to zero.
+fn spend_credits(bucket: &mut (f64, Instant), now: Instant, cost: f64) -> Duration {
+    let elapsed = now.saturating_duration_since(bucket.1).as_secs_f64();
+    bucket.0 = (bucket.0 + elapsed * PACIFICA_REFILL_PER_SEC).min(PACIFICA_CREDITS) - cost;
+    bucket.1 = now;
+    if bucket.0 >= 0.0 {
+        Duration::ZERO
+    } else {
+        Duration::from_secs_f64(-bucket.0 / PACIFICA_REFILL_PER_SEC)
+    }
+}
+
+/// Perpetual venues read, in display order. The last six are on-chain
+/// order-book DEXes (Hyperliquid, dYdX, Aster, Paradex, Lighter, and Pacifica
+/// on Solana).
 pub const PERP_VENUES: &[&str] = &[
     "binance",
     "bybit",
@@ -40,12 +86,45 @@ pub const PERP_VENUES: &[&str] = &[
     "htx",
     "hyperliquid",
     "dydx",
+    "aster",
+    "paradex",
+    "lighter",
+    "pacifica",
 ];
+
+/// The on-chain order-book venues in [`PERP_VENUES`]: self-custodied, so a
+/// DEX-only route needs no exchange account.
+pub const ONCHAIN_PERP_VENUES: &[&str] = &["hyperliquid", "dydx", "aster", "paradex", "lighter", "pacifica"];
+
+/// The venues in [`ONCHAIN_PERP_VENUES`] that settle on Solana: both legs of a
+/// route between them are opened from a Solana wallet.
+pub const SOLANA_PERP_VENUES: &[&str] = &["pacifica"];
+
+/// The name a venue is shown under. Ids stay as they are in data, queries and
+/// config; only text shown to a person goes through this. Pacifica's markets
+/// are offered in the app as "Solana Perps".
+pub fn venue_label(venue: &str) -> &str {
+    match venue {
+        "pacifica" => "Solana Perps",
+        other => other,
+    }
+}
 
 /// Spot venues read for same-venue cash-and-carry.
 pub const SPOT_VENUES: &[&str] = &[
     "binance", "bybit", "okx", "bitget", "gate", "mexc", "kucoin", "htx",
 ];
+
+/// On-chain venues with a spot market next to their perpetuals. Kept apart
+/// from [`SPOT_VENUES`] (centralized, USDT-quoted, also read by the
+/// triangular and DEX/CEX screens): these are USDC-quoted and only the
+/// funding screen reads them, for same-venue cash-and-carry.
+pub const ONCHAIN_SPOT_VENUES: &[&str] = &["pacifica"];
+
+/// Spot venues the funding screen reads: [`SPOT_VENUES`] then [`ONCHAIN_SPOT_VENUES`].
+pub fn funding_spot_venues() -> Vec<&'static str> {
+    SPOT_VENUES.iter().chain(ONCHAIN_SPOT_VENUES).copied().collect()
+}
 
 /// Published base-tier taker fee, bps. Deliberately the fee a new account
 /// pays; volume tiers and token discounts only make the real number smaller.
@@ -62,6 +141,14 @@ pub fn perp_taker_bps(venue: &str) -> Decimal {
         "htx" => dec!(5),
         "hyperliquid" => dec!(4.5),
         "dydx" => dec!(5),
+        // Aster Pro base tier.
+        "aster" => dec!(3.5),
+        // Paradex charges retail UI orders nothing; API orders pay this.
+        "paradex" => dec!(2),
+        // Lighter standard accounts trade free (the feed's `taker_fee`).
+        "lighter" => dec!(0),
+        // Pacifica tier 1 (docs.pacifica.fi/trading-on-pacifica/trading-fees).
+        "pacifica" => dec!(4),
         _ => dec!(6),
     }
 }
@@ -73,6 +160,8 @@ pub fn spot_taker_bps(venue: &str) -> Decimal {
         "gate" => dec!(10),
         "mexc" => dec!(5),
         "htx" => dec!(20),
+        // Pacifica spot follows its perpetual schedule (tier 1).
+        "pacifica" => dec!(4),
         _ => dec!(10),
     }
 }
@@ -635,6 +724,201 @@ pub fn parse_dydx_perps(markets: &Value) -> Vec<PerpQuote> {
         .unwrap_or_default()
 }
 
+/// Aster futures: a Binance-compatible API, so Binance's parser reads it.
+pub fn parse_aster_perps(
+    premium: &Value,
+    funding_info: &Value,
+    books: &Value,
+    tickers: &Value,
+) -> Vec<PerpQuote> {
+    parse_binance_perps(premium, funding_info, books, tickers)
+        .into_iter()
+        .map(|q| PerpQuote {
+            venue: "aster".into(),
+            ..q
+        })
+        .collect()
+}
+
+/// Paradex `markets/summary?market=ALL`. Funding accrues continuously and is
+/// quoted per 8-hour period; options in the same feed are skipped.
+pub fn parse_paradex_perps(summary: &Value) -> Vec<PerpQuote> {
+    rows(summary, "/results")
+        .iter()
+        .filter_map(|r| {
+            let symbol = str_at(r, "symbol");
+            let base = symbol.strip_suffix("-USD-PERP")?;
+            let (bid, ask) = (dec_at(r, "bid"), dec_at(r, "ask"));
+            if !valid_book(bid, ask) {
+                return None;
+            }
+            let minutes = i64_at(r, "funding_interval_minutes");
+            Some(PerpQuote {
+                venue: "paradex".into(),
+                base: canonical_base(base),
+                bid,
+                ask,
+                has_book: true,
+                funding_rate: dec_at(r, "funding_rate"),
+                interval_hours: minutes.map(|m| (m / 60).max(1) as u32).unwrap_or(8),
+                interval_known: minutes.is_some(),
+                next_funding_ms: None,
+                volume_24h_usd: dec_at(r, "volume_24h"),
+                symbol,
+            })
+        })
+        .collect()
+}
+
+/// Lighter `orderBookDetails` joined with `funding-rates`. Lighter pays
+/// hourly; `funding-rates` quotes it as an 8-hour rate (it lists other
+/// venues too), so it is divided back to the hour. The details feed has no
+/// book, so the mark price stands in and `has_book` is false.
+pub fn parse_lighter_perps(details: &Value, funding: &Value) -> Vec<PerpQuote> {
+    let rates: HashMap<i64, Decimal> = rows(funding, "/funding_rates")
+        .iter()
+        .filter(|r| str_at(r, "exchange") == "lighter")
+        .filter_map(|r| Some((r.get("market_id")?.as_i64()?, opt_dec(r, "rate")?)))
+        .collect();
+    rows(details, "/order_book_details")
+        .iter()
+        .filter_map(|r| {
+            if str_at(r, "status") != "active" || str_at(r, "market_type") != "perp" {
+                return None;
+            }
+            let rate = *rates.get(&r.get("market_id")?.as_i64()?)?;
+            let mark = dec_at(r, "mark_price");
+            if mark <= Decimal::ZERO {
+                return None;
+            }
+            let symbol = str_at(r, "symbol");
+            Some(PerpQuote {
+                venue: "lighter".into(),
+                base: canonical_base(&symbol),
+                bid: mark,
+                ask: mark,
+                has_book: false,
+                funding_rate: rate / Decimal::from(8),
+                interval_hours: 1,
+                interval_known: true,
+                next_funding_ms: None,
+                volume_24h_usd: dec_at(r, "daily_quote_token_volume"),
+                symbol,
+            })
+        })
+        .collect()
+}
+
+/// Pacifica `info` joined with `info/prices`. Funding settles hourly and
+/// `funding` is that hour's rate. `info` says which symbols are perpetuals
+/// (the venue lists spot too). The bulk feed has a mid but no bid/ask, so the
+/// mid stands in for both and `has_book` is false; the reader then fills in
+/// the real top of book for the most-traded markets.
+pub fn parse_pacifica_perps(info: &Value, prices: &Value) -> Vec<PerpQuote> {
+    let perps: std::collections::HashSet<String> = rows(info, "/data")
+        .iter()
+        .filter(|r| str_at(r, "instrument_type") == "perpetual")
+        .map(|r| str_at(r, "symbol"))
+        .collect();
+    rows(prices, "/data")
+        .iter()
+        .filter_map(|r| {
+            let symbol = str_at(r, "symbol");
+            if !perps.contains(&symbol) {
+                return None;
+            }
+            let rate = opt_dec(r, "funding")?;
+            let mid = opt_dec(r, "mid").filter(|m| *m > Decimal::ZERO).unwrap_or_else(|| dec_at(r, "mark"));
+            if mid <= Decimal::ZERO {
+                return None;
+            }
+            Some(PerpQuote {
+                venue: "pacifica".into(),
+                base: canonical_base(&symbol),
+                bid: mid,
+                ask: mid,
+                has_book: false,
+                funding_rate: rate,
+                interval_hours: 1,
+                interval_known: true,
+                next_funding_ms: None,
+                volume_24h_usd: dec_at(r, "volume_24h"),
+                symbol,
+            })
+        })
+        .collect()
+}
+
+/// Pacifica spot markets from `info` joined with `info/prices`: symbols like
+/// `SOL-USDC`, base under `base_asset`. Bid and ask are the mid until the
+/// reader fills in the book.
+pub fn parse_pacifica_spots(info: &Value, prices: &Value) -> Vec<SpotQuote> {
+    let bases: HashMap<String, String> = rows(info, "/data")
+        .iter()
+        .filter(|r| str_at(r, "instrument_type") == "spot" && str_at(r, "symbol").ends_with("-USDC"))
+        .map(|r| (str_at(r, "symbol"), str_at(r, "base_asset")))
+        .collect();
+    rows(prices, "/data")
+        .iter()
+        .filter_map(|r| {
+            let symbol = str_at(r, "symbol");
+            let base = bases.get(&symbol)?;
+            let mid = opt_dec(r, "mid").filter(|m| *m > Decimal::ZERO).unwrap_or_else(|| dec_at(r, "mark"));
+            (mid > Decimal::ZERO).then(|| SpotQuote {
+                venue: "pacifica".into(),
+                base: canonical_base(base),
+                bid: mid,
+                ask: mid,
+                volume_24h_usd: dec_at(r, "volume_24h"),
+                symbol,
+            })
+        })
+        .collect()
+}
+
+/// Best bid and ask from a Pacifica `book` response: `data.l` is
+/// `[bids, asks]`, each best-first, with the price under `p`.
+pub fn parse_pacifica_top(book: &Value) -> Option<(Decimal, Decimal)> {
+    let sides = book.pointer("/data/l")?.as_array()?;
+    let best = |i: usize| opt_dec(sides.get(i)?.as_array()?.first()?, "p");
+    let (bid, ask) = (best(0)?, best(1)?);
+    valid_book(bid, ask).then_some((bid, ask))
+}
+
+/// Paradex funding samples (one every few seconds) turned into settlements.
+/// `funding_index` is the cumulative funding per unit of position, so the
+/// change between two samples over the price is what a position paid in
+/// between. The price is `funding_premium / funding_rate` (Paradex defines
+/// the rate as premium over spot); near-zero rates borrow a neighbour's.
+/// `samples` must be oldest first; each point is stamped at the later sample.
+pub fn paradex_settlements(samples: &[Value]) -> Vec<FundingPoint> {
+    let read: Vec<(i64, Decimal, Option<Decimal>)> = samples
+        .iter()
+        .filter_map(|r| {
+            let index = opt_dec(r, "funding_index")?;
+            let rate = opt_dec(r, "funding_rate").unwrap_or_default();
+            let premium = opt_dec(r, "funding_premium").unwrap_or_default();
+            let price = (rate.abs() > dec!(0.000001))
+                .then(|| premium / rate)
+                .filter(|p| *p > Decimal::ZERO);
+            Some((i64_at(r, "created_at")?, index, price))
+        })
+        .collect();
+    let mut last_price = read.iter().find_map(|r| r.2);
+    let mut out = Vec::new();
+    for w in read.windows(2) {
+        let price = w[1].2.or(w[0].2).or(last_price);
+        last_price = price;
+        if let Some(price) = price {
+            out.push(FundingPoint {
+                at_ms: w[1].0,
+                rate: (w[1].1 - w[0].1) / price,
+            });
+        }
+    }
+    out
+}
+
 // ---------------------------------------------------------------------------
 // Spot pairs.
 // ---------------------------------------------------------------------------
@@ -917,6 +1201,41 @@ pub fn parse_funding_history(venue: &str, payload: &Value) -> Vec<FundingPoint> 
                 })
             })
             .collect(),
+        "aster" => pick(rows(payload, ""), "fundingRate", "fundingTime", 1),
+        // Percent per hour, with the paying side separate.
+        "lighter" => rows(payload, "/fundings")
+            .iter()
+            .filter_map(|r| {
+                let pct = opt_dec(r, "rate")?;
+                let sign = if str_at(r, "direction") == "short" { -Decimal::ONE } else { Decimal::ONE };
+                Some(FundingPoint {
+                    rate: sign * pct / dec!(100),
+                    at_ms: i64_at(r, "timestamp")? * 1000,
+                })
+            })
+            .collect(),
+        // Hourly, stamped a few seconds after the hour: snapped back to it so
+        // the points line up with other venues' settlements.
+        "pacifica" => rows(payload, "/data")
+            .iter()
+            .filter_map(|r| {
+                let at = i64_at(r, "created_at")?;
+                Some(FundingPoint {
+                    rate: opt_dec(r, "funding_rate")?,
+                    at_ms: at - at.rem_euclid(3_600_000),
+                })
+            })
+            .collect(),
+        // Already settlements (see `paradex_settlements`), as a JSON array.
+        "paradex" => rows(payload, "")
+            .iter()
+            .filter_map(|r| {
+                Some(FundingPoint {
+                    rate: opt_dec(r, "rate")?,
+                    at_ms: i64_at(r, "at_ms")?,
+                })
+            })
+            .collect(),
         _ => Vec::new(),
     };
     points.sort_by_key(|p| p.at_ms);
@@ -930,6 +1249,8 @@ pub fn parse_funding_history(venue: &str, payload: &Value) -> Vec<FundingPoint> 
 
 pub struct MarketReader {
     client: Client,
+    /// Pacifica rate-limit credits left, and when that was counted.
+    pacifica: std::sync::Mutex<(f64, Instant)>,
 }
 
 impl Default for MarketReader {
@@ -951,11 +1272,42 @@ impl MarketReader {
             )
             .build()
             .unwrap_or_default(),
+            pacifica: std::sync::Mutex::new((PACIFICA_CREDITS, Instant::now())),
         }
     }
 
     async fn get(&self, url: &str) -> FetchResult<Value> {
         json_or_status(self.client.get(url).send().await?).await
+    }
+
+    /// A Pacifica read, held back until the rate-limit bucket covers `cost`.
+    async fn pacifica_get(&self, path: &str, cost: f64) -> FetchResult<Value> {
+        let wait = {
+            let mut bucket = self.pacifica.lock().unwrap_or_else(|e| e.into_inner());
+            spend_credits(&mut bucket, Instant::now(), cost)
+        };
+        if !wait.is_zero() {
+            tokio::time::sleep(wait).await;
+        }
+        self.get(&format!("{PACIFICA_API}{path}")).await
+    }
+
+    /// Pacifica's market list and prices: one read each.
+    async fn pacifica_markets(&self) -> FetchResult<(Value, Value)> {
+        Ok(tokio::try_join!(
+            self.pacifica_get("/info", PACIFICA_READ_COST),
+            self.pacifica_get("/info/prices", PACIFICA_READ_COST),
+        )?)
+    }
+
+    /// Top of book for each symbol, in order. A failed read is `None`.
+    async fn pacifica_tops(&self, symbols: &[String]) -> Vec<Option<(Decimal, Decimal)>> {
+        let paths: Vec<String> = symbols.iter().map(|s| format!("/book?symbol={s}")).collect();
+        futures_util::future::join_all(paths.iter().map(|p| self.pacifica_get(p, PACIFICA_READ_COST)))
+            .await
+            .into_iter()
+            .map(|book| book.ok().as_ref().and_then(parse_pacifica_top))
+            .collect()
     }
 
     async fn post(&self, url: &str, body: Value) -> FetchResult<Value> {
@@ -1048,12 +1400,142 @@ impl MarketReader {
                     .get("https://indexer.dydx.trade/v4/perpetualMarkets")
                     .await?,
             ),
+            "aster" => {
+                let base = "https://fapi.asterdex.com/fapi/v1";
+                let urls = [
+                    format!("{base}/premiumIndex"),
+                    format!("{base}/fundingInfo"),
+                    format!("{base}/ticker/bookTicker"),
+                    format!("{base}/ticker/24hr"),
+                ];
+                let (premium, info, books, tickers) = tokio::try_join!(
+                    self.get(&urls[0]),
+                    self.get(&urls[1]),
+                    self.get(&urls[2]),
+                    self.get(&urls[3]),
+                )?;
+                parse_aster_perps(&premium, &info, &books, &tickers)
+            }
+            "paradex" => parse_paradex_perps(
+                &self
+                    .get("https://api.prod.paradex.trade/v1/markets/summary?market=ALL")
+                    .await?,
+            ),
+            "lighter" => {
+                let urls = [
+                    format!("{LIGHTER_API}/orderBookDetails"),
+                    format!("{LIGHTER_API}/funding-rates"),
+                ];
+                let (details, funding) =
+                    tokio::try_join!(self.get(&urls[0]), self.get(&urls[1]))?;
+                parse_lighter_perps(&details, &funding)
+            }
+            "pacifica" => {
+                let (info, prices) = self.pacifica_markets().await?;
+                let mut quotes = parse_pacifica_perps(&info, &prices);
+                // Real top of book for the most-traded markets. A failed read
+                // leaves that market on its mid.
+                let mut busiest: Vec<usize> = (0..quotes.len())
+                    .filter(|&i| quotes[i].volume_24h_usd >= PACIFICA_BOOK_MIN_VOLUME_USD)
+                    .collect();
+                busiest.sort_by(|&a, &b| quotes[b].volume_24h_usd.cmp(&quotes[a].volume_24h_usd));
+                busiest.truncate(PACIFICA_BOOKS);
+                let symbols: Vec<String> = busiest.iter().map(|&i| quotes[i].symbol.clone()).collect();
+                let tops = self.pacifica_tops(&symbols).await;
+                for (&i, top) in busiest.iter().zip(tops) {
+                    if let Some((bid, ask)) = top {
+                        quotes[i].bid = bid;
+                        quotes[i].ask = ask;
+                        quotes[i].has_book = true;
+                    }
+                }
+                quotes
+            }
             other => return Err(format!("unknown perp venue {other}").into()),
         })
     }
 
+    /// Lighter's numeric market id for a symbol. Ids don't change, so the
+    /// map is read once per process.
+    async fn lighter_market_id(&self, symbol: &str) -> FetchResult<i64> {
+        static IDS: std::sync::OnceLock<HashMap<String, i64>> = std::sync::OnceLock::new();
+        if IDS.get().is_none() {
+            let books = self.get(&format!("{LIGHTER_API}/orderBooks")).await?;
+            let map = rows(&books, "/order_books")
+                .iter()
+                .filter_map(|r| Some((str_at(r, "symbol"), r.get("market_id")?.as_i64()?)))
+                .collect();
+            let _ = IDS.set(map);
+        }
+        IDS.get()
+            .and_then(|m| m.get(symbol).copied())
+            .ok_or_else(|| format!("unknown Lighter market {symbol}").into())
+    }
+
+    /// Paradex history: the funding index sampled at each 8-hour boundary
+    /// (UTC 00/08/16) since `since_ms`, at most `PARADEX_MAX_SAMPLES` of
+    /// them, newest kept, then turned into settlements.
+    async fn paradex_history(&self, symbol: &str, since_ms: i64) -> FetchResult<Value> {
+        const STEP: i64 = 8 * 3_600_000;
+        let now = chrono::Utc::now().timestamp_millis();
+        let mut ends: Vec<i64> = Vec::new();
+        let mut t = now;
+        while ends.len() < PARADEX_MAX_SAMPLES {
+            ends.push(t);
+            let prev = if t == now { t - t.rem_euclid(STEP) } else { t - STEP };
+            // One sample before `since_ms` anchors the first settlement.
+            if t < since_ms {
+                break;
+            }
+            t = prev;
+        }
+        ends.reverse();
+        use futures_util::StreamExt;
+        let samples: Vec<FetchResult<Option<Value>>> = futures_util::stream::iter(ends)
+            .map(|end| async move {
+                let v = self
+                    .get(&format!(
+                        "https://api.prod.paradex.trade/v1/funding/data?market={symbol}&end_at={end}&page_size=1"
+                    ))
+                    .await?;
+                Ok(rows(&v, "/results").first().cloned())
+            })
+            .buffered(6)
+            .collect()
+            .await;
+        let mut kept = Vec::new();
+        for s in samples {
+            if let Some(v) = s? {
+                kept.push(v);
+            }
+        }
+        let points = paradex_settlements(&kept);
+        Ok(Value::Array(
+            points
+                .iter()
+                .map(|p| json!({"at_ms": p.at_ms, "rate": p.rate.to_string()}))
+                .collect(),
+        ))
+    }
+
     /// Every USDT-quoted spot market on one venue.
     pub async fn spots(&self, venue: &str) -> FetchResult<Vec<SpotQuote>> {
+        if venue == "pacifica" {
+            let (info, prices) = self.pacifica_markets().await?;
+            let mut quotes = parse_pacifica_spots(&info, &prices);
+            // A spot leg is only priced off a real book: markets without one are dropped.
+            let symbols: Vec<String> = quotes.iter().map(|q| q.symbol.clone()).collect();
+            let tops = self.pacifica_tops(&symbols).await;
+            let mut kept = Vec::new();
+            for (mut q, top) in quotes.drain(..).zip(tops) {
+                if let Some((bid, ask)) = top {
+                    q.bid = bid;
+                    q.ask = ask;
+                    kept.push(q);
+                }
+            }
+            return Ok(kept);
+        }
         Ok(parse_spot(venue, &self.get(spot_ticker_url(venue)?).await?))
     }
 
@@ -1142,12 +1624,121 @@ impl MarketReader {
                 ))
                 .await?
             }
+            "aster" => {
+                self.get(&format!(
+                    "https://fapi.asterdex.com/fapi/v1/fundingRate?symbol={symbol}&startTime={since_ms}&limit=1000"
+                ))
+                .await?
+            }
+            "paradex" => self.paradex_history(symbol, since_ms).await?,
+            "lighter" => {
+                let id = self.lighter_market_id(symbol).await?;
+                self.get(&format!(
+                    "{LIGHTER_API}/fundings?market_id={id}&resolution=1h&start_timestamp={}&end_timestamp={}&count_back=1000",
+                    since_ms / 1000,
+                    now / 1000
+                ))
+                .await?
+            }
+            // Newest first, one point per hour: ask for the hours since
+            // `since_ms` plus a margin, up to the venue's page.
+            "pacifica" => {
+                let hours = ((now - since_ms).max(0) / 3_600_000 + 3) as usize;
+                let path = format!(
+                    "/funding_rate/history?symbol={symbol}&limit={}",
+                    hours.min(PACIFICA_PAGE)
+                );
+                self.pacifica_get(&path, PACIFICA_HISTORY_COST).await?
+            }
             other => return Err(format!("no funding history for {other}").into()),
         };
         Ok(parse_funding_history(venue, &payload)
             .into_iter()
             .filter(|p| p.at_ms >= since_ms)
             .collect())
+    }
+
+    /// [`Self::funding_history`] followed back to `since_ms` where the venue
+    /// pages: forward from a start time on Binance, Aster and Hyperliquid,
+    /// backward from an end time on Bybit and Lighter. Paradex is sampled
+    /// every 8 hours up to `PARADEX_MAX_SAMPLES`. Other venues return their one page, so the
+    /// window can be shorter than asked; callers report what they got.
+    pub async fn funding_history_paged(
+        &self,
+        venue: &str,
+        symbol: &str,
+        since_ms: i64,
+        max_pages: usize,
+    ) -> FetchResult<Vec<FundingPoint>> {
+        let mut all = self.funding_history(venue, symbol, since_ms).await?;
+        let mut last_len = all.len();
+        let page_size = match venue {
+            "binance" | "aster" => 1000,
+            "hyperliquid" => 500,
+            "lighter" => LIGHTER_PAGE,
+            "bybit" => 200,
+            _ => usize::MAX,
+        };
+        for _ in 1..max_pages {
+            if last_len < page_size {
+                break;
+            }
+            let next = match venue {
+                "binance" | "aster" | "hyperliquid" => {
+                    let Some(cursor) = all.iter().map(|p| p.at_ms).max() else {
+                        break;
+                    };
+                    self.funding_history(venue, symbol, cursor + 1).await?
+                }
+                "bybit" => {
+                    let Some(oldest) = all.iter().map(|p| p.at_ms).min() else {
+                        break;
+                    };
+                    if oldest <= since_ms {
+                        break;
+                    }
+                    let payload = self
+                        .get(&format!(
+                            "https://api.bybit.com/v5/market/funding/history?category=linear&symbol={symbol}&startTime={since_ms}&endTime={}&limit=200",
+                            oldest - 1
+                        ))
+                        .await?;
+                    parse_funding_history("bybit", &payload)
+                        .into_iter()
+                        .filter(|p| p.at_ms >= since_ms)
+                        .collect()
+                }
+                "lighter" => {
+                    let Some(oldest) = all.iter().map(|p| p.at_ms).min() else {
+                        break;
+                    };
+                    if oldest <= since_ms {
+                        break;
+                    }
+                    let id = self.lighter_market_id(symbol).await?;
+                    let payload = self
+                        .get(&format!(
+                            "{LIGHTER_API}/fundings?market_id={id}&resolution=1h&start_timestamp={}&end_timestamp={}&count_back=1000",
+                            since_ms / 1000,
+                            oldest / 1000 - 1
+                        ))
+                        .await?;
+                    parse_funding_history("lighter", &payload)
+                        .into_iter()
+                        .filter(|p| p.at_ms >= since_ms)
+                        .collect()
+                }
+                _ => break,
+            };
+            last_len = next.len();
+            if next.is_empty() {
+                break;
+            }
+            all.extend(next);
+        }
+        all.sort_by_key(|p| p.at_ms);
+        all.dedup_by_key(|p| p.at_ms);
+        Ok(all)
     }
 }
 
@@ -1313,5 +1904,177 @@ mod tests {
 
         let okx = json!({"data": [{"fundingTime": "1790812800000", "fundingRate": "0.0002", "realizedRate": "0.00019"}]});
         assert_eq!(parse_funding_history("okx", &okx)[0].rate, dec!(0.00019));
+    }
+
+    #[test]
+    fn paradex_reads_perps_only_with_the_quoted_interval() {
+        let summary = json!({"results": [
+            {"symbol": "BTC-USD-PERP", "bid": "100", "ask": "100.1", "funding_rate": "0.00008", "funding_interval_minutes": 480, "volume_24h": "1500000"},
+            {"symbol": "BTC-USD-1DEC26-50000-C", "bid": "1", "ask": "2", "funding_rate": "0"}
+        ]});
+        let q = parse_paradex_perps(&summary);
+        assert_eq!(q.len(), 1);
+        assert_eq!(q[0].base, "BTC");
+        assert_eq!(q[0].interval_hours, 8);
+        assert_eq!(q[0].hourly_rate(), dec!(0.00001));
+    }
+
+    #[test]
+    fn lighter_divides_the_eight_hour_quote_back_to_hourly() {
+        let details = json!({"order_book_details": [
+            {"symbol": "BTC", "market_id": 1, "market_type": "perp", "status": "active", "mark_price": "51000", "daily_quote_token_volume": 1.6e9},
+            {"symbol": "OLD", "market_id": 9, "market_type": "perp", "status": "inactive", "mark_price": "1"}
+        ]});
+        let funding = json!({"funding_rates": [
+            {"market_id": 1, "exchange": "binance", "symbol": "BTC", "rate": 0.0002},
+            {"market_id": 1, "exchange": "lighter", "symbol": "BTC", "rate": 9.6e-05}
+        ]});
+        let q = parse_lighter_perps(&details, &funding);
+        assert_eq!(q.len(), 1);
+        assert!(!q[0].has_book);
+        assert_eq!(q[0].interval_hours, 1);
+        assert_eq!(q[0].funding_rate, dec!(0.000012));
+    }
+
+    #[test]
+    fn lighter_history_is_percent_with_a_paying_side() {
+        let payload = json!({"fundings": [
+            {"timestamp": 1796382000, "rate": "0.0012", "direction": "long"},
+            {"timestamp": 1796385600, "rate": "0.0040", "direction": "short"}
+        ]});
+        let p = parse_funding_history("lighter", &payload);
+        assert_eq!(p[0].rate, dec!(0.000012));
+        assert_eq!(p[0].at_ms, 1796382000000);
+        assert_eq!(p[1].rate, dec!(-0.00004));
+    }
+
+    #[test]
+    fn paradex_settlements_come_from_the_index_change_over_price() {
+        // Price 50,000 (premium / rate); the index rises 4 USD per unit.
+        let samples = vec![
+            json!({"created_at": 1000, "funding_index": "100", "funding_rate": "0.0001", "funding_premium": "5"}),
+            json!({"created_at": 2000, "funding_index": "104", "funding_rate": "0.0001", "funding_premium": "5"}),
+            json!({"created_at": 3000, "funding_index": "103", "funding_rate": "0", "funding_premium": "0"}),
+        ];
+        let p = paradex_settlements(&samples);
+        assert_eq!(p.len(), 2);
+        assert_eq!(p[0].at_ms, 2000);
+        assert_eq!(p[0].rate, dec!(0.00008));
+        // A zero rate gives no price; the previous one is used.
+        assert_eq!(p[1].rate, dec!(-0.00002));
+    }
+
+    #[test]
+    fn pacifica_reads_perps_only_with_hourly_funding() {
+        let info = json!({"success": true, "data": [
+            {"symbol": "SOL", "instrument_type": "perpetual"},
+            {"symbol": "kBONK", "instrument_type": "perpetual"},
+            {"symbol": "USDT", "instrument_type": "spot"}
+        ]});
+        let prices = json!({"success": true, "data": [
+            {"symbol": "SOL", "funding": "0.0000125", "mark": "60.32", "mid": "60.325", "volume_24h": "1430422.4398"},
+            {"symbol": "kBONK", "funding": "-0.00001613", "mark": "0.001924", "mid": "0", "volume_24h": "2998.28"},
+            {"symbol": "USDT", "funding": "0", "mark": "1", "mid": "1", "volume_24h": "10"}
+        ]});
+        let q = parse_pacifica_perps(&info, &prices);
+        assert_eq!(q.len(), 2, "spot markets are left out");
+        assert_eq!((q[0].venue.as_str(), q[0].base.as_str()), ("pacifica", "SOL"));
+        assert_eq!(q[0].funding_rate, dec!(0.0000125));
+        assert_eq!((q[0].interval_hours, q[0].interval_known, q[0].has_book), (1, true, false));
+        assert_eq!((q[0].bid, q[0].ask), (dec!(60.325), dec!(60.325)));
+        // No mid: the mark stands in. The size prefix is kept, as on Hyperliquid.
+        assert_eq!((q[1].base.as_str(), q[1].bid), ("KBONK", dec!(0.001924)));
+        assert_eq!(q[1].funding_rate, dec!(-0.00001613));
+    }
+
+    #[test]
+    fn pacifica_spot_is_usdc_quoted_and_keyed_by_base_asset() {
+        let info = json!({"data": [
+            {"symbol": "SOL-USDC", "instrument_type": "spot", "base_asset": "SOL"},
+            {"symbol": "SOL", "instrument_type": "perpetual", "base_asset": "SOL"}
+        ]});
+        let prices = json!({"data": [
+            {"symbol": "SOL-USDC", "mid": "60.07", "mark": "60.05", "volume_24h": "105442.6", "funding": "0"},
+            {"symbol": "SOL", "mid": "60.325", "mark": "60.32", "volume_24h": "1430422.4", "funding": "0.0000125"}
+        ]});
+        let s = parse_pacifica_spots(&info, &prices);
+        assert_eq!(s.len(), 1, "the perpetual is not a spot market");
+        assert_eq!((s[0].venue.as_str(), s[0].symbol.as_str(), s[0].base.as_str()), ("pacifica", "SOL-USDC", "SOL"));
+        assert_eq!(s[0].bid, dec!(60.07));
+        assert_eq!(spot_taker_bps("pacifica"), dec!(4));
+        assert!(funding_spot_venues().contains(&"pacifica") && !SPOT_VENUES.contains(&"pacifica"));
+    }
+
+    #[test]
+    fn pacifica_requests_stay_inside_the_rate_limit() {
+        // Twenty histories fired at once: the first five go straight out, the
+        // rest wait, and no 60-second window spends more than 1000 credits.
+        let start = Instant::now();
+        let mut bucket = (PACIFICA_CREDITS, start);
+        let sends: Vec<f64> = (0..20)
+            .map(|_| spend_credits(&mut bucket, start, PACIFICA_HISTORY_COST).as_secs_f64())
+            .collect();
+        assert_eq!(sends.iter().filter(|w| **w == 0.0).count(), 5);
+        for from in &sends {
+            let in_window = sends.iter().filter(|w| **w >= *from && **w < from + 60.0).count();
+            assert!(in_window as f64 * PACIFICA_HISTORY_COST <= 1000.0, "{in_window} in a minute");
+        }
+        // An idle bucket refills to its cap and no further.
+        let later = start + Duration::from_secs(3600);
+        assert_eq!(spend_credits(&mut bucket, later, PACIFICA_READ_COST), Duration::ZERO);
+        assert_eq!(bucket.0, PACIFICA_CREDITS - PACIFICA_READ_COST);
+        assert_eq!(history_reads_per_batch("pacifica"), Some(2));
+        assert_eq!(history_reads_per_batch("binance"), None);
+    }
+
+    #[test]
+    fn pacifica_top_of_book_is_best_bid_and_ask() {
+        let book = json!({"success": true, "data": {"s": "SOL", "l": [
+            [{"p": "60.3", "a": "661.82", "n": 16}, {"p": "60.29", "a": "354.31", "n": 5}],
+            [{"p": "60.31", "a": "83.88", "n": 3}, {"p": "60.32", "a": "287.07", "n": 5}]
+        ]}});
+        assert_eq!(parse_pacifica_top(&book), Some((dec!(60.3), dec!(60.31))));
+        // A crossed or empty book is not a book.
+        let crossed = json!({"data": {"l": [[{"p": "61"}], [{"p": "60"}]]}});
+        assert_eq!(parse_pacifica_top(&crossed), None);
+        assert_eq!(parse_pacifica_top(&json!({"data": {"l": [[], []]}})), None);
+    }
+
+    #[test]
+    fn pacifica_history_is_snapped_to_the_hour_and_sorted() {
+        let payload = json!({"success": true, "data": [
+            {"funding_rate": "0.0000125", "created_at": 1796731203594i64},
+            {"funding_rate": "0.0000061", "created_at": 1796727603593i64}
+        ], "next_cursor": "x", "has_more": true});
+        let p = parse_funding_history("pacifica", &payload);
+        assert_eq!(p.len(), 2);
+        assert_eq!((p[0].at_ms, p[0].rate), (1796727600000, dec!(0.0000061)));
+        assert_eq!((p[1].at_ms, p[1].rate), (1796731200000, dec!(0.0000125)));
+    }
+
+    #[test]
+    fn pacifica_is_an_onchain_solana_venue_with_a_fee() {
+        assert!(PERP_VENUES.contains(&"pacifica") && ONCHAIN_PERP_VENUES.contains(&"pacifica"));
+        assert!(SOLANA_PERP_VENUES.iter().all(|v| ONCHAIN_PERP_VENUES.contains(v)));
+        assert_eq!(perp_taker_bps("pacifica"), dec!(4));
+        assert_eq!((venue_label("pacifica"), venue_label("binance")), ("Solana Perps", "binance"));
+    }
+
+    /// Live: `cargo test --lib perp_dex_live -- --ignored --nocapture`.
+    #[tokio::test]
+    #[ignore]
+    async fn perp_dex_live() {
+        let r = MarketReader::new();
+        let since = chrono::Utc::now().timestamp_millis() - 7 * 86_400_000;
+        for (venue, sym) in [("aster", "BTCUSDT"), ("paradex", "BTC-USD-PERP"), ("lighter", "BTC"), ("pacifica", "BTC")] {
+            let q = r.perps(venue).await.expect(venue);
+            let btc = q.iter().find(|x| x.base == "BTC").cloned();
+            println!("{venue}: {} perps; BTC {:?}", q.len(), btc.map(|b| (b.bid, b.ask, b.funding_rate, b.interval_hours, b.volume_24h_usd)));
+            let h = r.funding_history(venue, sym, since).await.expect(venue);
+            let sum: Decimal = h.iter().map(|p| p.rate).sum();
+            println!("  7d history: {} points, sum {sum} (~{:.1}% APR)", h.len(), sum.to_string().parse::<f64>().unwrap() * 365.0 / 7.0 * 100.0);
+        }
+        let h = r.funding_history_paged("lighter", "BTC", since - 40 * 86_400_000, 4).await.unwrap();
+        println!("lighter 47d paged: {} points", h.len());
     }
 }

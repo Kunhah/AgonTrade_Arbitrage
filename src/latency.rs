@@ -762,6 +762,7 @@ fn exchange_type_for_venue(venue_id: &str) -> Option<crate::exchanges::traits::E
         "binance_futures" => ExchangeType::BinanceFutures,
         "bybit" => ExchangeType::Bybit,
         "bybit_futures" => ExchangeType::BybitFutures,
+        "pacifica" => ExchangeType::Pacifica,
         "coinbase" => ExchangeType::Coinbase,
         "mexc" => ExchangeType::MEXC,
         "mexc_futures" => ExchangeType::MEXCFutures,

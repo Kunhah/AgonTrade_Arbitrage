@@ -39,12 +39,14 @@ use tokio::time::MissedTickBehavior;
 use tracing::{info, warn};
 
 use crate::market_universe::{
-    FundingPoint, MarketReader, PERP_VENUES, PerpQuote, SPOT_VENUES, SpotQuote, perp_taker_bps,
+    FundingPoint, MarketReader, ONCHAIN_PERP_VENUES, PERP_VENUES, PerpQuote, SOLANA_PERP_VENUES, SpotQuote, funding_spot_venues, history_reads_per_batch, venue_label, perp_taker_bps,
     spot_taker_bps,
 };
 
 /// Pairings per asset and kind that get a history check each cycle.
 const HISTORY_PAIRINGS_PER_ASSET: usize = 2;
+/// History checks added for routes with both legs on on-chain venues.
+const ONCHAIN_HISTORY_EXTRA: usize = 12;
 
 /// Horizons projected for every route, in hours.
 pub const HORIZONS_HOURS: &[u32] = &[24, 48, 72, 168, 720];
@@ -303,7 +305,7 @@ fn build_route(
     let mut flags = Vec::new();
     for leg in [&long, &short] {
         if leg.market == "perp" && !leg.interval_known {
-            flags.push(format!("{} funding interval assumed 8h", leg.venue));
+            flags.push(format!("{} funding interval assumed 8h", venue_label(&leg.venue)));
         }
     }
     if no_book.0 || no_book.1 {
@@ -348,13 +350,13 @@ fn first_rejection(route: &FundingRoute, config: &FundingScreenerConfig) -> Opti
         if leg.volume_24h_usd < config.min_volume_usd {
             return Some(format!(
                 "thin market ({} {} trades ${} a day)",
-                leg.venue, leg.market, leg.volume_24h_usd
+                venue_label(&leg.venue), leg.market, leg.volume_24h_usd
             ));
         }
         if leg.spread_bps > config.max_leg_spread_bps {
             return Some(format!(
                 "wide spread ({} {} {} bps)",
-                leg.venue, leg.market, leg.spread_bps
+                venue_label(&leg.venue), leg.market, leg.spread_bps
             ));
         }
     }
@@ -552,6 +554,54 @@ pub struct FundingSnapshot {
     /// matrices. Not serialized: the views expose what they need from it.
     #[serde(skip)]
     pub quotes: Arc<AssetQuotes>,
+    /// Every perpetual read from the Solana venues this cycle, before the
+    /// cross-venue price filter: a venue's own market list should show all of
+    /// its markets, including those no other venue lists.
+    #[serde(skip)]
+    pub solana_perps: Arc<Vec<PerpQuote>>,
+}
+
+/// One market of a venue, for its market list.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct VenueMarket {
+    pub symbol: String,
+    pub base: String,
+    pub price: Decimal,
+    pub funding_rate: Decimal,
+    pub interval_hours: u32,
+    /// Funding annualized, in percent. Positive: longs pay shorts.
+    pub apr_pct: Decimal,
+    pub volume_24h_usd: Decimal,
+    /// Bid-ask spread in basis points; absent when no order book was read.
+    pub spread_bps: Option<Decimal>,
+    pub next_funding_ms: Option<i64>,
+}
+
+/// The Solana perpetual markets from the latest cycle, most traded first.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct VenueMarketsView {
+    pub screened_at: Option<DateTime<Utc>>,
+    pub markets: Vec<VenueMarket>,
+}
+
+fn venue_markets(quotes: &[PerpQuote]) -> Vec<VenueMarket> {
+    let mut rows: Vec<VenueMarket> = quotes
+        .iter()
+        .filter(|q| q.mid() > Decimal::ZERO)
+        .map(|q| VenueMarket {
+            symbol: q.symbol.clone(),
+            base: q.base.clone(),
+            price: q.mid(),
+            funding_rate: q.funding_rate,
+            interval_hours: q.interval_hours,
+            apr_pct: (q.hourly_rate() * dec!(8760) * dec!(100)).round_dp(1),
+            volume_24h_usd: q.volume_24h_usd.round_dp(0),
+            spread_bps: q.has_book.then(|| ((q.ask - q.bid) / q.mid() * dec!(10000)).round_dp(1)),
+            next_funding_ms: q.next_funding_ms,
+        })
+        .collect();
+    rows.sort_by_key(|m| std::cmp::Reverse(m.volume_24h_usd));
+    rows
 }
 
 /// What the terminal reads from the latest funding cycle.
@@ -598,12 +648,18 @@ pub struct FundingView {
     pub lowest_funding: Vec<FundingExtreme>,
     pub markets: Vec<MarketStatus>,
     pub venues_available: Vec<String>,
+    /// The subset of `venues_available` that are on-chain (self-custody) DEXes.
+    #[serde(default)]
+    pub venues_onchain: Vec<String>,
+    /// The subset of `venues_onchain` that settle on Solana (one Solana wallet).
+    #[serde(default)]
+    pub venues_solana: Vec<String>,
     pub methodology: String,
 }
 
 pub fn methodology(config: &FundingScreenerConfig) -> String {
     format!(
-        "Funding is read from every listed USDT perpetual on {} venues and compared per asset. \
+        "Funding is read from every listed USD-margined perpetual on {} venues and compared per asset. \
          Perp/perp routes short the venue paying more funding per hour and long the one paying \
          less; spot/perp routes buy spot and short the perpetual on the same venue while funding \
          is positive. Costs are four taker fills at each venue's base-tier fee plus each leg's \
@@ -703,6 +759,8 @@ fn build_view(
         lowest_funding: snapshot.lowest_funding.clone(),
         markets: snapshot.markets.clone(),
         venues_available: PERP_VENUES.iter().map(|v| v.to_string()).collect(),
+        venues_onchain: ONCHAIN_PERP_VENUES.iter().map(|v| v.to_string()).collect(),
+        venues_solana: SOLANA_PERP_VENUES.iter().map(|v| v.to_string()).collect(),
         methodology: methodology(config),
     }
 }
@@ -732,6 +790,21 @@ fn extremes(
     (highest, lowest)
 }
 
+/// Rejected routes kept for the view: the 200 nearest misses, plus every
+/// route with both legs on Solana venues. There are only a few of those and a
+/// "Solana only" filter should always be able to say why each was turned down.
+fn keep_rejected(rejected: Vec<FundingRoute>) -> Vec<FundingRoute> {
+    let solana = |r: &FundingRoute| {
+        SOLANA_PERP_VENUES.contains(&r.long.venue.as_str()) && SOLANA_PERP_VENUES.contains(&r.short.venue.as_str())
+    };
+    rejected
+        .into_iter()
+        .enumerate()
+        .filter(|(i, r)| *i < 200 || solana(r))
+        .map(|(_, r)| r)
+        .collect()
+}
+
 // ---------------------------------------------------------------------------
 // Worker.
 // ---------------------------------------------------------------------------
@@ -748,6 +821,8 @@ struct Inner {
     reader: MarketReader,
     latest: RwLock<FundingSnapshot>,
     history: RwLock<HashMap<HistoryKey, (Instant, Vec<FundingPoint>)>>,
+    /// Long funding histories for replays, keyed by venue, symbol and days.
+    replay_history: RwLock<HashMap<(String, String, i64), (Instant, Vec<FundingPoint>)>>,
 }
 
 impl FundingScreener {
@@ -758,6 +833,7 @@ impl FundingScreener {
                 reader: MarketReader::new(),
                 latest: RwLock::new(FundingSnapshot::default()),
                 history: RwLock::new(HashMap::new()),
+                replay_history: RwLock::new(HashMap::new()),
             }),
         }
     }
@@ -808,7 +884,7 @@ impl FundingScreener {
                 (venue.to_string(), "perp", result.map(Ok))
             });
         }
-        for venue in SPOT_VENUES {
+        for venue in funding_spot_venues() {
             let this = self.clone();
             tasks.spawn(async move {
                 let result = this
@@ -854,6 +930,8 @@ impl FundingScreener {
         let failures = markets.iter().filter(|m| !m.ok).count();
         let perps_read = perps.len();
 
+        let solana_perps: Vec<PerpQuote> =
+            perps.iter().filter(|q| SOLANA_PERP_VENUES.contains(&q.venue.as_str())).cloned().collect();
         let (by_base, collisions) = consensus_filter(perps, spots, config);
         let (highest, lowest) = extremes(&by_base, config);
         let mut routes = score_all(&by_base, config);
@@ -891,12 +969,19 @@ impl FundingScreener {
             // Keep the qualified set whole so venue filters in the view still
             // find routes; the view truncates.
             routes: qualified,
-            rejected: rejected.into_iter().take(200).collect(),
+            rejected: keep_rejected(rejected),
             highest_funding: highest,
             lowest_funding: lowest,
             markets,
             quotes: Arc::new(by_base),
+            solana_perps: Arc::new(solana_perps),
         }
+    }
+
+    /// The Solana venues' own market list, from the latest cycle.
+    pub async fn solana_markets(&self) -> VenueMarketsView {
+        let latest = self.inner.latest.read().await;
+        VenueMarketsView { screened_at: latest.screened_at, markets: venue_markets(&latest.solana_perps) }
     }
 
     /// Funding history for every listed perp of the most traded assets, so the
@@ -967,6 +1052,30 @@ impl FundingScreener {
             .take(config.history_candidates)
             .map(|(i, _)| i)
             .collect();
+        // DEX-only routes rarely make the overall cut, so a few more of them
+        // are checked: the on-chain venue filter would otherwise show none
+        // verified.
+        let onchain = |v: &str| ONCHAIN_PERP_VENUES.contains(&v);
+        let mut picks = picks;
+        let mut per_asset_dex: HashMap<String, usize> = HashMap::new();
+        let extra: Vec<usize> = routes
+            .iter()
+            .enumerate()
+            .filter(|(i, r)| {
+                r.reject_reason.is_none()
+                    && !picks.contains(i)
+                    && onchain(&r.long.venue)
+                    && onchain(&r.short.venue)
+            })
+            .filter(|(_, r)| {
+                let n = per_asset_dex.entry(r.base.clone()).or_default();
+                *n += 1;
+                *n <= HISTORY_PAIRINGS_PER_ASSET
+            })
+            .take(ONCHAIN_HISTORY_EXTRA)
+            .map(|(i, _)| i)
+            .collect();
+        picks.extend(extra);
         let mut wanted: Vec<HistoryKey> = Vec::new();
         for &i in &picks {
             for leg in [&routes[i].long, &routes[i].short] {
@@ -1018,6 +1127,17 @@ impl FundingScreener {
                 .cloned()
                 .collect()
         };
+        // Venues with a costly history endpoint get a few reads per batch, in
+        // the order asked for (best routes first); later cycles read the rest.
+        let mut per_venue: HashMap<String, usize> = HashMap::new();
+        let stale: Vec<HistoryKey> = stale
+            .into_iter()
+            .filter(|key| {
+                let n = per_venue.entry(key.0.clone()).or_default();
+                *n += 1;
+                history_reads_per_batch(&key.0).is_none_or(|cap| *n <= cap)
+            })
+            .collect();
         if stale.is_empty() {
             return;
         }
@@ -1058,6 +1178,174 @@ impl FundingScreener {
     }
 }
 
+// ---------------------------------------------------------------------------
+// Replay: one route's real funding history under three exit rules.
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct ReplayQuery {
+    pub long_venue: String,
+    pub long_symbol: String,
+    /// `spot` or `perp`.
+    pub long_market: String,
+    pub short_venue: String,
+    pub short_symbol: String,
+    /// History asked for, in days (14 to 365, default 90).
+    pub days: Option<i64>,
+    /// Leverage on each perp leg (1 to 5, default 1).
+    pub leverage: Option<f64>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct ReplayView {
+    pub days_requested: i64,
+    pub leverage: f64,
+    /// `screen` when the route's costs came from the latest screen (its live
+    /// spreads), `fee_table` when it was not on screen and spreads were assumed.
+    pub cost_source: &'static str,
+    pub report: crate::carry_replay::ReplayReport,
+    pub methodology: &'static str,
+}
+
+const REPLAY_MAX_PAGES: usize = 20;
+
+fn valid_symbol(s: &str) -> bool {
+    !s.is_empty()
+        && s.len() <= 40
+        && s.chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '/' | ':'))
+}
+
+fn to_settlements(points: &[FundingPoint]) -> Vec<crate::carry_replay::Settlement> {
+    use rust_decimal::prelude::ToPrimitive;
+    points
+        .iter()
+        .filter_map(|p| {
+            Some(crate::carry_replay::Settlement {
+                at_ms: p.at_ms,
+                rate: p.rate.to_f64()?,
+            })
+        })
+        .collect()
+}
+
+impl FundingScreener {
+    /// Replay a funding route on its real history. Errors are the caller's
+    /// (bad input, too little history) or the venue's (history unreadable).
+    pub async fn replay(&self, q: &ReplayQuery) -> Result<ReplayView, String> {
+        use rust_decimal::prelude::ToPrimitive;
+        let spot_long = match q.long_market.as_str() {
+            "spot" => true,
+            "perp" => false,
+            _ => return Err("long_market must be spot or perp".into()),
+        };
+        let long_ok = if spot_long {
+            funding_spot_venues().contains(&q.long_venue.as_str()) && q.long_venue == q.short_venue
+        } else {
+            PERP_VENUES.contains(&q.long_venue.as_str())
+        };
+        if !long_ok || !PERP_VENUES.contains(&q.short_venue.as_str()) {
+            return Err("unknown venue for this route".into());
+        }
+        if !valid_symbol(&q.long_symbol) || !valid_symbol(&q.short_symbol) {
+            return Err("invalid symbol".into());
+        }
+        let days = q.days.unwrap_or(90).clamp(14, 365);
+        let leverage = q.leverage.unwrap_or(1.0);
+        if !leverage.is_finite() || !(1.0..=5.0).contains(&leverage) {
+            return Err("leverage must be between 1 and 5".into());
+        }
+
+        let (cost_bps, cost_source) = self.replay_cost(q, spot_long).await;
+        let since = Utc::now().timestamp_millis() - days * 86_400_000;
+        let short = self
+            .replay_history(&q.short_venue, &q.short_symbol, days, since)
+            .await?;
+        let long = if spot_long {
+            None
+        } else {
+            Some(
+                self.replay_history(&q.long_venue, &q.long_symbol, days, since)
+                    .await?,
+            )
+        };
+        let input = crate::carry_replay::ReplayInput {
+            short: to_settlements(&short),
+            long: long.as_deref().map(to_settlements),
+            round_trip_cost_bps: cost_bps.to_f64().unwrap_or(0.0),
+            leverage,
+            rules: crate::carry_replay::Rules::default(),
+        };
+        let report = crate::carry_replay::replay(&input)?;
+        Ok(ReplayView {
+            days_requested: days,
+            leverage,
+            cost_source,
+            report,
+            methodology: crate::carry_replay::methodology(),
+        })
+    }
+
+    /// The route's round-trip cost from the latest screen when it is there;
+    /// otherwise the fee table plus the screener's assumed per-leg spread.
+    async fn replay_cost(&self, q: &ReplayQuery, spot_long: bool) -> (Decimal, &'static str) {
+        let latest = self.inner.latest.read().await;
+        let matches = |r: &&FundingRoute| {
+            r.long.venue == q.long_venue
+                && r.long.symbol == q.long_symbol
+                && r.long.market == q.long_market
+                && r.short.venue == q.short_venue
+                && r.short.symbol == q.short_symbol
+        };
+        if let Some(route) = latest
+            .routes
+            .iter()
+            .chain(latest.rejected.iter())
+            .find(matches)
+        {
+            return (route.cost_bps, "screen");
+        }
+        let long_fee = if spot_long {
+            spot_taker_bps(&q.long_venue)
+        } else {
+            perp_taker_bps(&q.long_venue)
+        };
+        let spreads = Decimal::TWO * self.inner.config.no_book_spread_bps;
+        (
+            Decimal::TWO * (long_fee + perp_taker_bps(&q.short_venue)) + spreads,
+            "fee_table",
+        )
+    }
+
+    async fn replay_history(
+        &self,
+        venue: &str,
+        symbol: &str,
+        days: i64,
+        since: i64,
+    ) -> Result<Vec<FundingPoint>, String> {
+        let key = (venue.to_string(), symbol.to_string(), days);
+        let ttl = self.inner.config.history_ttl;
+        if let Some((at, points)) = self.inner.replay_history.read().await.get(&key) {
+            if at.elapsed() < ttl {
+                return Ok(points.clone());
+            }
+        }
+        let points = self
+            .inner
+            .reader
+            .funding_history_paged(venue, symbol, since, REPLAY_MAX_PAGES)
+            .await
+            .map_err(|e| format!("{} funding history unavailable: {e}", venue_label(venue)))?;
+        let mut cache = self.inner.replay_history.write().await;
+        cache.retain(|_, (at, _)| at.elapsed() < ttl);
+        if cache.len() < 256 {
+            cache.insert(key, (Instant::now(), points.clone()));
+        }
+        Ok(points)
+    }
+}
+
 /// Base assets ranked by summed perp volume, largest first.
 pub fn top_assets_by_volume(by_base: &AssetQuotes, n: usize) -> Vec<String> {
     let mut ranked: Vec<(String, Decimal)> = by_base
@@ -1071,6 +1359,26 @@ pub fn top_assets_by_volume(by_base: &AssetQuotes, n: usize) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn venue_market_list_is_ordered_by_volume_and_annualizes_hourly_funding() {
+        let mut big = perp("pacifica", "SOL", dec!(0.00001), 1);
+        big.volume_24h_usd = dec!(9000000);
+        let mut small = perp("pacifica", "NVDA", dec!(-0.00002), 1);
+        small.volume_24h_usd = dec!(1000);
+        small.has_book = false;
+        let mut dead = perp("pacifica", "DEAD", dec!(0), 1);
+        dead.bid = Decimal::ZERO;
+        dead.ask = Decimal::ZERO;
+        let rows = venue_markets(&[small, dead, big.clone()]);
+        assert_eq!(rows.iter().map(|m| m.base.as_str()).collect::<Vec<_>>(), ["SOL", "NVDA"]);
+        // 0.001% an hour is 8.76% a year.
+        assert_eq!(rows[0].apr_pct, dec!(8.8));
+        assert_eq!(rows[0].price, big.mid());
+        assert_eq!(rows[0].spread_bps, Some(((big.ask - big.bid) / big.mid() * dec!(10000)).round_dp(1)));
+        assert_eq!(rows[1].apr_pct, dec!(-17.5));
+        assert_eq!(rows[1].spread_bps, None, "no spread is claimed without a book");
+    }
 
     fn perp(venue: &str, base: &str, rate: Decimal, interval: u32) -> PerpQuote {
         PerpQuote {

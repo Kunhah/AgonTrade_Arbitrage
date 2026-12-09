@@ -10,7 +10,7 @@ use rust_decimal::Decimal;
 use rust_decimal_macros::dec;
 use serde::Serialize;
 
-use crate::market_universe::{perp_taker_bps, spot_taker_bps, PERP_VENUES, SPOT_VENUES};
+use crate::market_universe::{funding_spot_venues, perp_taker_bps, spot_taker_bps, PERP_VENUES, SPOT_VENUES};
 
 #[derive(Debug, Clone, Serialize, PartialEq)]
 pub struct VenueFees {
@@ -29,6 +29,7 @@ pub fn spot_maker_bps(venue: &str) -> Decimal {
         "okx" => dec!(8),
         "mexc" => dec!(0),
         "htx" => dec!(20),
+        "pacifica" => dec!(1.5),
         _ => dec!(10),
     }
 }
@@ -39,6 +40,9 @@ pub fn perp_maker_bps(venue: &str) -> Decimal {
         "mexc" => dec!(0),
         "hyperliquid" => dec!(1.5),
         "dydx" => dec!(1),
+        "aster" => dec!(1),
+        "paradex" | "lighter" => dec!(0),
+        "pacifica" => dec!(1.5),
         _ => dec!(2),
     }
 }
@@ -55,7 +59,7 @@ pub fn all_venues() -> Vec<&'static str> {
 }
 
 pub fn venue_fees(venue: &'static str) -> VenueFees {
-    let spot = SPOT_VENUES.contains(&venue);
+    let spot = funding_spot_venues().contains(&venue);
     let perp = PERP_VENUES.contains(&venue);
     VenueFees {
         venue,

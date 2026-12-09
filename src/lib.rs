@@ -7,6 +7,7 @@ pub mod auto_sweep;
 pub mod backtest;
 pub mod carry;
 pub mod carry_position;
+pub mod carry_replay;
 pub mod config;
 pub mod cpu_budget;
 #[path = "../database/mod.rs"]

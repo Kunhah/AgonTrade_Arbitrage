@@ -2,7 +2,7 @@ use crate::exchanges::{
     binance_futures::BinanceFuturesExchange, binance_spot::BinanceSpotExchange,
     bingx::BingXExchange, bitfinex::BitfinexExchange, bitget::BitgetExchange,
     bitmart::BitMartExchange, bitstamp::BitstampExchange, bybit::BybitExchange,
-    bybit_futures::BybitFuturesExchange, coinbase::CoinbaseExchange, coinex::CoinExExchange,
+    bybit_futures::BybitFuturesExchange, pacifica::PacificaExchange, coinbase::CoinbaseExchange, coinex::CoinExExchange,
     coinw::CoinWExchange, cryptocom::CryptoComExchange, gate::GateExchange,
     gemini::GeminiExchange, gmx_v2::GmxV2Exchange, htx::HtxExchange, kraken::KrakenExchange,
     kraken_futures::KrakenFuturesExchange, kucoin::KuCoinExchange, mexc::MexcExchange,
@@ -91,6 +91,13 @@ impl ExchangeFactory {
                     Arc::new(BybitFuturesExchange::new(config.api_key, config.secret_key))
                 }
             }
+            // api_key = the user's Solana wallet address, secret_key = the
+            // bound agent's secret key (signs orders for that account).
+            ExchangeType::Pacifica => Arc::new(PacificaExchange::new(
+                config.api_key,
+                config.secret_key,
+                config.is_testnet,
+            )?),
             ExchangeType::Coinbase => {
                 let passphrase = config
                     .passphrase
@@ -251,6 +258,7 @@ impl ExchangeFactory {
             ExchangeType::BinanceFutures,
             ExchangeType::Bybit,
             ExchangeType::BybitFutures,
+            ExchangeType::Pacifica,
             ExchangeType::Coinbase,
             ExchangeType::MEXC,
             ExchangeType::MEXCFutures,
@@ -495,6 +503,21 @@ impl ExchangeFactory {
                 // assets, so there is nothing for the sweeper to convert.
                 can_convert: false,
             },
+            ExchangeType::Pacifica => ExchangeCapabilities {
+                place_order: true,
+                cancel_order: true,
+                get_order: true,
+                get_balances: true,
+                get_positions: true,
+                klines: true,
+                // Quotes are polled over REST; no stream is wired here.
+                kline_websocket: false,
+                quote_websocket: false,
+                futures: true,
+                leverage: true,
+                // The balance is USDC collateral: nothing to convert.
+                can_convert: false,
+            },
             ExchangeType::MEXCFutures => ExchangeCapabilities {
                 // Data-only: MEXC restricts contract order placement to
                 // approved accounts, so every trading method errors and the
@@ -567,6 +590,7 @@ impl ExchangeFactory {
             exchange_type,
             ExchangeType::BinanceFutures
                 | ExchangeType::BybitFutures
+                | ExchangeType::Pacifica
                 | ExchangeType::MEXCFutures
                 | ExchangeType::GmxV2
         )
@@ -582,6 +606,8 @@ impl ExchangeFactory {
         match exchange_type {
             ExchangeType::BinanceFutures => Some((1, 125)),
             ExchangeType::BybitFutures => Some((1, 100)),
+            // Per-market caps (50x BTC, 20x SOL); the adapter clamps to each.
+            ExchangeType::Pacifica => Some((1, 50)),
             // GMX V2 leverage caps vary per market; 50x is the practical ceiling.
             ExchangeType::GmxV2 => Some((1, 50)),
             _ => None,
@@ -632,6 +658,8 @@ impl ExchangeFactory {
             | ExchangeType::SushiSwap
             | ExchangeType::OnChain
             | ExchangeType::GmxV2 => format!("{base}/{quote}"),
+            // Markets are named by their base (BTC, kPEPE), whatever the quote.
+            ExchangeType::Pacifica => crate::exchanges::pacifica::market_for_symbol(canonical),
             // Polymarket "symbols" are opaque CLOB token ids, not BASE/QUOTE
             // pairs - pass them through unchanged.
             ExchangeType::Polymarket => canonical.trim().to_string(),
@@ -652,6 +680,18 @@ impl ExchangeFactory {
                             other
                         ));
                     }
+                }
+            }
+            ExchangeType::Pacifica => {
+                // A Solana address is 32 bytes in base58.
+                let is_address = bs58::decode(config.api_key.trim())
+                    .into_vec()
+                    .is_ok_and(|bytes| bytes.len() == 32);
+                if !is_address {
+                    return Err("Solana Perps needs the Solana wallet address of the account to trade".to_string());
+                }
+                if config.secret_key.trim().is_empty() {
+                    return Err("Solana Perps needs a bound agent wallet key".to_string());
                 }
             }
             ExchangeType::PancakeSwap | ExchangeType::SushiSwap => {

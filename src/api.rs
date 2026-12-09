@@ -105,6 +105,8 @@ pub async fn serve(state: ApiState, bind_addr: &str) -> Result<()> {
         // one-click action idempotent and avoids ever exposing a live toggle.
         .route("/paper-tests/quick-start", post(quick_start_paper_tests))
         .route("/funding-screen", get(get_funding_screen))
+        .route("/funding-replay", get(get_funding_replay))
+        .route("/solana-perps/markets", get(get_solana_perps_markets))
         .route("/terminal", get(get_terminal))
         .route("/terminal/spreads", get(get_terminal_spreads))
         .route("/triangular-screen", get(get_triangular_screen))
@@ -357,6 +359,33 @@ async fn get_funding_screen(
 ) -> ApiResponse<crate::funding_screener::FundingView> {
     enforce_limit(&state, &user, "funding_screen", 120).await?;
     Ok(Json(state.funding_screener.view(&query).await))
+}
+
+/// Every Solana perpetual market from the latest funding cycle: price,
+/// funding, volume and spread. Read from the cycle's cache, so it costs the
+/// venue no extra requests.
+async fn get_solana_perps_markets(
+    State(state): State<ApiState>,
+    Extension(user): Extension<AuthenticatedUser>,
+) -> ApiResponse<crate::funding_screener::VenueMarketsView> {
+    enforce_limit(&state, &user, "solana_perps_markets", 120).await?;
+    Ok(Json(state.funding_screener.solana_markets().await))
+}
+
+/// One funding route replayed on its real history under the carry manager's
+/// rules, a trailing-average rule and plain holding, after every fee.
+async fn get_funding_replay(
+    State(state): State<ApiState>,
+    Extension(user): Extension<AuthenticatedUser>,
+    Query(query): Query<crate::funding_screener::ReplayQuery>,
+) -> ApiResponse<crate::funding_screener::ReplayView> {
+    enforce_limit(&state, &user, "funding_replay", 20).await?;
+    state
+        .funding_screener
+        .replay(&query)
+        .await
+        .map(Json)
+        .map_err(|e| bad_request(anyhow::anyhow!(e)))
 }
 
 #[derive(Debug, Deserialize)]

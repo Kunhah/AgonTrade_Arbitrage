@@ -137,6 +137,125 @@ restart the manager reloads open positions so it never loses track of exposure.
 | Service fetch + types | `../Arbitrage_Fullstack/arbitrage/lib/arbitrage-service.ts` (`fetchServiceCarryPositions`) |
 | UI panel | `../Arbitrage_Fullstack/arbitrage/components/dashboard/carry-positions.tsx`, mounted in `dashboard-console.tsx` |
 
+### 6. Replay: the exit rule on real history
+
+[src/carry_replay.rs](src/carry_replay.rs) answers "what would this route have
+kept?" on the route's real settled funding, after every fee, under three exit
+rules on the same window:
+
+| Rule | Enters | Exits |
+|---|---|---|
+| `manager` (the live defaults above) | latest funding APR minus the round trip spread over 7 days clears 5% | latest rate <= 0, under 2% APR, or 30 days old |
+| `trailing` | the same bar on the trailing 7-day average | only when that average turns negative |
+| `hold` | at the start | never |
+
+Costs are the screener's: four taker fills plus both spreads per round trip,
+half in and half out; an open position is closed at the end. Capital is spot
+plus perp margin at the chosen leverage. Price drift between the legs,
+liquidation and borrow costs are not modelled. The first 7 days only feed the
+trailing average.
+
+- API: `GET /api/v1/funding-replay?long_venue&long_symbol&long_market&short_venue&short_symbol&days&leverage`
+  (14-365 days, leverage 1-5, 20 requests/min per user). History is paged on
+  Binance, Hyperliquid and Bybit; other venues return one page (OKX about a
+  month), and the report gives the window it actually covered.
+- UI: the **Replay** button on each route in the dashboard's Funding tab.
+- CLI: `cargo run --example funding_replay_probe -- binance BTCUSDT spot binance BTCUSDT 365`
+
+First live probe (2026-12-04, fee-table costs, 1x). These are descriptive only:
+the six alts were picked by today's funding, so this is a demonstration, not
+evidence.
+
+- BTC, ETH, DOGE spot/perp over 1 year: holding earned +1.0 to +1.5% a year on
+  capital, and the manager never entered. With a ~50 bp round trip its bar
+  works out to about 31% funding APR.
+- The six highest Binance funders, over 180 days: the manager re-entered 7-31
+  times. Trailing matched or beat it on 6/6, and holding beat it on 5/6. On BX
+  the manager paid 7.75% of capital in costs to collect 0.18% in funding.
+
+This repeats docs/STRATEGIES_VS_BUY_AND_HOLD.md section 25: the exit rule, not
+route choice, decides most of the result. Changing the manager's live defaults
+is a separate decision; test any change with this replay across many routes
+first.
+
+### 7. Solana Perps: Pacifica's markets (perpetuals and spot on one venue)
+
+Added 2026-12-08. [Pacifica](https://pacifica.fi) is an order-book perpetuals
+DEX on Solana with hourly funding. It is the first Solana venue in the funding
+universe, and the first on-chain venue here with a spot market next to its
+perps, so a cash-and-carry can sit on one venue under one Solana wallet.
+
+- **Perps** (`pacifica` in `PERP_VENUES`, `ONCHAIN_PERP_VENUES` and the new
+  `SOLANA_PERP_VENUES`): `info` + `info/prices` give every perpetual's hourly
+  funding, mid and 24h volume. The bulk feed has no bid/ask, so the reader
+  fetches the real top of book (`book?symbol=`) for the 12 most-traded markets
+  above $250k a day; the rest are priced at the mid with the screener's
+  assumed spread.
+- **Spot** (`ONCHAIN_SPOT_VENUES`, read by the funding screen only): USDC-quoted
+  markets from the same feeds, kept only when the book reads. Today that is
+  `SOL-USDC`. The centralized `SPOT_VENUES` list is unchanged, so the
+  triangular and DEX/CEX screens don't see it.
+- **History**: `funding_rate/history`, one point per hour, up to 4,000 per call
+  (about 166 days), snapped to the hour.
+- **Rate limit**: 100 credits per 60 seconds for an address with no API
+  config key (docs.pacifica.fi/api-documentation/api/rate-limits). The
+  `ratelimit` response header counts tenths of a credit, so it reads 1000. A
+  funding-history call costs 9 to 13 credits and any other read 1, so ten
+  histories in a minute return HTTP 429. The reader paces every request from a
+  bucket (in header units: 700, refilling at 4 a second), and a screener batch
+  reads at most 2 histories from this venue (`history_reads_per_batch`); the
+  rest fill in over later cycles and stay cached for the history TTL.
+- **Fees**: tier 1, 4 bps taker / 1.5 bps maker, spot and perp
+  (docs.pacifica.fi/trading-on-pacifica/trading-fees, read 2026-12-08).
+- **API/UI**: the screen's view carries `venues_solana`; the Funding tab has a
+  **Solana only** filter next to "On-chain DEXes only".
+- Not added: Drift (its data API no longer resolves), Jupiter Perps (borrow
+  fees, not funding, so it doesn't fit this model).
+
+First live probe (2026-12-08, fee-table costs, 1x, 153 days of history).
+Descriptive only, one window:
+
+| Route | Rule | Net on capital | Funding | Costs | Entries |
+|---|---|---|---|---|---|
+| SOL spot + short SOL perp, both on Pacifica | hold | +1.43% (3.4% APR) | 1.61% | 0.18% | 1 |
+| | manager, trailing | 0 | 0 | 0 | 0 (bar never cleared) |
+| BTC long Hyperliquid / short Pacifica | hold | -0.14% | 0.05% | 0.19% | 1 |
+| | manager | -1.10% | 0.01% | 1.11% | 6 |
+
+On the day it was added no Pacifica route cleared the screen (10 bps net over
+7 days): its liquid markets (BTC, ETH, HYPE, ZEC, SOL) sat near the venue's
+baseline rate, and `SOL-USDC` spot trades about $105k a day, under the $1M
+floor, so the carry shows as rejected for a thin market. The manager's churn
+on the BTC pair is the same finding as section 6.
+
+```text
+cargo run --release --example funding_screen_probe -- pacifica,hyperliquid,lighter,aster,paradex,dydx all
+cargo run --release --example funding_replay_probe -- pacifica SOL-USDC spot pacifica SOL 160
+cargo test --lib pacifica
+cargo test --lib perp_dex_live -- --ignored --nocapture
+```
+
+**Order adapter (added 2026-12-08).** `exchanges/pacifica.rs`
+(`ExchangeType::Pacifica`) lets the carry manager use this venue as its
+perpetual leg: limit IOC and market orders, cancel, order status, balances,
+positions, leverage, order book and candles. Requests are signed with the
+user's agent key from the bot's vault (slug `pacifica`). It follows the same
+gates as every venue: paper unless `ARB_CARRY_LIVE=1` and `ARB_ALLOW_LIVE_MODE`
+are set.
+
+- Perpetuals only. The venue's SOL-USDC spot market is not wired as a leg, so
+  the one-venue SOL carry replayed above cannot be executed yet; a carry here
+  pairs a spot leg on another venue with the short perpetual on this one.
+- Tested on the venue's test network on 2026-12-08: an IOC limit under the
+  market filled nothing and did not rest; an IOC short and its cover filled.
+  Rerun: `cargo test --lib pacifica_exchange_testnet -- --ignored --nocapture`
+  with `PACIFICA_TEST_ACCOUNT` and `PACIFICA_TEST_AGENT_KEY` set. Nothing has
+  been placed on the main network.
+- The test network uses the patient HTTP client: its server takes longer to
+  connect to than the fast client's 500 ms budget.
+- Vault credentials are always treated as main network
+  (`vault_row_to_account` sets `is_testnet: false`).
+
 ## Safety model
 
 Real perp orders fire **only** when `shadow_mode` (paper — fills simulated) OR

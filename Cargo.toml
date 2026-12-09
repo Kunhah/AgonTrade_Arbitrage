@@ -18,6 +18,9 @@ argon2 = "0.5"
 async-trait = "0.1"
 axum = "0.7"
 base64 = "0.22"
+# Solana Perps (Pacifica) order signing: Ed25519 over a canonical JSON message.
+ed25519-dalek = "2"
+bs58 = "0.5"
 hkdf = "0.12"
 chrono = { version = "0.4", features = ["serde"] }
 flate2 = "1.0"

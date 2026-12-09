@@ -269,6 +269,9 @@ pub enum ExchangeType {
     /// Bybit USDT-perpetuals (V5 `category=linear`). A separate venue from
     /// `Bybit` spot, not a mode of it: different book, funding, and positions.
     BybitFutures,
+    /// Perpetuals on Pacifica (Solana), shown as "Solana Perps". Orders are
+    /// signed by an agent key bound to the user's wallet.
+    Pacifica,
     Coinbase,
     MEXC,
     /// MEXC USDT-perpetual contracts. Public data only - MEXC restricts
@@ -326,6 +329,7 @@ impl ExchangeType {
             self,
             ExchangeType::BinanceFutures
                 | ExchangeType::BybitFutures
+                | ExchangeType::Pacifica
                 | ExchangeType::MEXCFutures
                 | ExchangeType::KrakenFutures
                 | ExchangeType::GmxV2

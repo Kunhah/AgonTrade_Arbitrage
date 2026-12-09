@@ -401,6 +401,8 @@ pub fn default_taker_fee_bps(exchange_type: &ExchangeType) -> Decimal {
         // BloFin USDT-M perp taker: 6 bps.
         ExchangeType::BloFin => Decimal::new(6, 0),
         ExchangeType::BybitFutures => Decimal::new(55, 1),
+        // Pacifica tier 1 taker: 4 bps.
+        ExchangeType::Pacifica => Decimal::new(4, 0),
         ExchangeType::MEXCFutures => Decimal::new(2, 0),
         ExchangeType::Coinbase => Decimal::new(25, 0),
         ExchangeType::MEXC => Decimal::new(5, 0),
@@ -679,6 +681,7 @@ fn exchange_type_label(exchange_type: &ExchangeType) -> &'static str {
         ExchangeType::Bybit => "bybit",
         ExchangeType::BloFin => "blofin",
         ExchangeType::BybitFutures => "bybit_futures",
+        ExchangeType::Pacifica => "pacifica",
         ExchangeType::Coinbase => "coinbase",
         ExchangeType::MEXC => "mexc",
         ExchangeType::MEXCFutures => "mexc_futures",
